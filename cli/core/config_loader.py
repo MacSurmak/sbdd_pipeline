@@ -6,14 +6,46 @@ Zero silent fallbacks: required parameters must be explicitly specified.
 
 from pathlib import Path
 import re
-from typing import Dict, Any
+from typing import Final
 import yaml
 
-SLURM_GRES_CONF_PATH = Path("/etc/slurm/gres.conf")
+type ConfigValue = (
+    str | int | float | bool | None | list[ConfigValue] | dict[str, ConfigValue]
+)
+type ConfigDict = dict[str, ConfigValue]
+
+SLURM_GRES_CONF_PATH: Final[Path] = Path("/etc/slurm/gres.conf")
+
+EXPECTED_CONFIG_FILES: Final[tuple[str, ...]] = (
+    "project.yaml",
+    "glide.yaml",
+    "unidock.yaml",
+    "gnina.yaml",
+    "md.yaml",
+    "membrane.yaml",
+    "mmpbsa.yaml",
+    "manifest.yaml",
+)
+
+
+def _require_section(
+    config: ConfigDict, key: str, source_hint: str
+) -> ConfigDict:
+    if key not in config or not isinstance(config[key], dict):
+        raise ValueError(
+            f"FATAL: '{key}' configuration section is missing or invalid in {source_hint}!"
+        )
+    return config[key]
+
+
+def _optional_section(config: ConfigDict, key: str) -> ConfigDict:
+    if key in config and isinstance(config[key], dict):
+        return config[key]
+    return {}
 
 
 def _resolve_cluster_gpu_shards(
-    gres_conf_path: Path = SLURM_GRES_CONF_PATH,
+    gres_conf_path: Path,
 ) -> int:
     """
     Reads total GPU shard count per device directly from the cluster's /etc/slurm/gres.conf.
@@ -48,25 +80,15 @@ def _resolve_cluster_gpu_shards(
     )
 
 
-def load_project_configs(project_dir: Path) -> Dict[str, Any]:
+def load_project_configs(project_dir: Path) -> ConfigDict:
     """Merges all YAML files in project_dir/configs or project_dir into a single dictionary."""
     config_dir = project_dir / "configs"
     search_dirs = [config_dir] if config_dir.exists() else [project_dir]
 
-    merged: Dict[str, Any] = {}
-    expected_configs = [
-        "project.yaml",
-        "glide.yaml",
-        "unidock.yaml",
-        "gnina.yaml",
-        "md.yaml",
-        "membrane.yaml",
-        "mmpbsa.yaml",
-        "manifest.yaml",
-    ]
+    merged: ConfigDict = {}
 
     for sdir in search_dirs:
-        for cfg_name in expected_configs:
+        for cfg_name in EXPECTED_CONFIG_FILES:
             yf = sdir / cfg_name
             if yf.exists():
                 try:
@@ -74,19 +96,17 @@ def load_project_configs(project_dir: Path) -> Dict[str, Any]:
                         data = yaml.safe_load(f)
                         if isinstance(data, dict):
                             merged.update(data)
-                except Exception as e:
+                except (yaml.YAMLError, OSError, ValueError) as e:
                     raise ValueError(
                         f"FATAL: Failed to parse required YAML file {yf.name}: {e}"
-                    )
+                    ) from e
 
     return merged
 
 
-def _build_prep_args(config: Dict[str, Any]) -> list:
-    args = []
-    prep_cfg = config.get("preparation")
-    if not prep_cfg:
-        raise ValueError("FATAL: 'preparation' config section is missing!")
+def _build_prep_args(config: ConfigDict) -> list[str]:
+    args: list[str] = []
+    prep_cfg = _require_section(config, "preparation", "project.yaml")
 
     # Explicit mapping: (yaml_key, nextflow_flag)
     prep_mappings = [
@@ -154,8 +174,8 @@ def _build_prep_args(config: Dict[str, Any]) -> list:
         ]
     )
 
-    mem_cfg = config.get("membrane", {})
-    if mem_cfg.get("enabled"):
+    mem_cfg = _optional_section(config, "membrane")
+    if "enabled" in mem_cfg and bool(mem_cfg["enabled"]):
         args.extend(["--membrane", "true"])
 
         valid_ppm_codes = {
@@ -182,7 +202,11 @@ def _build_prep_args(config: Dict[str, Any]) -> list:
             "EPC",
             "MIC",
         }
-        mem_type = str(mem_cfg.get("type", "")).strip()
+        mem_type = (
+            str(mem_cfg["type"]).strip()
+            if ("type" in mem_cfg and mem_cfg["type"] is not None)
+            else ""
+        )
         if mem_type not in valid_ppm_codes:
             raise ValueError(
                 f"FATAL CONFIGURATION ERROR: Invalid 'membrane.type': '{mem_type}'! "
@@ -190,7 +214,11 @@ def _build_prep_args(config: Dict[str, Any]) -> list:
                 f"{sorted(list(valid_ppm_codes))}"
             )
 
-        mem_topo = str(mem_cfg.get("topology", "")).strip().lower()
+        mem_topo = (
+            str(mem_cfg["topology"]).strip().lower()
+            if ("topology" in mem_cfg and mem_cfg["topology"] is not None)
+            else ""
+        )
         if mem_topo not in ["in", "out"]:
             raise ValueError(
                 f"FATAL CONFIGURATION ERROR: Invalid 'membrane.topology': '{mem_topo}'! Must be 'in' or 'out'."
@@ -215,19 +243,20 @@ def _build_prep_args(config: Dict[str, Any]) -> list:
     return args
 
 
-def _build_screen_args(config: Dict[str, Any], project_dir: Path) -> list:
-    args = []
-    screen_cfg = config.get("screening", {})
-    if "library_file" in screen_cfg:
+def _build_screen_args(config: ConfigDict, project_dir: Path) -> list[str]:
+    args: list[str] = []
+    screen_cfg = _optional_section(config, "screening")
+    if "library_file" in screen_cfg and isinstance(screen_cfg["library_file"], str):
         lib_path = project_dir / screen_cfg["library_file"]
         if not lib_path.exists():
             lib_path = project_dir / "ligands" / screen_cfg["library_file"]
         if lib_path.exists():
             args.extend(["--library", str(lib_path.resolve())])
 
-    funnel_cfg = screen_cfg.get("funnel", {}) or config.get("analysis", {}).get(
-        "funnel", {}
-    )
+    funnel_cfg = _optional_section(screen_cfg, "funnel")
+    if not funnel_cfg:
+        analysis_cfg = _optional_section(config, "analysis")
+        funnel_cfg = _optional_section(analysis_cfg, "funnel")
     if funnel_cfg:
         if "top_frames_per_ligand" in funnel_cfg:
             args.extend(["--top_k_frames", str(funnel_cfg["top_frames_per_ligand"])])
@@ -491,18 +520,18 @@ def _build_screen_args(config: Dict[str, Any], project_dir: Path) -> list:
     return args
 
 
-def _build_rescore_args(config: Dict[str, Any]) -> list:
-    args = []
-    mem_cfg = config.get("membrane", {})
-    if mem_cfg.get("enabled"):
+def _build_rescore_args(config: ConfigDict) -> list[str]:
+    args: list[str] = []
+    mem_cfg = _optional_section(config, "membrane")
+    if "enabled" in mem_cfg and bool(mem_cfg["enabled"]):
         args.extend(["--membrane", "true"])
     else:
         args.extend(["--membrane", "false"])
     return args
 
 
-def _build_md_setup_args(config: Dict[str, Any]) -> list:
-    args = []
+def _build_md_setup_args(config: ConfigDict) -> list[str]:
+    args: list[str] = []
     md_cfg = config.get("md_simulation")
     if not md_cfg:
         raise ValueError("FATAL: 'md_simulation' section missing in md.yaml!")
@@ -679,15 +708,11 @@ def _build_md_setup_args(config: Dict[str, Any]) -> list:
     return args
 
 
-def _build_dynamics_args(config: Dict[str, Any], project_dir: Path) -> list:
-    args = ["--run_md", "true"]
-    md_cfg = config.get("md_simulation")
-    if not md_cfg:
-        raise ValueError("FATAL: 'md_simulation' section missing in md.yaml!")
+def _build_dynamics_args(config: ConfigDict, project_dir: Path) -> list[str]:
+    args: list[str] = ["--run_md", "true"]
+    md_cfg = _require_section(config, "md_simulation", "md.yaml")
+    exec_cfg = _require_section(md_cfg, "execution", "md.yaml")
 
-    exec_cfg = md_cfg.get("execution")
-    if not exec_cfg:
-        raise ValueError("FATAL: 'md_simulation.execution' block is required!")
     for k in [
         "minim_flags",
         "eq_flags",
@@ -700,15 +725,15 @@ def _build_dynamics_args(config: Dict[str, Any], project_dir: Path) -> list:
             raise ValueError(
                 f"FATAL: 'md_simulation.execution.{k}' is required in md.yaml!"
             )
-    md_cpus = int(exec_cfg["cpus"])
-    md_mem_gb = int(exec_cfg["memory_gb"])
-    jobs_per_gpu = int(exec_cfg["jobs_per_gpu"])
+    md_cpus = int(str(exec_cfg["cpus"]))
+    md_mem_gb = int(str(exec_cfg["memory_gb"]))
+    jobs_per_gpu = int(str(exec_cfg["jobs_per_gpu"]))
     if md_cpus <= 0 or md_mem_gb <= 0 or jobs_per_gpu <= 0:
         raise ValueError(
             "FATAL: 'md_simulation.execution.cpus', 'memory_gb', and 'jobs_per_gpu' must be positive integers!"
         )
 
-    total_gpu_shards = _resolve_cluster_gpu_shards()
+    total_gpu_shards = _resolve_cluster_gpu_shards(SLURM_GRES_CONF_PATH)
     if total_gpu_shards % jobs_per_gpu != 0:
         raise ValueError(
             f"FATAL: 'md_simulation.execution.jobs_per_gpu' ({jobs_per_gpu}) must evenly divide "
@@ -729,11 +754,8 @@ def _build_dynamics_args(config: Dict[str, Any], project_dir: Path) -> list:
         ]
     )
 
-    prod_cfg = md_cfg.get("production")
-    if not prod_cfg:
-        raise ValueError("FATAL: 'md_simulation.production' is required!")
-
-    sys_build = md_cfg.get("system_build", {})
+    prod_cfg = _require_section(md_cfg, "production", "md.yaml")
+    sys_build = _require_section(md_cfg, "system_build", "md.yaml")
     if "hmr" not in sys_build or sys_build["hmr"] is None:
         raise ValueError(
             "FATAL: 'md_simulation.system_build.hmr' is required in md.yaml!"
@@ -794,10 +816,10 @@ def _build_dynamics_args(config: Dict[str, Any], project_dir: Path) -> list:
     return args
 
 
-def _build_analyze_args(config: Dict[str, Any]) -> list:
-    args = []
-    md_cfg = config.get("md_simulation", {})
-    metrics = md_cfg.get("metrics")
+def _build_analyze_args(config: ConfigDict) -> list[str]:
+    args: list[str] = []
+    md_cfg = _optional_section(config, "md_simulation")
+    metrics = _optional_section(md_cfg, "metrics")
     if metrics:
         for k, flag in [
             ("heavy_cutoff", "--metric_heavy"),
@@ -812,15 +834,30 @@ def _build_analyze_args(config: Dict[str, Any]) -> list:
     if "pbc_extract" in md_cfg:
         args.extend(["--pbc_extract", str(md_cfg["pbc_extract"])])
 
-    sys_build = md_cfg.get("system_build", {})
-    args.extend(["--water_names", ",".join(sys_build.get("water_names", []))])
-    args.extend(["--ion_names", ",".join(sys_build.get("ion_names", []))])
+    sys_build = _optional_section(md_cfg, "system_build")
+    water_list = (
+        [str(x) for x in sys_build["water_names"]]
+        if ("water_names" in sys_build and isinstance(sys_build["water_names"], list))
+        else []
+    )
+    ion_list = (
+        [str(x) for x in sys_build["ion_names"]]
+        if ("ion_names" in sys_build and isinstance(sys_build["ion_names"], list))
+        else []
+    )
+    args.extend(["--water_names", ",".join(water_list)])
+    args.extend(["--ion_names", ",".join(ion_list)])
 
-    mem_cfg = config.get("membrane", {})
-    if mem_cfg.get("enabled"):
+    mem_cfg = _optional_section(config, "membrane")
+    if "enabled" in mem_cfg and bool(mem_cfg["enabled"]):
         args.extend(["--membrane", "true"])
-        args.extend(["--lipid_names", ",".join(mem_cfg.get("lipid_names", []))])
-        if "thickness" in mem_cfg:
+        lipid_list = (
+            [str(x) for x in mem_cfg["lipid_names"]]
+            if ("lipid_names" in mem_cfg and isinstance(mem_cfg["lipid_names"], list))
+            else []
+        )
+        args.extend(["--lipid_names", ",".join(lipid_list)])
+        if "thickness" in mem_cfg and mem_cfg["thickness"] is not None:
             args.extend(["--membrane_thickness", str(mem_cfg["thickness"])])
     else:
         args.extend(["--membrane", "false"])
@@ -836,8 +873,8 @@ def _build_analyze_args(config: Dict[str, Any]) -> list:
         ]
     )
 
-    mmpbsa_cfg = config.get("mmpbsa", {})
-    if mmpbsa_cfg.get("enabled"):
+    mmpbsa_cfg = _optional_section(config, "mmpbsa")
+    if "enabled" in mmpbsa_cfg and bool(mmpbsa_cfg["enabled"]):
         val_mmpbsa = validate_mmpbsa_config(config)
         args.extend(
             [
@@ -860,16 +897,32 @@ def _build_analyze_args(config: Dict[str, Any]) -> list:
             ]
         )
 
-    prod = md_cfg.get("production", {})
-    temp = prod.get("temperature") or mmpbsa_cfg.get("temperature")
-    salt = sys_build.get("salt_conc") or mmpbsa_cfg.get("salt_conc")
-    if temp:
+    prod = _optional_section(md_cfg, "production")
+    temp = (
+        prod["temperature"]
+        if ("temperature" in prod and prod["temperature"] is not None)
+        else (
+            mmpbsa_cfg["temperature"]
+            if ("temperature" in mmpbsa_cfg and mmpbsa_cfg["temperature"] is not None)
+            else None
+        )
+    )
+    salt = (
+        sys_build["salt_conc"]
+        if ("salt_conc" in sys_build and sys_build["salt_conc"] is not None)
+        else (
+            mmpbsa_cfg["salt_conc"]
+            if ("salt_conc" in mmpbsa_cfg and mmpbsa_cfg["salt_conc"] is not None)
+            else None
+        )
+    )
+    if temp is not None:
         args.extend(["--md_temperature", str(temp)])
-    if salt:
+    if salt is not None:
         args.extend(["--md_salt_conc", str(salt)])
 
     # Validate and append clustering parameters if declared in configuration
-    cluster_cfg = md_cfg.get("clustering")
+    cluster_cfg = _optional_section(md_cfg, "clustering")
     if cluster_cfg:
         val_cluster = validate_clustering_config(config)
         args.extend(
@@ -904,18 +957,18 @@ def _build_analyze_args(config: Dict[str, Any]) -> list:
     return args
 
 
-def validate_analysis_sampling_config(config: Dict[str, Any]) -> Dict[str, Any]:
+def validate_analysis_sampling_config(config: ConfigDict) -> dict[str, float]:
     """
     Central Single Source of Truth validation for trajectory sampling stride.
     Guarantees that MM-PBSA, Clustering, and Stratification share an identical time grid.
     """
-    sampling_cfg = config.get("analysis_sampling") or config.get(
-        "md_simulation", {}
-    ).get("analysis_sampling")
+    sampling_cfg = _optional_section(config, "analysis_sampling")
+    if not sampling_cfg:
+        md_cfg = _optional_section(config, "md_simulation")
+        sampling_cfg = _optional_section(md_cfg, "analysis_sampling")
 
-    if not sampling_cfg or not isinstance(sampling_cfg, dict):
-        # Legacy tolerance check: inspect mmpbsa section if present
-        m_cfg = config.get("mmpbsa", {})
+    if not sampling_cfg:
+        m_cfg = _optional_section(config, "mmpbsa")
         if "start_ns" in m_cfg and "sample_interval_ps" in m_cfg:
             sampling_cfg = {
                 "start_ns": m_cfg["start_ns"],
@@ -954,7 +1007,7 @@ def validate_analysis_sampling_config(config: Dict[str, Any]) -> Dict[str, Any]:
     return {"start_ns": start_ns, "sample_interval_ps": interval_ps}
 
 
-def validate_mmpbsa_config(config: Dict[str, Any]) -> Dict[str, Any]:
+def validate_mmpbsa_config(config: ConfigDict) -> ConfigDict:
     """Strict Fail-Fast validation of MM-PBSA thermodynamic parameters."""
     mmpbsa_cfg = config.get("mmpbsa")
     if not mmpbsa_cfg or not isinstance(mmpbsa_cfg, dict):
@@ -1020,7 +1073,7 @@ def validate_mmpbsa_config(config: Dict[str, Any]) -> Dict[str, Any]:
     return mmpbsa_cfg
 
 
-def validate_clustering_config(config: Dict[str, Any]) -> Dict[str, Any]:
+def validate_clustering_config(config: ConfigDict) -> ConfigDict:
     """Strict Fail-Fast validation of conformational landscape clustering parameters."""
     md_cfg = config.get("md_simulation")
     if not md_cfg:
@@ -1153,7 +1206,7 @@ def validate_clustering_config(config: Dict[str, Any]) -> Dict[str, Any]:
     return cluster_cfg
 
 
-def validate_ligand_parametrization_config(config: Dict[str, Any]) -> Dict[str, Any]:
+def validate_ligand_parametrization_config(config: ConfigDict) -> ConfigDict:
     """Strict Fail-Fast validation for small molecule charge and forcefield parametrization."""
     md_cfg = config.get("md_simulation")
     if not md_cfg:
@@ -1229,21 +1282,21 @@ def validate_ligand_parametrization_config(config: Dict[str, Any]) -> Dict[str, 
     return param_cfg
 
 
-def _build_parametrize_args(config: Dict[str, Any]) -> list:
+def _build_parametrize_args(config: ConfigDict) -> list[str]:
     """Builds Nextflow command line arguments for the parametrization workflow."""
     param_cfg = validate_ligand_parametrization_config(config)
-    method = param_cfg["method"]
-    ff = param_cfg["forcefield"]
-    args = [
+    method = str(param_cfg["method"])
+    ff = str(param_cfg["forcefield"])
+    args: list[str] = [
         "--param_method",
         method,
         "--param_ff",
         ff,
     ]
     if method == "resp":
-        orca = param_cfg["orca"]
-        nprocs = int(orca["nprocs"])
-        maxcore = int(orca["maxcore_mb"])
+        orca = _require_section(param_cfg, "orca", "md.yaml")
+        nprocs = int(str(orca["nprocs"]))
+        maxcore = int(str(orca["maxcore_mb"]))
         total_mem_mb = (nprocs * maxcore) + 2048
         args.extend(
             [
@@ -1256,7 +1309,7 @@ def _build_parametrize_args(config: Dict[str, Any]) -> list:
             ]
         )
     elif method == "bcc":
-        bcc = param_cfg["bcc"]
+        bcc = _require_section(param_cfg, "bcc", "md.yaml")
         args.extend(
             [
                 "--bcc_scfconv",
@@ -1269,32 +1322,42 @@ def _build_parametrize_args(config: Dict[str, Any]) -> list:
 
 
 def build_nextflow_args(
-    config: Dict[str, Any], project_dir: Path, entrypoint: str
-) -> list:
+    config: ConfigDict, project_dir: Path, entrypoint: str
+) -> list[str]:
     """
     Translates dictionary of parameters into Nextflow CLI arguments with strict routing validation.
     Zero cross-contamination between domains.
     """
-    args = []
+    valid_entrypoints = {
+        "prepare",
+        "screen",
+        "dock",
+        "rescore",
+        "md-setup",
+        "dynamics",
+        "md-analyze",
+        "heal",
+        "parametrize",
+    }
+    if entrypoint not in valid_entrypoints:
+        raise ValueError(
+            f"FATAL: Unknown routing entrypoint '{entrypoint}'. Cannot build arguments."
+        )
 
-    # 1. Base Project Validations (Universal)
-    proj_cfg = config.get("project", {})
-    if not proj_cfg.get("name"):
+    proj_cfg = _require_section(config, "project", "project.yaml")
+    if "name" not in proj_cfg or not proj_cfg["name"]:
         raise ValueError("FATAL: 'project.name' in project.yaml is required!")
 
-    args.extend(
-        [
-            "--project_name",
-            str(proj_cfg["name"]),
-            "--outdir",
-            str(project_dir.resolve()),
-        ]
-    )
+    args: list[str] = [
+        "--project_name",
+        str(proj_cfg["name"]),
+        "--outdir",
+        str(project_dir.resolve()),
+    ]
 
-    # 2. Strict Domain Routing
     if entrypoint == "prepare":
         args.extend(_build_prep_args(config))
-    elif entrypoint in ["screen", "dock"]:
+    elif entrypoint in ("screen", "dock"):
         args.extend(_build_screen_args(config, project_dir))
     elif entrypoint == "rescore":
         args.extend(_build_rescore_args(config))
@@ -1304,13 +1367,7 @@ def build_nextflow_args(
         args.extend(_build_dynamics_args(config, project_dir))
     elif entrypoint == "md-analyze":
         args.extend(_build_analyze_args(config))
-    elif entrypoint == "heal":
-        pass  # Heal only requires the base project params mapped above
     elif entrypoint == "parametrize":
         args.extend(_build_parametrize_args(config))
-    else:
-        raise ValueError(
-            f"FATAL: Unknown routing entrypoint '{entrypoint}'. Cannot build arguments."
-        )
 
     return args
