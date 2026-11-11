@@ -5,47 +5,54 @@ Enforces stream cleaning in worker scratch without raw file duplication on disk.
 """
 
 import json
-import sys
-import shutil
-import re
-import subprocess
+import math
 from pathlib import Path
+import re
+import sys
+from typing import Final
 import numpy as np
 import pandas as pd
 from rich.console import Console
 from rich.table import Table
-from cli.core.db import (
-    get_session,
-    init_db,
-    Target,
-    ReceptorFrame,
-    Substance,
-    SubstanceState,
-    Pose,
-    System,
-    Trajectory,
-    ClusteringRun,
-    TrajectoryCluster,
-    MmpbsaRun,
-)
-from cli.core.runner import execute_nextflow
+from sqlalchemy.orm import Session
 from cli.core.config_loader import (
-    load_project_configs,
+    ConfigDict,
     build_nextflow_args,
-    validate_clustering_config,
+    load_project_configs,
     validate_analysis_sampling_config,
+    validate_clustering_config,
+    validate_mmpbsa_config,
 )
+from cli.core.db import (
+    ClusteringRun,
+    MmpbsaRun,
+    Pose,
+    ReceptorFrame,
+    SubstanceState,
+    System,
+    Target,
+    Trajectory,
+    TrajectoryCluster,
+    get_session,
+)
+from cli.core.runner import FRAMEWORK_DIR, execute_nextflow
 
-console = Console()
+BIN_DIR: Final[Path] = FRAMEWORK_DIR / "bin"
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
 
-FORBIDDEN_SCRATCH_TOKENS = [
+from stratify_mmpbsa import stratify_system_mmpbsa
+
+console: Final[Console] = Console()
+
+FORBIDDEN_SCRATCH_TOKENS: Final[tuple[str, ...]] = (
     "/work/",
     ".nextflow",
     "/tmp/",
     "slurm_tmp",
     "nfs_scratch",
     "nxf.",
-]
+)
 
 
 def assert_permanent_path(path: Path | str, context: str) -> Path:
@@ -65,11 +72,11 @@ def assert_permanent_path(path: Path | str, context: str) -> Path:
 
 
 def _query_trajectories(
-    session,
-    systems: list[str] | None = None,
-    target: str | None = None,
-    traj_names: list[str] | None = None,
-    target_status: str = "raw",
+    session: Session,
+    systems: list[str] | None,
+    target: str | None,
+    traj_names: list[str] | None,
+    target_status: str,
 ) -> list[Trajectory]:
     """
     Queries trajectories needing action based on DB status.
@@ -102,20 +109,18 @@ def _query_trajectories(
 
 
 def run_clean_traj(
-    systems: list[str] | None = None,
-    target: str | None = None,
-    traj_names: list[str] | None = None,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    systems: list[str] | None,
+    target: str | None,
+    traj_names: list[str] | None,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     """
     Cleans raw trajectories (PBC correction, fit, solvent strip).
     Streams chunks into worker scratch without duplicating raw files on storage.
     Automatically skips already cleaned trajectories.
     """
-    import math
-
     cwd = Path.cwd()
     session = get_session()
     configs = load_project_configs(cwd)
@@ -186,7 +191,13 @@ def run_clean_traj(
     profile_name = "local" if local else "slurm"
 
     ret_code = execute_nextflow(
-        "md-analyze", nf_args, cwd, profile=profile_name, resume=resume, configs=configs
+        "md-analyze",
+        nf_args,
+        cwd,
+        profile=profile_name,
+        resume=resume,
+        auto_clean=False,
+        configs=configs,
     )
     if ret_code != 0:
         console.print("[bold red]Nextflow trajectory cleaning failed.[/bold red]")
@@ -217,12 +228,12 @@ def run_clean_traj(
 
 
 def run_metrics(
-    systems: list[str] | None = None,
-    target: str | None = None,
-    traj_names: list[str] | None = None,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    systems: list[str] | None,
+    target: str | None,
+    traj_names: list[str] | None,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     """Calculates RMSD (Protein, Ligand, and Cofactors), RMSF, and Contacts on cleaned trajectories."""
     cwd = Path.cwd()
@@ -293,7 +304,13 @@ def run_metrics(
     profile_name = "local" if local else "slurm"
 
     ret_code = execute_nextflow(
-        "md-analyze", nf_args, cwd, profile=profile_name, resume=resume, configs=configs
+        "md-analyze",
+        nf_args,
+        cwd,
+        profile=profile_name,
+        resume=resume,
+        auto_clean=False,
+        configs=configs,
     )
     if ret_code != 0:
         console.print("[bold red]Nextflow metrics calculation failed.[/bold red]")
@@ -311,26 +328,44 @@ def run_metrics(
         summary_f = Path(item["metrics_dir"]) / "md_metrics_summary.json"
         plot_f = Path(item["metrics_dir"]) / "rmsd_plot.png"
         if summary_f.exists():
-            data = json.loads(summary_f.read_text())
-            p_mean = data.get("Prot_BB_RMSD_Mean_A", "-")
-            p_std = data.get("Prot_BB_RMSD_Std_A", "-")
+            data = json.loads(summary_f.read_text(encoding="utf-8"))
+            p_mean = (
+                str(data["Prot_BB_RMSD_Mean_A"])
+                if "Prot_BB_RMSD_Mean_A" in data
+                else "-"
+            )
+            p_std = (
+                str(data["Prot_BB_RMSD_Std_A"])
+                if "Prot_BB_RMSD_Std_A" in data
+                else "-"
+            )
             prot_str = f"{p_mean} ± {p_std}" if p_mean != "-" else "-"
 
             lig_str = "-"
-            cof_strs = []
-            for m_key, m_val in data.get("Molecules", {}).items():
+            cof_strs: list[str] = []
+            mols_dict = (
+                data["Molecules"]
+                if ("Molecules" in data and isinstance(data["Molecules"], dict))
+                else {}
+            )
+            for m_key, m_val in mols_dict.items():
+                if not isinstance(m_val, dict):
+                    continue
+                mean_v = str(m_val["Mean_A"]) if "Mean_A" in m_val else "-"
+                std_v = str(m_val["Std_A"]) if "Std_A" in m_val else "-"
                 if m_key.startswith("Lig_"):
-                    lig_str = f"{m_val.get('Mean_A', '-')} ± {m_val.get('Std_A', '-')}"
+                    lig_str = f"{mean_v} ± {std_v}"
                 elif m_key.startswith("Cofactor_"):
                     c_name = m_key.replace("Cofactor_", "").replace("_RMSD_A", "")
-                    cof_strs.append(f"{c_name}: {m_val.get('Mean_A', '-')}")
+                    cof_strs.append(f"{c_name}: {mean_v}")
 
             cof_display = ", ".join(cof_strs) if cof_strs else "None"
             if plot_f.exists():
-                try:
-                    rel_plot = str(plot_f.relative_to(cwd))
-                except ValueError:
-                    rel_plot = str(plot_f)
+                rel_plot = (
+                    str(plot_f.relative_to(cwd))
+                    if plot_f.is_relative_to(cwd)
+                    else str(plot_f)
+                )
             else:
                 rel_plot = "-"
             table.add_row(item["name"], prot_str, lig_str, cof_display, rel_plot)
@@ -340,11 +375,11 @@ def run_metrics(
 
 
 def save_clustering_to_db(
-    session,
+    session: Session,
     sys_obj: System,
     manifest_path: Path,
-    custom_name: str | None = None,
-    overwrite: bool = False,
+    custom_name: str | None,
+    overwrite: bool,
 ) -> ClusteringRun:
     """
     Atomically registers pure analytical clustering run and its macro-basins into SQLite 3NF.
@@ -400,6 +435,14 @@ def save_clustering_to_db(
         session.delete(ex_run)
         session.flush()
 
+    feat_meta = (
+        manifest["feature_metadata"]
+        if (
+            "feature_metadata" in manifest
+            and isinstance(manifest["feature_metadata"], dict)
+        )
+        else {}
+    )
     c_run = ClusteringRun(
         system_id=sys_obj.id,
         name=run_name,
@@ -409,14 +452,18 @@ def save_clustering_to_db(
         dim_reduction=eff_dim,
         start_ns=start_ns,
         sample_interval_ps=interval_ps,
-        parameters_dict=manifest.get("feature_metadata", {}),
+        parameters_dict=feat_meta,
         path_labels=str(labels_p.resolve()),
         path_time_map=str(time_map_p.resolve()),
     )
     session.add(c_run)
     session.flush()
 
-    basins = manifest.get("basins", [])
+    basins = (
+        manifest["basins"]
+        if ("basins" in manifest and isinstance(manifest["basins"], list))
+        else []
+    )
     for b in basins:
         tc = TrajectoryCluster(
             clustering_run_id=c_run.id,
@@ -440,11 +487,11 @@ def save_clustering_to_db(
 
 def run_extract_medoids(
     clustering: str,
-    system: str | None = None,
-    ranks: str | None = None,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    system: str | None,
+    ranks: str | None,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     """
     Dedicated on-demand extractor: orchestrates medoid complex extraction on Slurm cluster nodes.
@@ -550,24 +597,29 @@ def run_extract_medoids(
             for c in sys_obj.cofactors
         ]
 
-        plan_tasks.append(
-            {
-                "task_id": f"{sys_obj.name}_{c_run.name}",
-                "system_name": sys_obj.name,
-                "target_name": target_obj.name,
-                "clustering_name": c_run.name,
-                "parent_frame_name": parent_frame.name,
-                "parent_frame_id": parent_frame.id,
-                "feature_group": c_run.feature_group,
-                "align_group": c_run.align_group,
-                "dim_reduction": c_run.dim_reduction,
-                "ref_pdb": str(ref_pdb_path),
-                "clean_xtcs": clean_xtcs,
-                "clusters": clusters_spec,
-                "ligand": lig_spec,
-                "cofactors": cofactors_spec,
-            }
-        )
+        task_id = f"{sys_obj.name}_{c_run.name}"
+        task_payload = {
+            "task_id": task_id,
+            "system_name": sys_obj.name,
+            "target_name": target_obj.name,
+            "clustering_name": c_run.name,
+            "parent_frame_name": parent_frame.name,
+            "parent_frame_id": parent_frame.id,
+            "feature_group": c_run.feature_group,
+            "align_group": c_run.align_group,
+            "dim_reduction": c_run.dim_reduction,
+            "ref_pdb": str(ref_pdb_path),
+            "clean_xtcs": clean_xtcs,
+            "clusters": clusters_spec,
+            "ligand": lig_spec,
+            "cofactors": cofactors_spec,
+        }
+        specs_dir = cwd / "reports" / "clusters" / sys_obj.name
+        specs_dir.mkdir(parents=True, exist_ok=True)
+        spec_file = specs_dir / f"{task_id}_medoids_spec.json"
+        spec_file.write_text(json.dumps(task_payload, indent=2), encoding="utf-8")
+        task_payload["spec_json"] = str(spec_file.resolve())
+        plan_tasks.append(task_payload)
 
     if not plan_tasks:
         session.close()
@@ -595,7 +647,13 @@ def run_extract_medoids(
 
     profile_name = "local" if local else "slurm"
     ret_code = execute_nextflow(
-        "md-analyze", nf_args, cwd, profile=profile_name, resume=resume, configs=configs
+        "md-analyze",
+        nf_args,
+        cwd,
+        profile=profile_name,
+        resume=resume,
+        auto_clean=False,
+        configs=configs,
     )
 
     if ret_code != 0:
@@ -705,8 +763,9 @@ def run_extract_medoids(
         )
 
         frame_obj = (
-            frame_cache.get(f_name)
-            or session.query(ReceptorFrame).filter_by(name=f_name).first()
+            frame_cache[f_name]
+            if f_name in frame_cache
+            else session.query(ReceptorFrame).filter_by(name=f_name).first()
         )
         if not frame_obj:
             session.close()
@@ -714,7 +773,11 @@ def run_extract_medoids(
                 f"FATAL: ReceptorFrame '{f_name}' referenced by pose '{p_name}' not found!"
             )
 
-        state_obj = session.query(SubstanceState).get(int(st_id_str))
+        state_obj = (
+            session.query(SubstanceState)
+            .filter_by(id=int(st_id_str))
+            .first()
+        )
         if not state_obj:
             session.close()
             raise ValueError(
@@ -752,12 +815,19 @@ def run_extract_medoids(
         _, t_name, s_name, f_name, lig_pname, cof_names_str = parts
         t_obj = session.query(Target).filter_by(name=t_name).first()
         frame_obj = (
-            frame_cache.get(f_name)
-            or session.query(ReceptorFrame).filter_by(name=f_name).first()
+            frame_cache[f_name]
+            if f_name in frame_cache
+            else session.query(ReceptorFrame).filter_by(name=f_name).first()
         )
 
-        lig_pose = pose_cache.get(lig_pname) or (
-            session.query(Pose).filter_by(name=lig_pname).first() if lig_pname else None
+        lig_pose = (
+            pose_cache[lig_pname]
+            if lig_pname in pose_cache
+            else (
+                session.query(Pose).filter_by(name=lig_pname).first()
+                if lig_pname
+                else None
+            )
         )
         cofactor_poses = []
         if cof_names_str:
@@ -765,8 +835,11 @@ def run_extract_medoids(
                 c_name_clean = cp.strip()
                 if c_name_clean:
                     found_cof = (
-                        pose_cache.get(c_name_clean)
-                        or session.query(Pose).filter_by(name=c_name_clean).first()
+                        pose_cache[c_name_clean]
+                        if c_name_clean in pose_cache
+                        else session.query(Pose)
+                        .filter_by(name=c_name_clean)
+                        .first()
                     )
                     if found_cof:
                         cofactor_poses.append(found_cof)
@@ -801,24 +874,24 @@ def run_extract_medoids(
 
 
 def run_cluster(
-    systems: list[str] | None = None,
-    target: str | None = None,
-    traj_names: list[str] | None = None,
-    align_group: str | None = None,
-    cluster_group: str | None = None,
-    dim_reduction: str | None = None,
-    algorithm: str | None = None,
-    n_clusters: int | None = None,
-    rmsd_cutoff: float | None = None,
-    min_population: float | None = None,
-    name: str | None = None,
-    save: bool = False,
-    overwrite: bool = False,
-    auto: bool = False,
-    force: bool = False,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    systems: list[str] | None,
+    target: str | None,
+    traj_names: list[str] | None,
+    align_group: str | None,
+    cluster_group: str | None,
+    dim_reduction: str | None,
+    algorithm: str | None,
+    n_clusters: int | None,
+    rmsd_cutoff: float | None,
+    min_population: float | None,
+    name: str | None,
+    save: bool,
+    overwrite: bool,
+    auto: bool,
+    force: bool,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     """
     Orchestrates conformational macro-basin clustering via PCA/TICA + UMAP and K-Means medoids.
@@ -831,47 +904,55 @@ def run_cluster(
     cluster_cfg = validate_clustering_config(configs)
 
     # Apply explicit CLI overrides onto configuration dictionary before Nextflow argument construction
-    eff_align = align_group if align_group is not None else cluster_cfg["align_group"]
+    eff_align = (
+        align_group
+        if align_group is not None
+        else str(cluster_cfg["align_group"])
+    )
     eff_cluster = (
-        cluster_group if cluster_group is not None else cluster_cfg["cluster_group"]
+        cluster_group
+        if cluster_group is not None
+        else str(cluster_cfg["cluster_group"])
     )
     eff_dim = (
-        dim_reduction if dim_reduction is not None else cluster_cfg["dim_reduction"]
+        dim_reduction
+        if dim_reduction is not None
+        else str(cluster_cfg["dim_reduction"])
     )
     eff_algo = (
-        algorithm if algorithm is not None else cluster_cfg.get("algorithm", "hdbscan")
+        algorithm if algorithm is not None else str(cluster_cfg["algorithm"])
     )
-    eff_k = n_clusters if n_clusters is not None else cluster_cfg.get("n_clusters", 3)
+    eff_k = (
+        n_clusters if n_clusters is not None else int(str(cluster_cfg["n_clusters"]))
+    )
     eff_cutoff = (
-        rmsd_cutoff if rmsd_cutoff is not None else cluster_cfg.get("rmsd_cutoff", 1.5)
+        rmsd_cutoff
+        if rmsd_cutoff is not None
+        else float(str(cluster_cfg["rmsd_cutoff"]))
     )
     eff_min_pop = (
         min_population
         if min_population is not None
-        else cluster_cfg["min_cluster_population"]
+        else float(str(cluster_cfg["min_cluster_population"]))
     )
 
-    configs.setdefault("md_simulation", {}).setdefault("clustering", {})[
-        "align_group"
-    ] = eff_align
-    configs.setdefault("md_simulation", {}).setdefault("clustering", {})[
-        "cluster_group"
-    ] = eff_cluster
-    configs.setdefault("md_simulation", {}).setdefault("clustering", {})[
-        "dim_reduction"
-    ] = eff_dim
-    configs.setdefault("md_simulation", {}).setdefault("clustering", {})[
-        "algorithm"
-    ] = eff_algo
-    configs.setdefault("md_simulation", {}).setdefault("clustering", {})[
-        "rmsd_cutoff"
-    ] = eff_cutoff
-    configs.setdefault("md_simulation", {}).setdefault("clustering", {})[
-        "n_clusters"
-    ] = eff_k
-    configs.setdefault("md_simulation", {}).setdefault("clustering", {})[
-        "min_cluster_population"
-    ] = eff_min_pop
+    if "md_simulation" not in configs or not isinstance(
+        configs["md_simulation"], dict
+    ):
+        configs["md_simulation"] = {}
+    md_sim_dict = configs["md_simulation"]
+    if "clustering" not in md_sim_dict or not isinstance(
+        md_sim_dict["clustering"], dict
+    ):
+        md_sim_dict["clustering"] = {}
+    md_clust_dict = md_sim_dict["clustering"]
+    md_clust_dict["align_group"] = eff_align
+    md_clust_dict["cluster_group"] = eff_cluster
+    md_clust_dict["dim_reduction"] = eff_dim
+    md_clust_dict["algorithm"] = eff_algo
+    md_clust_dict["rmsd_cutoff"] = eff_cutoff
+    md_clust_dict["n_clusters"] = eff_k
+    md_clust_dict["min_cluster_population"] = eff_min_pop
 
     trajs = _query_trajectories(
         session, systems, target, traj_names, target_status="cleaned"
@@ -892,15 +973,17 @@ def run_cluster(
             session.close()
             sys.exit(1)
 
-    by_sys = {}
+    by_sys: dict[int, list[Trajectory]] = {}
     for t in trajs:
-        by_sys.setdefault(t.system_id, []).append(t)
+        if t.system_id not in by_sys:
+            by_sys[t.system_id] = []
+        by_sys[t.system_id].append(t)
 
     plan_list = []
     sys_lookup = {}
 
     for sys_id, t_list in by_sys.items():
-        sys_obj = session.query(System).get(sys_id)
+        sys_obj = session.query(System).filter(System.id == sys_id).one()
         sys_lookup[sys_obj.name] = (sys_obj, t_list)
 
         clean_xtcs = [str(Path(t.path_clean_xtc).resolve()) for t in t_list]
@@ -968,6 +1051,7 @@ def run_cluster(
         cwd,
         profile=profile_name,
         resume=resume_flag,
+        auto_clean=False,
         configs=configs,
     )
     if ret_code != 0:
@@ -1012,7 +1096,11 @@ def run_cluster(
         with open(m_path, "r", encoding="utf-8") as jf:
             manifest = json.load(jf)
 
-        basins = manifest.get("basins", [])
+        basins = (
+            manifest["basins"]
+            if ("basins" in manifest and isinstance(manifest["basins"], list))
+            else []
+        )
         if not basins:
             console.print(
                 f"[yellow]Warning: No basins found in manifest for system '{sys_name}'.[/yellow]"
@@ -1062,8 +1150,16 @@ def run_cluster(
         if not recommended_ranks and basins:
             recommended_ranks.append(1)
 
-        html_report_name = Path(manifest.get("html_report", "")).name
-        pml_session_name = Path(manifest.get("pymol_session", "")).name
+        html_report_name = (
+            Path(str(manifest["html_report"])).name
+            if "html_report" in manifest
+            else ""
+        )
+        pml_session_name = (
+            Path(str(manifest["pymol_session"])).name
+            if "pymol_session" in manifest
+            else ""
+        )
 
         html_report_path = assert_permanent_path(
             m_path.parent / html_report_name, "Interactive Landscape HTML"
@@ -1080,7 +1176,7 @@ def run_cluster(
             f"🔍 [bold cyan]Portable PyMOL 3D Session:[/bold cyan] pymol {pml_session_path}\n"
         )
 
-        should_save = save or auto
+        should_save = save if save else auto
         chosen_name = name
         if not should_save and sys.stdin.isatty():
             try:
@@ -1089,7 +1185,7 @@ def run_cluster(
                     .strip()
                     .lower()
                 )
-                should_save = user_input in ["y", "yes"]
+                should_save = user_input in ("y", "yes")
                 if should_save and not chosen_name:
                     def_name = f"{re.sub(r'[^a-zA-Z0-9_]', '_', eff_cluster).strip('_')}_{manifest['algorithm']}"
                     name_input = input(
@@ -1100,7 +1196,7 @@ def run_cluster(
                 console.print(
                     "\n[yellow]Preview closed. Database not modified.[/yellow]"
                 )
-                return
+                sys.exit(0)
 
         if should_save:
             session_save = get_session()
@@ -1123,9 +1219,9 @@ def run_cluster(
 
 def run_flag_traj(
     trajectory: str,
-    status: str = "drifted",
-    disable: bool = False,
-    enable: bool = False,
+    status: str,
+    disable: bool,
+    enable: bool,
 ) -> None:
     """Marks a trajectory as drifted, disabled, or cleaned to control inclusion in downstream analysis."""
     session = get_session()
@@ -1153,21 +1249,21 @@ def run_flag_traj(
     console.print(
         f"[bold green]✓ Updated trajectory '{traj_name}': status '{old_status}' -> '{new_status}'[/bold green]"
     )
-    if new_status in ["drifted", "disabled"]:
+    if new_status in ("drifted", "disabled"):
         console.print(
-            f"[yellow]Trajectory is now excluded from clustering. 'sbdd md' will detect missing replicates.[/yellow]"
+            "[yellow]Trajectory is now excluded from clustering. 'sbdd md' will detect missing replicates.[/yellow]"
         )
 
 
 def run_md_analyze(
-    traj: str | None = None,
-    tpr: str | None = None,
-    topol: str | None = None,
-    ndx: str | None = None,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
-    clean_scratch: bool = False,
+    traj: str | None,
+    tpr: str | None,
+    topol: str | None,
+    ndx: str | None,
+    urgent: bool,
+    local: bool,
+    resume: bool,
+    clean_scratch: bool,
 ) -> None:
     """Run trajectory PBC fix, metrics, and MM-PBSA standalone."""
     cwd = Path.cwd()
@@ -1202,10 +1298,10 @@ def run_md_analyze(
 
 
 def run_stratify(
-    system: str | None = None,
-    all_systems: bool = False,
-    clustering: str | None = None,
-    temp_k: float | None = None,
+    system: str | None,
+    all_systems: bool,
+    clustering: str | None,
+    temp_k: float | None,
 ) -> None:
     """
     CLI handler for 'sbdd traj-stratify'.
@@ -1217,6 +1313,9 @@ def run_stratify(
     configs = load_project_configs(cwd)
     cluster_cfg = validate_clustering_config(configs)
     plateau_cfg = cluster_cfg["plateau_detection"]
+    if not isinstance(plateau_cfg, dict):
+        session.close()
+        raise ValueError("FATAL: 'plateau_detection' config must be a dictionary!")
 
     target_systems = []
     if system and not all_systems:
@@ -1226,7 +1325,6 @@ def run_stratify(
             raise ValueError(f"FATAL: System '{system}' not found in database!")
         target_systems = [sys_obj]
     else:
-        # Default behavior or --all: process all systems that have both MmpbsaRun and ClusteringRun
         target_systems = (
             session.query(System)
             .filter(System.mmpbsa_runs.any(), System.clustering_runs.any())
@@ -1243,15 +1341,6 @@ def run_stratify(
     console.print(
         f"[bold cyan]Stratifying free energy across {len(target_systems)} physical system(s)...[/bold cyan]\n"
     )
-
-    stratify_bin = (
-        Path(__file__).resolve().parent.parent.parent / "bin" / "stratify_mmpbsa.py"
-    )
-    if not stratify_bin.exists():
-        session.close()
-        raise FileNotFoundError(
-            f"FATAL: Stratification worker not found at {stratify_bin}"
-        )
 
     mmpbsa_reports_dir = cwd / "reports" / "mmpbsa"
 
@@ -1343,54 +1432,38 @@ def run_stratify(
             json.dumps(rep_manifest_data, indent=2), encoding="utf-8"
         )
 
-        cmd = [
-            sys.executable,
-            str(stratify_bin.resolve()),
-            "--system",
-            sys_obj.name,
-            "--labels",
-            str(target_c_run.path_labels),
-            "--time_map",
-            str(target_c_run.path_time_map),
-            "--replicates_manifest",
-            str(rep_manifest_file.resolve()),
-            "--temp_k",
-            str(effective_temp),
-            "--paradigm",
-            str(plateau_cfg["paradigm"]),
-            "--smoothing_tau_ns",
-            str(plateau_cfg["smoothing_tau_ns"]),
-            "--significance_z_crit",
-            str(plateau_cfg["significance_z_crit"]),
-            "--dilation_buffer_ns",
-            str(plateau_cfg["dilation_buffer_ns"]),
-            "--min_dwell_ns",
-            str(plateau_cfg["min_dwell_ns"]),
-            "--out_json",
-            str(out_json.resolve()),
-            "--out_plot",
-            str(out_plot.resolve()),
-            "--out_timeseries",
-            str(out_ts.resolve()),
-        ]
-        if plateau_cfg["enforce_cluster_continuity"]:
-            cmd.append("--enforce_cluster_continuity")
+        strat_data = stratify_system_mmpbsa(
+            system_name=sys_obj.name,
+            labels_path=Path(target_c_run.path_labels),
+            time_map_path=Path(target_c_run.path_time_map),
+            manifest_records=rep_manifest_data,
+            temp_k=effective_temp,
+            paradigm=str(plateau_cfg["paradigm"]),
+            smoothing_tau_ns=float(str(plateau_cfg["smoothing_tau_ns"])),
+            significance_z_crit=float(str(plateau_cfg["significance_z_crit"])),
+            dilation_buffer_ns=float(str(plateau_cfg["dilation_buffer_ns"])),
+            min_dwell_ns=float(str(plateau_cfg["min_dwell_ns"])),
+            enforce_cluster_continuity=bool(
+                plateau_cfg["enforce_cluster_continuity"]
+            ),
+            out_json=out_json.resolve(),
+            out_plot=out_plot.resolve(),
+            out_timeseries=out_ts.resolve(),
+        )
 
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            session.close()
-            raise RuntimeError(
-                f"FATAL: Stratification failed for '{sys_obj.name}':\n{res.stderr}\n{res.stdout}"
-            )
-
-        with open(out_json, "r", encoding="utf-8") as f:
-            strat_data = json.load(f)
-
-        boltz_total = float(strat_data["boltzmann_total_delta_g"])
+        boltz_total = float(str(strat_data["boltzmann_total_delta_g"]))
         m_run.delta_g_boltzmann_total = boltz_total
 
+        clusters_list = (
+            strat_data["clusters"]
+            if (
+                "clusters" in strat_data
+                and isinstance(strat_data["clusters"], list)
+            )
+            else []
+        )
         cluster_stats_map = {
-            item["cluster_id"]: item for item in strat_data.get("clusters", [])
+            int(item["cluster_id"]): item for item in clusters_list
         }
         for tc in target_c_run.clusters:
             if tc.cluster_index in cluster_stats_map:
@@ -1414,7 +1487,7 @@ def run_stratify(
         )
         table.add_column("Std Dev (kcal/mol)", justify="right")
 
-        for c_info in strat_data.get("clusters", []):
+        for c_info in clusters_list:
             table.add_row(
                 f"Basin #{c_info['cluster_id']}",
                 str(c_info["plateau_samples"]),
@@ -1477,23 +1550,32 @@ def _extract_mae_membrane_thickness(mae_path: Path) -> float | None:
     return None
 
 
-def _resolve_system_membrane_thickness(sys_obj: System, configs: dict) -> float | None:
+def _resolve_system_membrane_thickness(
+    sys_obj: System, configs: ConfigDict
+) -> float | None:
     """
     Resolves physical membrane thickness (Å) for a System:
     1. Checks System.environment_dict['membrane_thickness'] if recorded.
     2. Walks ReceptorFrame -> parent_frame lineage to read r_psp_Prime_Membrane_Thickness from .mae.
     3. Checks explicit membrane.thickness in membrane.yaml if provided.
     """
-    is_mem = bool(configs.get("membrane", {}).get("enabled", False))
+    mem_cfg = (
+        configs["membrane"]
+        if ("membrane" in configs and isinstance(configs["membrane"], dict))
+        else {}
+    )
+    is_mem = bool(mem_cfg["enabled"]) if "enabled" in mem_cfg else False
     if not is_mem:
         return None
 
-    env_thick = sys_obj.environment_dict.get("membrane_thickness")
-    if env_thick is not None:
-        return float(env_thick)
+    env_dict = sys_obj.environment_dict
+    if "membrane_thickness" in env_dict and isinstance(
+        env_dict["membrane_thickness"], (int, float, str)
+    ):
+        return float(env_dict["membrane_thickness"])
 
     curr_frame = sys_obj.receptor_frame
-    visited = set()
+    visited: set[int] = set()
     while curr_frame and curr_frame.id not in visited:
         visited.add(curr_frame.id)
         if curr_frame.path_mae:
@@ -1502,9 +1584,10 @@ def _resolve_system_membrane_thickness(sys_obj: System, configs: dict) -> float 
                 return thick
         curr_frame = curr_frame.parent_frame
 
-    cfg_thick = configs.get("membrane", {}).get("thickness")
-    if cfg_thick is not None:
-        return float(cfg_thick)
+    if "thickness" in mem_cfg and isinstance(
+        mem_cfg["thickness"], (int, float, str)
+    ):
+        return float(mem_cfg["thickness"])
 
     raise ValueError(
         f"FATAL: Membrane is enabled for system '{sys_obj.name}', but membrane thickness could not be "
@@ -1513,12 +1596,12 @@ def _resolve_system_membrane_thickness(sys_obj: System, configs: dict) -> float 
 
 
 def run_mmpbsa(
-    systems: list[str] | None = None,
-    target: str | None = None,
-    traj_names: list[str] | None = None,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    systems: list[str] | None,
+    target: str | None,
+    traj_names: list[str] | None,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     """
     CLI handler for 'sbdd traj-mmpbsa': standalone free energy calculations.
@@ -1614,7 +1697,13 @@ def run_mmpbsa(
     profile_name = "local" if local else "slurm"
 
     ret_code = execute_nextflow(
-        "md-analyze", nf_args, cwd, profile=profile_name, resume=resume, configs=configs
+        "md-analyze",
+        nf_args,
+        cwd,
+        profile=profile_name,
+        resume=resume,
+        auto_clean=False,
+        configs=configs,
     )
     if ret_code != 0:
         session.close()
@@ -1640,12 +1729,17 @@ def run_mmpbsa(
             session.close()
             raise ValueError(f"FATAL: Corrupted line in {receipt_file}: '{line}'")
         r_sys, r_rep_str, r_csv_path = parts
-        receipt_by_sys.setdefault(r_sys, []).append(
+        if r_sys not in receipt_by_sys:
+            receipt_by_sys[r_sys] = []
+        receipt_by_sys[r_sys].append(
             (int(r_rep_str), assert_permanent_path(r_csv_path, "MM-PBSA CSV"))
         )
 
     unique_sys_names = sorted(list(set(item["rec_id"] for item in plan_list)))
     registered_runs = 0
+    val_mmpbsa_cfg = validate_mmpbsa_config(configs)
+    eff_temp = float(str(val_mmpbsa_cfg["temperature"]))
+    eff_salt = float(str(val_mmpbsa_cfg["salt_conc"]))
 
     for sys_name in unique_sys_names:
         sys_obj = session.query(System).filter_by(name=sys_name).first()
@@ -1655,7 +1749,10 @@ def run_mmpbsa(
                 f"FATAL: Target System '{sys_name}' declared in plan is not registered in SQLite database!"
             )
 
-        sys_rep_entries = sorted(receipt_by_sys.get(sys_name, []), key=lambda x: x[0])
+        raw_rep_entries = (
+            receipt_by_sys[sys_name] if sys_name in receipt_by_sys else []
+        )
+        sys_rep_entries = sorted(raw_rep_entries, key=lambda x: x[0])
         if not sys_rep_entries:
             session.close()
             raise FileNotFoundError(
@@ -1720,8 +1817,8 @@ def run_mmpbsa(
                 system_id=sys_obj.id,
                 start_ns=eff_start_ns,
                 sample_interval_ps=eff_interval_ps,
-                temperature=float(configs.get("mmpbsa", {}).get("temperature", 310.15)),
-                salt_conc=float(configs.get("mmpbsa", {}).get("salt_conc", 0.15)),
+                temperature=eff_temp,
+                salt_conc=eff_salt,
                 path_csv=str(consolidated_csv.resolve()),
                 delta_g_overall_mean=round(sys_mean, 3),
                 delta_g_overall_sem=round(sys_sem, 3),
@@ -1730,10 +1827,8 @@ def run_mmpbsa(
         else:
             ex_run.start_ns = eff_start_ns
             ex_run.sample_interval_ps = eff_interval_ps
-            ex_run.temperature = float(
-                configs.get("mmpbsa", {}).get("temperature", 310.15)
-            )
-            ex_run.salt_conc = float(configs.get("mmpbsa", {}).get("salt_conc", 0.15))
+            ex_run.temperature = eff_temp
+            ex_run.salt_conc = eff_salt
             ex_run.delta_g_overall_mean = round(sys_mean, 3)
             ex_run.delta_g_overall_sem = round(sys_sem, 3)
             ex_run.path_csv = str(consolidated_csv.resolve())
