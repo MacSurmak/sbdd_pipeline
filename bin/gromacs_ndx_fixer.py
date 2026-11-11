@@ -4,18 +4,26 @@ File: src/utils/gromacs_utils.py
 Description: Safe topology and index manipulations for GROMACS.
 Builds thermostat groups strictly by dictionary name lookup, NO index offsets.
 """
-import os
-import sys
-import shutil
+import argparse
 import logging
-import subprocess
+import os
 from pathlib import Path
-from typing import Dict, List, Set
+import shutil
+import subprocess
+import sys
+from typing import Final, Set
+import MDAnalysis as mda
+
+SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from utils.gmx_helpers import ensure_complex_ndx_group, parse_ndx, write_ndx_group
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 
-def get_gmx_binary(config: dict = None) -> str:
+def get_gmx_binary() -> str:
     """
     Strictly validates and returns the system GROMACS binary 'gmx' from PATH.
     """
@@ -25,20 +33,13 @@ def get_gmx_binary(config: dict = None) -> str:
     return "gmx"
 
 
-# Add script directory to sys.path for absolute imports
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from utils.gmx_helpers import parse_ndx, write_ndx_group, ensure_complex_ndx_group
-
-
-def add_mmpbsa_groups(ndx_path: Path, pdb_path: Path, ligand_name: str):
+def add_mmpbsa_groups(ndx_path: Path, pdb_path: Path, ligand_name: str) -> None:
     """
     Creates [ MMPBSA_LIG ] and [ MMPBSA_REC ] in clean index.ndx without heuristics.
     MMPBSA_LIG: strictly atoms of the active ligand.
     MMPBSA_REC: all other atoms in the dry complex (Protein + Cofactors + Ions).
     MMPBSA_REC + MMPBSA_LIG == COMPLEX.
     """
-    import MDAnalysis as mda
-
     if not ligand_name or not ligand_name.strip():
         raise ValueError(
             "FATAL: ligand_name must be explicitly provided for MM-PBSA groups!"
@@ -62,7 +63,7 @@ def add_mmpbsa_groups(ndx_path: Path, pdb_path: Path, ligand_name: str):
     lig_ids = [int(a.id) for a in lig_atoms]
     rec_ids = [int(a.id) for a in rec_atoms]
 
-    with open(ndx_path, "a") as f:
+    with open(ndx_path, "a", encoding="utf-8") as f:
         write_ndx_group(f, "MMPBSA_LIG", lig_ids)
         write_ndx_group(f, "MMPBSA_REC", rec_ids)
 
@@ -71,11 +72,9 @@ def add_mmpbsa_groups(ndx_path: Path, pdb_path: Path, ligand_name: str):
     )
 
 
-def add_pocket_group(ndx_path: Path, pdb_path: Path, ligand_name: str):
+def add_pocket_group(ndx_path: Path, pdb_path: Path, ligand_name: str) -> None:
     """Selects protein residues within 5.0 A of ligand plus ligand itself."""
-    import MDAnalysis as mda
-
-    if not ligand_name:
+    if not ligand_name or not ligand_name.strip():
         raise ValueError(
             "FATAL: ligand_name must be explicitly provided to generate the Pocket group."
         )
@@ -84,23 +83,29 @@ def add_pocket_group(ndx_path: Path, pdb_path: Path, ligand_name: str):
     lig_res = ligand_name.strip().upper()
     lig_atoms = u.select_atoms(f"resname {lig_res}")
     if len(lig_atoms) == 0:
-        pocket = u.select_atoms("protein")
-    else:
-        pocket = u.select_atoms(
-            f"(same residue as (protein and around 5.0 resname {lig_res})) or resname {lig_res}"
+        raise ValueError(
+            f"FATAL: Ligand residue '{lig_res}' not found in {pdb_path.name} for Pocket group!"
         )
-        if len(pocket) == 0:
-            pocket = u.select_atoms("protein")
+
+    pocket = u.select_atoms(
+        f"(same residue as (protein and around 5.0 resname {lig_res})) or resname {lig_res}"
+    )
+    if len(pocket) == 0:
+        raise ValueError(
+            f"FATAL: Pocket selection around '{lig_res}' resolved to 0 atoms in {pdb_path.name}!"
+        )
 
     atom_ids = list(map(int, pocket.atoms.ids))
-    with open(ndx_path, "a") as f:
+    with open(ndx_path, "a", encoding="utf-8") as f:
         write_ndx_group(f, "Pocket", atom_ids)
     logging.info(
         f"Injected [ Pocket ] group ({len(atom_ids)} atoms around {lig_res}) into {ndx_path}"
     )
 
 
-def add_thermostat_groups_by_name(ndx_path: Path, water_names: str, ion_names: str):
+def add_thermostat_groups_by_name(
+    ndx_path: Path, water_names: str, ion_names: str
+) -> None:
     """
     Builds PROT_LIG and SOL_ION groups strictly by string matching config names.
     """
@@ -150,7 +155,7 @@ def generate_native_posre_from_ndx(
     group_name: str,
     fc: int,
     out_itp: Path,
-):
+) -> None:
     """
     Natively generates GROMACS position restraints using `gmx genrestr` directly from an index group.
     Zero manual atom name parsing.
@@ -192,6 +197,9 @@ def generate_native_posre_from_ndx(
         input=f"{matched_group}\n",
         capture_output=True,
         text=True,
+        env=os.environ.copy(),
+        timeout=600,
+        check=False,
     )
     if res.returncode != 0:
         raise RuntimeError(
@@ -207,11 +215,11 @@ def generate_posre(
     forces_str: str,
     water_names: str,
     ion_names: str,
-    ndx_path: Path = None,
-    pdb_path: Path = None,
-    prod_group: str = "",
-    prod_fc: int = 0,
-):
+    ndx_path: Path | None,
+    pdb_path: Path | None,
+    prod_group: str,
+    prod_fc: int,
+) -> None:
     """Parses topology and dynamically generates position restraints strictly based on user configuration."""
     if not forces_str or not forces_str.strip():
         raise ValueError(
@@ -337,9 +345,7 @@ def generate_posre(
         )
 
 
-if __name__ == "__main__":
-    import argparse
-
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ndx", required=True)
     parser.add_argument("--top", required=False)
@@ -412,3 +418,7 @@ if __name__ == "__main__":
         if not args.pdb:
             raise ValueError("FATAL: --pdb is strictly required for add_mmpbsa_groups")
         add_mmpbsa_groups(Path(args.ndx), Path(args.pdb), args.ligand)
+
+
+if __name__ == "__main__":
+    main()

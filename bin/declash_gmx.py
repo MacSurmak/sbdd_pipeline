@@ -37,16 +37,21 @@ Recommended workflow
 from __future__ import annotations
 
 import argparse
-import math
-import re
 from dataclasses import dataclass
+import json
+import math
+import os
 from pathlib import Path
+import re
+import socket
+import time
 from typing import Dict, List, Tuple
 
 import numpy as np
+import parmed as pmd
 
 
-def read_text_with_includes(path: Path, max_depth: int = 20) -> str:
+def read_text_with_includes(path: Path, max_depth: int) -> str:
     """Recursively expand #include lines if the include file exists locally."""
     seen: set[Path] = set()
 
@@ -88,8 +93,8 @@ def read_gro(
         raise ValueError(f"{path}: declared {nat} atoms, but file is truncated.")
     coords = np.zeros((nat, 3), dtype=np.float64)
     resid = np.zeros(nat, dtype=np.int32)
-    resname = np.empty(nat, dtype=object)
-    atomname = np.empty(nat, dtype=object)
+    resname = np.empty(nat, dtype="U8")
+    atomname = np.empty(nat, dtype="U8")
 
     for i in range(nat):
         l = lines[2 + i]
@@ -112,7 +117,7 @@ def write_gro(
     resname: np.ndarray,
     atomname: np.ndarray,
     box: np.ndarray,
-):
+) -> None:
     nat = coords.shape[0]
     with path.open("w") as f:
         f.write(f"{title}\n")
@@ -196,7 +201,7 @@ def parse_molecules(top_text: str) -> List[Tuple[str, int]]:
     return out
 
 
-@dataclass
+@dataclass(frozen=True)
 class MolRange:
     moltype: str
     start: int
@@ -352,38 +357,47 @@ def declash_sequential(
     heavy_only: bool,
     seed: int,
     verbose: bool,
-):
+) -> Tuple[np.ndarray, Dict[str, float]]:
     rng = np.random.default_rng(seed if seed >= 0 else None)
     L = box.astype(np.float64)
     nmol = len(mol_ranges)
     mol_slices = [slice(m.start, m.end) for m in mol_ranges]
     coords = wrap_molecules(coords.astype(np.float64), L, mol_slices)
 
-    import json
-    import os
-    import socket
-    import time
-
     udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    master_ip = os.environ.get("MASTER_IP", "192.168.1.101")
-    udp_port = int(os.environ.get("UDP_PORT", "8089"))
-    node_name = (
-        os.environ.get("SLURM_NODENAME")
-        or os.environ.get("SLURMD_NODENAME")
-        or socket.gethostname().split(".")[0]
+    master_ip = (
+        os.environ["MASTER_IP"]
+        if ("MASTER_IP" in os.environ and os.environ["MASTER_IP"].strip())
+        else "192.168.1.101"
     )
-    task_id = (
-        os.environ.get("NXF_TASK_NAME")
-        or (
-            f"{os.environ.get('SLURM_JOB_NAME')} (#{os.environ.get('SLURM_JOB_ID', 0)})"
-            if os.environ.get("SLURM_JOB_NAME")
-            else None
+    udp_port = (
+        int(os.environ["UDP_PORT"])
+        if ("UDP_PORT" in os.environ and os.environ["UDP_PORT"].strip())
+        else 8089
+    )
+
+    if "SLURM_NODENAME" in os.environ and os.environ["SLURM_NODENAME"].strip():
+        node_name = os.environ["SLURM_NODENAME"].strip()
+    elif "SLURMD_NODENAME" in os.environ and os.environ["SLURMD_NODENAME"].strip():
+        node_name = os.environ["SLURMD_NODENAME"].strip()
+    else:
+        node_name = socket.gethostname().split(".")[0]
+
+    if "NXF_TASK_NAME" in os.environ and os.environ["NXF_TASK_NAME"].strip():
+        task_id = os.environ["NXF_TASK_NAME"].strip()
+    elif "SLURM_JOB_NAME" in os.environ and os.environ["SLURM_JOB_NAME"].strip():
+        j_id = (
+            os.environ["SLURM_JOB_ID"].strip()
+            if "SLURM_JOB_ID" in os.environ
+            else "0"
         )
-        or f"declash_{os.getpid()}"
-    )
+        task_id = f"{os.environ['SLURM_JOB_NAME'].strip()} (#{j_id})"
+    else:
+        task_id = f"declash_{os.getpid()}"
+
     t_start = time.monotonic()
 
-    def _emit_declash_udp(step_i: int, n_clashes: int, event: str = "update"):
+    def _emit_declash_udp(step_i: int, n_clashes: int, event: str) -> None:
         elapsed = max(0.001, time.monotonic() - t_start)
         rate = step_i / elapsed if step_i > 0 else 0.0
         payload = {
@@ -409,10 +423,7 @@ def declash_sequential(
                 else "done"
             ),
         }
-        try:
-            udp_sock.sendto(json.dumps(payload).encode("utf-8"), (master_ip, udp_port))
-        except Exception:
-            pass
+        udp_sock.sendto(json.dumps(payload).encode("utf-8"), (master_ip, udp_port))
 
     for it in range(niter):
         clashes = find_clashes(
@@ -424,7 +435,7 @@ def declash_sequential(
             max_pairs=max_pairs,
             heavy_only=heavy_only,
         )
-        _emit_declash_udp(it + 1, len(clashes))
+        _emit_declash_udp(it + 1, len(clashes), "update")
         if not clashes:
             _emit_declash_udp(niter, 0, event="exit")
             if verbose:
@@ -521,7 +532,7 @@ def declash_sequential(
     }
 
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("-f", "--gro", required=True, type=Path)
     ap.add_argument("-p", "--top", required=True, type=Path)
@@ -546,7 +557,7 @@ def main():
 
     title, coords, resid, resname, atomname, box = read_gro(args.gro)
 
-    top_text = read_text_with_includes(args.top)
+    top_text = read_text_with_includes(args.top, 20)
     atomcounts = parse_moleculetype_atomcounts(top_text)
     mol_list = parse_molecules(top_text)
     mol_ranges = build_molecule_ranges(coords.shape[0], atomcounts, mol_list)
@@ -566,11 +577,11 @@ def main():
         coords = wrap_molecules(coords, box, mol_slices)
 
     atom_molid = np.empty(coords.shape[0], dtype=np.int32)
-    moltype_of_molid: List[str] = []
+    moltype_names: List[str] = []
     for mid, m in enumerate(mol_ranges):
         atom_molid[m.start : m.end] = mid
-        moltype_of_molid.append(m.moltype)
-    moltype_of_molid = np.array(moltype_of_molid, dtype=object)
+        moltype_names.append(m.moltype)
+    moltype_of_molid = np.array(moltype_names, dtype="U32")
 
     mobile = np.ones(len(mol_ranges), dtype=bool)
     if args.dry_top is not None:
@@ -578,8 +589,6 @@ def main():
             raise FileNotFoundError(
                 f"FATAL: Dry topology file missing or empty: {args.dry_top}"
             )
-        import parmed as pmd
-
         n_dry_atoms = len(pmd.load_file(str(args.dry_top)).atoms)
         if n_dry_atoms <= 0:
             raise ValueError(f"FATAL: Dry topology {args.dry_top} resolved to 0 atoms!")

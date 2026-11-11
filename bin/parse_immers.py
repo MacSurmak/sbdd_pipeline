@@ -14,7 +14,32 @@ logging.basicConfig(
 )
 
 
-def main():
+def parse_immers_datapar(datapar_path: Path, out_json: Path, out_txt: Path) -> None:
+    """Parses PPM 3.0 datapar1 output into JSON and plain-text thickness deliverables."""
+    if not datapar_path.exists():
+        raise FileNotFoundError(
+            f"FATAL: PPM 3.0 output {datapar_path} not found. Immersion calculation failed without generating output."
+        )
+
+    data: dict[str, float] = {}
+    with open(datapar_path, "r", encoding="utf-8") as f:
+        parts = [p.strip() for p in f.readline().split(";")]
+        data["thickness"] = float(parts[1])
+        data["tilt"] = float(parts[3])
+        data["dg"] = float(parts[5])
+
+    logging.info(
+        f"Parsed PPM 3.0: thickness={data['thickness']}, tilt={data['tilt']}, dG={data['dg']}"
+    )
+
+    with open(out_json, "w", encoding="utf-8") as f_json:
+        json.dump(data, f_json, indent=2)
+
+    with open(out_txt, "w", encoding="utf-8") as f_txt:
+        f_txt.write(str(data["thickness"]))
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Parse PPM 3.0 immersion datapar1 output"
     )
@@ -25,29 +50,11 @@ def main():
     )
     args = parser.parse_args()
 
-    data = {}
-    datapar_path = Path(args.datapar)
-
-    if not datapar_path.exists():
-        raise FileNotFoundError(
-            f"FATAL: PPM 3.0 output {datapar_path} not found. Immersion calculation failed without generating output."
-        )
-
-    with open(datapar_path, "r") as f:
-        parts = [p.strip() for p in f.readline().split(";")]
-        data["thickness"] = float(parts[1])
-        data["tilt"] = float(parts[3])
-        data["dg"] = float(parts[5])
-
-    logging.info(
-        f"Parsed PPM 3.0: thickness={data['thickness']}, tilt={data['tilt']}, dG={data['dg']}"
+    parse_immers_datapar(
+        datapar_path=Path(args.datapar),
+        out_json=Path(args.out_json),
+        out_txt=Path(args.out_txt),
     )
-
-    with open(args.out_json, "w") as f_json:
-        json.dump(data, f_json, indent=2)
-
-    with open(args.out_txt, "w") as f_txt:
-        f_txt.write(str(data["thickness"]))
 
 
 if __name__ == "__main__":

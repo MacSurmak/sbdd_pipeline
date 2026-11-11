@@ -1,14 +1,28 @@
 #!/usr/bin/env python3
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from typing import Final
+import MDAnalysis as mda
 import parmed as pmd
 
+SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
-def run_mdrun(cmd, task_name):
+from gromacs_ndx_fixer import (
+    add_mmpbsa_groups,
+    add_thermostat_groups_by_name,
+    generate_posre,
+)
+from utils.gmx_helpers import ensure_complex_ndx_group
+
+
+def run_mdrun(cmd: list[str], _task_name: str) -> None:
     """
     Executes GROMACS mdrun.
     Low-level UDP telemetry is handled natively by the containerized /opt/containers/bin/gmx wrapper.
@@ -17,136 +31,55 @@ def run_mdrun(cmd, task_name):
         cmd.append("-v")
 
     print(f"Exec: {' '.join(cmd)}")
-    res = subprocess.run(cmd, check=False)
+    res = subprocess.run(
+        cmd,
+        env=os.environ.copy(),
+        timeout=864000,
+        check=False,
+    )
     if res.returncode != 0:
         print(f"FATAL: mdrun failed with exit code {res.returncode}", file=sys.stderr)
         sys.exit(res.returncode)
 
 
-def run_gmx(cmd, input_str=None):
+def run_gmx(cmd: list[str], input_str: str | None) -> None:
     print(f"Exec: {' '.join(cmd)}")
-    res = subprocess.run(cmd, input=input_str, text=True, check=False)
+    res = subprocess.run(
+        cmd,
+        input=input_str,
+        text=True,
+        env=os.environ.copy(),
+        timeout=7200,
+        check=False,
+    )
     if res.returncode != 0:
         print(f"FATAL: GROMACS command failed: {' '.join(cmd)}", file=sys.stderr)
         sys.exit(res.returncode)
 
 
-def cmd_cluster(args):
+def cmd_trjconv(args: argparse.Namespace) -> None:
     tgt = args.xtcs[0]
     if len(args.xtcs) > 1:
         run_gmx(
-            ["gmx", "trjcat", "-f"] + args.xtcs + ["-o", "combined_clean.xtc", "-cat"]
-        )
-        tgt = "combined_clean.xtc"
-
-    run_gmx(["gmx", "make_ndx", "-f", args.ref_pdb, "-o", "index.ndx"], input_str="q\n")
-    subprocess.run(
-        [
-            sys.executable,
-            f"{Path(__file__).parent}/gromacs_ndx_fixer.py",
-            "--ndx",
-            "index.ndx",
-            "--action",
-            "ensure_complex",
-            "--water_names",
-            args.water_names,
-            "--ion_names",
-            args.ion_names,
-            "--lipid_names",
-            args.lipid_names,
-        ],
-        check=True,
-    )
-
-    grp = args.group
-    if grp.lower() == "pocket":
-        subprocess.run(
-            [
-                sys.executable,
-                f"{Path(__file__).parent}/gromacs_ndx_fixer.py",
-                "--ndx",
-                "index.ndx",
-                "--pdb",
-                args.ref_pdb,
-                "--ligand",
-                args.ligand,
-                "--action",
-                "add_pocket",
-            ],
-            check=True,
-        )
-        grp = "Pocket"
-    elif grp.lower() == "ligand":
-        grp = args.ligand
-
-    cmd = [
-        "gmx",
-        "cluster",
-        "-f",
-        tgt,
-        "-s",
-        args.ref_pdb,
-        "-n",
-        "index.ndx",
-        "-method",
-        args.method,
-        "-cutoff",
-        str(args.cutoff),
-    ]
-    if args.dt and args.dt != "0":
-        cmd.extend(["-dt", str(args.dt)])
-    if args.max_clusters and int(args.max_clusters) > 0:
-        cmd.extend(["-wcl", str(args.max_clusters)])
-    cmd.extend(["-cl", "clusters_multi.pdb"])
-
-    run_gmx(cmd, input_str=f"{grp}\nCOMPLEX\n")
-    subprocess.run(
-        [
-            "schrodinger",
-            "run",
-            "python3",
-            f"{Path(__file__).parent}/split_cluster_pdb.py",
-            "--input",
-            "clusters_multi.pdb",
-            "--sys_name",
-            args.sys_name,
-            "--ligand",
-            args.ligand,
-            "--max_clusters",
-            str(args.max_clusters),
-            "--out_receipt",
-            args.out_receipt,
-        ],
-        check=True,
-    )
-
-
-def cmd_trjconv(args):
-    tgt = args.xtcs[0]
-    if len(args.xtcs) > 1:
-        run_gmx(
-            ["gmx", "trjcat", "-f"] + args.xtcs + ["-o", "scratch_concat.xtc", "-cat"]
+            ["gmx", "trjcat", "-f"] + args.xtcs + ["-o", "scratch_concat.xtc", "-cat"],
+            input_str=None,
         )
         tgt = "scratch_concat.xtc"
 
     run_gmx(["gmx", "make_ndx", "-f", args.tpr, "-o", "index.ndx"], input_str="q\n")
-    ensure_cmd = [
-        sys.executable,
-        f"{Path(__file__).parent}/gromacs_ndx_fixer.py",
-        "--ndx",
-        "index.ndx",
-        "--action",
-        "ensure_complex",
-        "--water_names",
-        args.water_names,
-        "--ion_names",
-        args.ion_names,
-        "--lipid_names",
-        args.lipid_names,
-    ]
-    if getattr(args, "dry_top", ""):
-        ensure_cmd.extend(["--dry_top", args.dry_top])
-    subprocess.run(ensure_cmd, check=True)
+    dry_top_raw = str(args.dry_top).strip() if args.dry_top else ""
+    dry_top_p = (
+        Path(dry_top_raw).resolve()
+        if (dry_top_raw and dry_top_raw != "NO_DRY_TOP")
+        else None
+    )
+    ensure_complex_ndx_group(
+        ndx_path=Path("index.ndx"),
+        water_names=str(args.water_names),
+        ion_names=str(args.ion_names),
+        lipid_names=str(args.lipid_names),
+        dry_top_path=dry_top_p,
+    )
     run_gmx(
         [
             "gmx",
@@ -252,25 +185,15 @@ def cmd_trjconv(args):
     if frame0_path.exists():
         frame0_path.unlink()
 
-    if hasattr(args, "out_ndx") and args.out_ndx:
+    if args.out_ndx:
         run_gmx(
             ["gmx", "make_ndx", "-f", args.out_pdb, "-o", args.out_ndx], input_str="q\n"
         )
-        if hasattr(args, "ligand") and args.ligand:
-            subprocess.run(
-                [
-                    sys.executable,
-                    f"{Path(__file__).parent}/gromacs_ndx_fixer.py",
-                    "--ndx",
-                    args.out_ndx,
-                    "--pdb",
-                    args.out_pdb,
-                    "--ligand",
-                    args.ligand,
-                    "--action",
-                    "add_mmpbsa_groups",
-                ],
-                check=True,
+        if args.ligand:
+            add_mmpbsa_groups(
+                ndx_path=Path(args.out_ndx),
+                pdb_path=Path(args.out_pdb),
+                ligand_name=str(args.ligand),
             )
 
     for tmp in ["pbc_whole.xtc", "pbc_centered.xtc", "scratch_concat.xtc"]:
@@ -278,7 +201,7 @@ def cmd_trjconv(args):
             Path(tmp).unlink()
 
 
-def cmd_equilibration(args):
+def cmd_equilibration(args: argparse.Namespace) -> None:
     if not Path("protocol.txt").exists():
         print("FATAL: protocol.txt playlist not found!", file=sys.stderr)
         sys.exit(1)
@@ -328,7 +251,7 @@ def cmd_equilibration(args):
             if prev_cpt and Path(prev_cpt).exists() and p_type != "minim":
                 cmd.extend(["-t", prev_cpt])
 
-            run_gmx(cmd)
+            run_gmx(cmd, input_str=None)
 
             # Blindly apply exact hardware execution flags from YAML contract
             exec_flags = args.minim_flags if p_type == "minim" else args.eq_flags
@@ -372,7 +295,7 @@ def cmd_equilibration(args):
     shutil.copy2(f"{last_stage}.tpr", "eq_final.tpr")
 
 
-def cmd_run_chunk(args):
+def cmd_run_chunk(args: argparse.Namespace) -> None:
     for p in args.posre_files:
         pp = Path(p)
         if pp.is_symlink():
@@ -425,7 +348,8 @@ def cmd_run_chunk(args):
                 args.ndx,
                 "-maxwarn",
                 "0",
-            ]
+            ],
+            input_str=None,
         )
         run_cmd = [
             "gmx",
@@ -449,7 +373,8 @@ def cmd_run_chunk(args):
                 str(ext_ps),
                 "-o",
                 "out.tpr",
-            ]
+            ],
+            input_str=None,
         )
         run_cmd = [
             "gmx",
@@ -466,15 +391,17 @@ def cmd_run_chunk(args):
         run_mdrun(run_cmd, f"MD: {args.sys_name}")
         shutil.copy2("out.tpr", "sys_ref.tpr")
 
-    for ext in ["gro", "cpt", "xtc"]:
-        for f in Path(".").glob(f"md_{args.chunk_idx}.part*.{ext}"):
-            f.rename(f"md_{args.chunk_idx}.{ext}")
+    prefix_part = f"md_{args.chunk_idx}.part"
+    for fname in sorted(os.listdir(".")):
+        for ext in ("gro", "cpt", "xtc"):
+            if fname.startswith(prefix_part) and fname.endswith(f".{ext}"):
+                Path(fname).rename(f"md_{args.chunk_idx}.{ext}")
 
     shutil.copy2(f"md_{args.chunk_idx}.gro", "out.gro")
     shutil.copy2(f"md_{args.chunk_idx}.cpt", "out.cpt")
 
 
-def sanitize_mmpbsa_delta_csv(csv_path: Path):
+def sanitize_mmpbsa_delta_csv(csv_path: Path) -> None:
     """
     Extracts strictly the DELTA binding free energy table from gmx_MMPBSA multi-section CSV,
     eradicating raw protein enthalpies and guaranteeing a single clean table with exact N samples.
@@ -524,9 +451,7 @@ def sanitize_mmpbsa_delta_csv(csv_path: Path):
             )
 
 
-def cmd_mmpbsa(args):
-    import MDAnalysis as mda
-
+def cmd_mmpbsa(args: argparse.Namespace) -> None:
     u = mda.Universe(args.ref_pdb, args.clean_xtc)
     n_frames = len(u.trajectory)
     if n_frames < 2:
@@ -627,7 +552,8 @@ def cmd_mmpbsa(args):
             "thermodynamics_mmpbsa_pb.dat",
             "-eo",
             "thermodynamics_mmpbsa_pb.csv",
-        ]
+        ],
+        input_str=None,
     )
 
     # Sanitize CSV: extract strictly the DELTA table so downstream tools receive clean binding energies
@@ -677,84 +603,49 @@ def cmd_mmpbsa(args):
                 "thermodynamics_mmpbsa_gb.dat",
                 "-deo",
                 "decomposition_mmpbsa_gb.csv",
-            ]
+            ],
+            input_str=None,
         )
 
 
-def cmd_trjcat(args):
+def cmd_trjcat(args: argparse.Namespace) -> None:
     if len(args.xtcs) > 1:
-        run_gmx(["gmx", "trjcat", "-f"] + args.xtcs + ["-cat", "-o", args.out_xtc])
+        run_gmx(
+            ["gmx", "trjcat", "-f"] + args.xtcs + ["-cat", "-o", args.out_xtc],
+            input_str=None,
+        )
     else:
         shutil.copy2(args.xtcs[0], args.out_xtc)
 
 
-def cmd_ndx_posre(args):
+def cmd_ndx_posre(args: argparse.Namespace) -> None:
     run_gmx(
         ["gmx", "make_ndx", "-f", args.input_gro, "-o", "index.ndx"], input_str="q\n"
     )
-    subprocess.run(
-        [
-            sys.executable,
-            f"{Path(__file__).parent}/gromacs_ndx_fixer.py",
-            "--ndx",
-            "index.ndx",
-            "--action",
-            "add_groups",
-            "--water_names",
-            args.water_names,
-            "--ion_names",
-            args.ion_names,
-        ],
-        check=True,
+    ndx_p = Path("index.ndx").resolve()
+    add_thermostat_groups_by_name(
+        ndx_path=ndx_p,
+        water_names=str(args.water_names),
+        ion_names=str(args.ion_names),
     )
-    cmd_gen = [
-        sys.executable,
-        f"{Path(__file__).parent}/gromacs_ndx_fixer.py",
-        "--ndx",
-        "index.ndx",
-        "--top",
-        args.topol,
-        "--forces",
-        args.forces,
-        "--action",
-        "generate_posre",
-        "--water_names",
-        args.water_names,
-        "--ion_names",
-        args.ion_names,
-    ]
-    if hasattr(args, "prod_fc") and args.prod_fc and int(args.prod_fc) > 0:
-        cmd_gen.extend(
-            [
-                "--pdb",
-                args.input_gro,
-                "--prod_fc",
-                str(args.prod_fc),
-                "--prod_group",
-                getattr(args, "prod_group", "C-alpha"),
-            ]
-        )
-    subprocess.run(cmd_gen, check=True)
+    prod_fc_val = int(args.prod_fc) if args.prod_fc else 0
+    pdb_p = Path(args.input_gro).resolve() if prod_fc_val > 0 else None
+    prod_grp_str = str(args.prod_group).strip() if args.prod_group else "C-alpha"
+    generate_posre(
+        top_file=Path(args.topol),
+        forces_str=str(args.forces),
+        water_names=str(args.water_names),
+        ion_names=str(args.ion_names),
+        ndx_path=ndx_p,
+        pdb_path=pdb_p,
+        prod_group=prod_grp_str,
+        prod_fc=prod_fc_val,
+    )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
-
-    p_cluster = subparsers.add_parser("cluster")
-    p_cluster.add_argument("--xtcs", nargs="+", required=True)
-    p_cluster.add_argument("--ref_pdb", required=True)
-    p_cluster.add_argument("--cutoff", required=True)
-    p_cluster.add_argument("--method", required=True)
-    p_cluster.add_argument("--group", required=True)
-    p_cluster.add_argument("--ligand", required=True)
-    p_cluster.add_argument("--max_clusters", required=True)
-    p_cluster.add_argument("--sys_name", required=True)
-    p_cluster.add_argument("--dt")
-    p_cluster.add_argument("--water_names", required=True)
-    p_cluster.add_argument("--ion_names", required=True)
-    p_cluster.add_argument("--lipid_names", required=True)
-    p_cluster.add_argument("--out_receipt", default="cluster_receipt.json")
 
     p_trjconv = subparsers.add_parser("trjconv")
     p_trjconv.add_argument("--xtcs", nargs="+", required=True)
@@ -829,9 +720,7 @@ def main():
     p_ndx.add_argument("--prod_group", default="C-alpha")
 
     args = parser.parse_args()
-    if args.subcommand == "cluster":
-        cmd_cluster(args)
-    elif args.subcommand == "trjconv":
+    if args.subcommand == "trjconv":
         cmd_trjconv(args)
     elif args.subcommand == "equilibration":
         cmd_equilibration(args)
