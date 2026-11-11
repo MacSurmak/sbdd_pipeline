@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 import argparse
-from pathlib import Path
+from rdkit import Chem, RDLogger
 
 
-def cmd_merge_sdf(args):
-    from rdkit import Chem
-    from rdkit import RDLogger
-
+def cmd_merge_sdf(args: argparse.Namespace) -> None:
     # Suppress warnings during parsing of chunks (e.g. 2D tags from GNINA)
     RDLogger.DisableLog("rdApp.*")
 
@@ -18,7 +15,7 @@ def cmd_merge_sdf(args):
                     writer.write(mol)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 

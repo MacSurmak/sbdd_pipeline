@@ -9,6 +9,7 @@ and outputs complete, structured analysis CSV tables:
 3. summary.json (JSON dump of ranking)
 """
 import argparse
+import csv
 import json
 from pathlib import Path
 import sys
@@ -24,7 +25,6 @@ if str(SCRIPT_DIR) not in sys.path:
 if str(FRAMEWORK_DIR) not in sys.path:
     sys.path.insert(0, str(FRAMEWORK_DIR))
 
-import csv
 from cli.core.clustering import (
     DEFAULT_POSE_CLUSTER_CUTOFF_A,
     evaluate_substance_pose_ensemble,
@@ -122,7 +122,7 @@ def calculate_consensus_score(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Aggregate project results into master ranking"
     )
@@ -163,13 +163,15 @@ def main():
             f"FATAL: Execution plan JSON was not found at canonical path: {plan_path}"
         )
 
-    receptors_ordered = []
+    receptors_ordered: list[str] = []
     with open(plan_path, "r", encoding="utf-8") as pf:
         plan_data = json.load(pf)
-        for rec in plan_data.get("receptors", []):
-            receptors_ordered.append(rec["name"])
-        for task in plan_data.get("tasks", []):
-            t_name = task.get("name")
+        rec_items = plan_data["receptors"] if "receptors" in plan_data else []
+        for rec in rec_items:
+            receptors_ordered.append(str(rec["name"]))
+        task_items = plan_data["tasks"] if "tasks" in plan_data else []
+        for task in task_items:
+            t_name = str(task["name"]) if "name" in task and task["name"] else ""
             if t_name and t_name not in receptors_ordered:
                 receptors_ordered.append(t_name)
 
@@ -277,8 +279,8 @@ def main():
     )
 
     # Read separate Glide and Uni-Dock in-situ RMSD directly from calculated CSVs
-    glide_rmsd_map = {}
-    unidock_rmsd_map = {}
+    glide_rmsd_map: dict[tuple[str, str], float] = {}
+    unidock_rmsd_map: dict[tuple[str, str], float] = {}
 
     # Deterministic lookup per target receptor from manifest without filesystem glob scanning
     for rec_id in receptors_ordered:
@@ -290,20 +292,36 @@ def main():
             if rmsd_csv.exists() and rmsd_csv.stat().st_size > 0:
                 r_df = pd.read_csv(rmsd_csv)
                 for _, r_row in r_df.iterrows():
-                    r_rec = str(r_row.get("Receptor", "")).strip()
-                    r_title = str(r_row.get("Title", "")).strip()
+                    r_rec = (
+                        str(r_row["Receptor"]).strip()
+                        if "Receptor" in r_row and not pd.isna(r_row["Receptor"])
+                        else ""
+                    )
+                    r_title = (
+                        str(r_row["Title"]).strip()
+                        if "Title" in r_row and not pd.isna(r_row["Title"])
+                        else ""
+                    )
                     if col_name in r_row and not pd.isna(r_row[col_name]):
                         target_map[(r_rec, r_title)] = float(r_row[col_name])
 
-    glide_rmsds = []
-    unidock_rmsds = []
-    combined_rmsds = []
+    glide_rmsds: list[float] = []
+    unidock_rmsds: list[float] = []
+    combined_rmsds: list[float] = []
 
     for _, row in df_resolved.iterrows():
         rec_id = str(row["Receptor"]).strip()
         title = str(row["Title"]).strip()
-        val_glide = glide_rmsd_map.get((rec_id, title), np.nan)
-        val_unidock = unidock_rmsd_map.get((rec_id, title), np.nan)
+        val_glide = (
+            glide_rmsd_map[(rec_id, title)]
+            if (rec_id, title) in glide_rmsd_map
+            else float(np.nan)
+        )
+        val_unidock = (
+            unidock_rmsd_map[(rec_id, title)]
+            if (rec_id, title) in unidock_rmsd_map
+            else float(np.nan)
+        )
         glide_rmsds.append(val_glide)
         unidock_rmsds.append(val_unidock)
         combined_rmsds.append(val_glide if not np.isnan(val_glide) else val_unidock)

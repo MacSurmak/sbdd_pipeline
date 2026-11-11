@@ -2,10 +2,10 @@
 Common parsers for Glide CSV, Prime CSV, and GNINA SDF outputs.
 """
 
-from pathlib import Path
 import csv
-import re
-from typing import Dict, Any
+from pathlib import Path
+from typing import Dict
+from rdkit import Chem
 
 
 def parse_glide_csv(csv_path: Path) -> Dict[str, Dict[str, float]]:
@@ -100,14 +100,20 @@ def parse_prime_csv(csv_path: Path) -> Dict[str, Dict[str, float]]:
                         )
 
             if props:
-                if title not in data or props.get("MMGBSA", float("inf")) < data[
-                    title
-                ].get("MMGBSA", float("inf")):
+                cur_mmgbsa = (
+                    props["MMGBSA"] if "MMGBSA" in props else float("inf")
+                )
+                prev_mmgbsa = (
+                    data[title]["MMGBSA"]
+                    if (title in data and "MMGBSA" in data[title])
+                    else float("inf")
+                )
+                if title not in data or cur_mmgbsa < prev_mmgbsa:
                     data[title] = props
     return data
 
 
-def parse_gnina_sdf(sdf_path: Path, prefix: str = "") -> Dict[str, Dict[str, float]]:
+def parse_gnina_sdf(sdf_path: Path, prefix: str) -> Dict[str, Dict[str, float]]:
     """
     Parses docked or GNINA-rescored SDF files.
     Selects the #1 representative pose per substance strictly by its native physical energy
@@ -119,8 +125,6 @@ def parse_gnina_sdf(sdf_path: Path, prefix: str = "") -> Dict[str, Dict[str, flo
     mode_counts: Dict[str, int] = {}
     if not sdf_path or not sdf_path.exists():
         return data
-
-    from rdkit import Chem
 
     suppl = Chem.SDMolSupplier(str(sdf_path), removeHs=False, sanitize=False)
     for idx, mol in enumerate(suppl, start=1):

@@ -95,7 +95,11 @@ def main() -> None:
     cx, cy, cz = box_geom["autobox_center"]
     sx, sy, sz = box_geom["autobox_size"]
 
-    scratch_root = os.environ.get("SLURM_TMPDIR") or "/tmp"
+    scratch_root = (
+        os.environ["SLURM_TMPDIR"]
+        if ("SLURM_TMPDIR" in os.environ and os.environ["SLURM_TMPDIR"].strip())
+        else "/tmp"
+    )
     with tempfile.TemporaryDirectory(
         prefix="unidock_work_", dir=scratch_root
     ) as work_str:
@@ -149,7 +153,12 @@ def main() -> None:
         ligand_index_file = work_dir / "ligand_index.txt"
         ligand_index_file.write_text("\n".join(index_paths) + "\n", encoding="utf-8")
 
-        unidock_bin = shutil.which("unidock") or "/opt/containers/bin/unidock"
+        which_unidock = shutil.which("unidock")
+        unidock_bin = (
+            which_unidock
+            if which_unidock is not None
+            else "/opt/containers/bin/unidock"
+        )
         cmd = [
             unidock_bin,
             "--receptor",
@@ -187,7 +196,12 @@ def main() -> None:
         print(f"Exec: {' '.join(cmd)}", flush=True)
         with open(args.out_log, "w", encoding="utf-8") as log_f:
             res = subprocess.run(
-                cmd, stdout=log_f, stderr=subprocess.STDOUT, check=False
+                cmd,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                check=False,
+                env=os.environ.copy(),
+                timeout=14400,
             )
 
         log_text = (
@@ -276,7 +290,7 @@ def main() -> None:
         total_written = 0
         with Chem.SDWriter(tmp_out_sdf) as writer:
             writer.SetForceV3000(False)
-            for orig_title, pose_list in poses_by_title.items():
+            for pose_list in poses_by_title.values():
                 # Sort modes across all protomers of the substance by best (lowest) Vina energy
                 pose_list.sort(key=lambda x: x[0])
                 for rank_idx, (_, r_mol) in enumerate(

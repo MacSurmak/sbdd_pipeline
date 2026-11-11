@@ -2,9 +2,10 @@
 Common GROMACS index and topology helper routines.
 """
 
-from pathlib import Path
-from typing import Dict, List
 import logging
+from pathlib import Path
+from typing import Dict, List, TextIO
+import parmed as pmd
 
 
 def parse_ndx(ndx_path: Path) -> Dict[str, List[int]]:
@@ -24,7 +25,7 @@ def parse_ndx(ndx_path: Path) -> Dict[str, List[int]]:
     return groups
 
 
-def write_ndx_group(f, name: str, atom_ids: List[int]):
+def write_ndx_group(f: TextIO, name: str, atom_ids: List[int]) -> None:
     """Writes a single NDX group strictly formatted in columns of 15."""
     f.write(f"\n[ {name} ]\n")
     for i in range(0, len(atom_ids), 15):
@@ -40,7 +41,6 @@ def count_dry_top_atoms(dry_top_path: Path) -> int:
         raise FileNotFoundError(
             f"FATAL: Dry topology file missing or empty: {dry_top_path}"
         )
-    import parmed as pmd
 
     struct = pmd.load_file(str(dry_top_path))
     if len(struct.atoms) == 0:
@@ -53,8 +53,8 @@ def ensure_complex_ndx_group(
     water_names: str,
     ion_names: str,
     lipid_names: str,
-    dry_top_path: Path | None = None,
-):
+    dry_top_path: Path | None,
+) -> None:
     """
     Builds [ COMPLEX ] strictly containing Protein + Ligands + all structural Cofactors/Ions.
     When dry_top_path is provided, guarantees exact atom count parity with complex_dry.top

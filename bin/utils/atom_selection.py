@@ -6,10 +6,10 @@ standard biophysical macros, NDX group lookups, and combinatorial set algebra.
 """
 
 import re
-from typing import Dict, List, Optional
+from typing import Dict, Final, List, Optional
 import MDAnalysis as mda
 
-STANDARD_BACKBONE_NAMES = {"CA", "C", "N", "O", "OXT"}
+STANDARD_BACKBONE_NAMES: Final[frozenset[str]] = frozenset({"CA", "C", "N", "O", "OXT"})
 
 
 class AtomSelectionParser:
@@ -25,14 +25,19 @@ class AtomSelectionParser:
     def __init__(
         self,
         universe: mda.Universe,
-        ligand_resname: str = "",
-        pocket_radius: float = 5.0,
-        ndx_groups: Optional[Dict[str, List[int]]] = None,
-    ):
+        ligand_resname: str,
+        pocket_radius: float,
+        ndx_groups: Optional[Dict[str, List[int]]],
+    ) -> None:
         self.u = universe
         self.ligand_resname = ligand_resname.strip().upper() if ligand_resname else ""
         self.pocket_radius = float(pocket_radius)
-        self.ndx_groups = {k.strip().lower(): v for k, v in (ndx_groups or {}).items()}
+        if ndx_groups is not None:
+            self.ndx_groups: dict[str, list[int]] = {
+                k.strip().lower(): v for k, v in ndx_groups.items()
+            }
+        else:
+            self.ndx_groups = {}
 
     def _resolve_primitive(self, token: str, desc: str) -> mda.AtomGroup:
         t_clean = token.strip()
@@ -131,15 +136,15 @@ class AtomSelectionParser:
                 )
             return ag
 
-        # 3. Direct MDAnalysis Selection Syntax Fallback
+        # 3. Direct MDAnalysis Selection Syntax
         try:
             ag = self.u.select_atoms(t_clean)
             if len(ag) > 0:
                 return ag
-        except Exception as e:
+        except (mda.SelectionError, ValueError, KeyError, RuntimeError) as e:
             raise ValueError(
                 f"FATAL: Selection expression '{t_clean}' failed to parse for {desc}: {e}"
-            )
+            ) from e
 
         avail_ndx = list(self.ndx_groups.keys())
         raise ValueError(
@@ -148,7 +153,7 @@ class AtomSelectionParser:
             f"Recognized macros: Backbone, C-alpha, Sidechains, Ligand, Pocket, Pocket_All"
         )
 
-    def parse(self, query: str, desc: str = "Atom Selection") -> mda.AtomGroup:
+    def parse(self, query: str, desc: str) -> mda.AtomGroup:
         """
         Parses composite query with set algebra (+ for union, - for difference, & for intersection).
         """

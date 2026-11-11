@@ -1,10 +1,34 @@
 #!/usr/bin/env python3
+"""
+=========================================================================================
+ARCHITECTURAL BOUNDARY: CROSS-RUNTIME ISOLATION CONTRACT
+=========================================================================================
+WHY THIS SCRIPT EXISTS AS AN ATOMIC STANDALONE WORKER:
+  The SBDD platform strictly separates the system Conda orchestration environment
+  (/opt/miniforge3/envs/sbdd_cluster_env) from the proprietary Schrodinger Apptainer
+  container (/opt/containers/bin/schrodinger). Importing proprietary `schrodinger.*`
+  modules inside system Conda Python is physically impossible and strictly prohibited.
+
+HOW IT WORKS:
+  When `sbdd add structure` imports a raw experimental PDB/mmCIF structure that lacks
+  explicit bond order records for bound heterogens, `cli/commands/add.py` invokes this
+  single-action worker via `/opt/containers/bin/schrodinger run python3`. This worker
+  performs exactly one atomic task: it extracts the requested residue atoms, perceives
+  chemical bond orders and formal charges via `assignbondorders.assign_st(use_ccd=True)`,
+  writes the resulting SDF to disk, and exits immediately.
+
+STRICT FAIL-FAST CONTRACT:
+  Any failure in residue lookup, connectivity, or CCD bond order perception immediately
+  terminates execution with a non-zero exit code. Silent fallbacks are forbidden.
+=========================================================================================
+"""
+
 import sys
 from schrodinger import structure
 from schrodinger.structutils import assignbondorders
 
 
-def main():
+def main() -> None:
     if len(sys.argv) < 4:
         sys.exit(1)
 
@@ -57,11 +81,8 @@ def main():
 
     lig_st.title = lig_name
 
-    # Assign correct chemical bond orders and formal charges using CCD template when available
-    try:
-        assignbondorders.assign_st(lig_st, use_ccd=True)
-    except Exception as e:
-        sys.stderr.write(f"Warning: assignbondorders note: {e}\n")
+    # Perceive chemical bond orders and formal charges using CCD template (strict Fail-Fast)
+    assignbondorders.assign_st(lig_st, use_ccd=True)
 
     lig_st.write(out_file)
 

@@ -6,16 +6,19 @@ matching the exact logic from the original SBDD pipeline.
 Outputs funnel_whitelist.csv with [Title, Frame].
 """
 import argparse
-import sys
+from collections import defaultdict
 from pathlib import Path
+import sys
+from typing import Final
 import pandas as pd
 
-# Add script directory to sys.path for absolute imports
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 from utils.parsers import parse_glide_csv, parse_gnina_sdf
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Build screening funnel whitelist")
     parser.add_argument(
         "--glide_csvs", nargs="+", default=[], help="Glide docking CSV files"
@@ -46,15 +49,13 @@ def main():
     parser.add_argument("--output", required=True, help="Output whitelist CSV path")
     args = parser.parse_args()
 
-    from collections import defaultdict
-
-    glide_by_frame = defaultdict(list)
+    glide_by_frame: dict[str, list[Path]] = defaultdict(list)
     for f in args.glide_csvs:
         p = Path(f)
         frame_id = p.stem.replace("_dock", "")
         glide_by_frame[frame_id].append(p)
 
-    gnina_by_frame = defaultdict(list)
+    gnina_by_frame: dict[str, list[Path]] = defaultdict(list)
     for f in args.gnina_sdfs:
         p = Path(f)
         frame_id = (
@@ -64,24 +65,26 @@ def main():
         )
         gnina_by_frame[frame_id].append(p)
 
-    all_data = []
+    all_data: list[dict[str, str | float | None]] = []
     for frame_id, g_csv_list in glide_by_frame.items():
-        glide_data = {}
+        glide_data: dict[str, dict[str, float]] = {}
         for g_csv in g_csv_list:
             glide_data.update(parse_glide_csv(g_csv))
 
-        resc_data = {}
-        for resc_sdf in gnina_by_frame.get(frame_id, []):
+        resc_data: dict[str, dict[str, float]] = {}
+        resc_files = gnina_by_frame[frame_id] if frame_id in gnina_by_frame else []
+        for resc_sdf in resc_files:
             resc_data.update(parse_gnina_sdf(resc_sdf, prefix="Resc_"))
 
         for title, scores in glide_data.items():
-            entry = {
+            resc_aff: float | None = None
+            if title in resc_data and "Resc_CNNaffinity" in resc_data[title]:
+                resc_aff = resc_data[title]["Resc_CNNaffinity"]
+            entry: dict[str, str | float | None] = {
                 "Title": title,
                 "Frame": frame_id,
                 "GlideScore": scores["GlideScore"],
-                "Resc_CNNaffinity": resc_data.get(title, {}).get(
-                    "Resc_CNNaffinity", None
-                ),
+                "Resc_CNNaffinity": resc_aff,
             }
             all_data.append(entry)
 
@@ -104,7 +107,7 @@ def main():
     best_triage = df.groupby("Title")["Triage_Score"].max()
     threshold = best_triage.quantile(1.0 - args.percentile_cutoff)
     passing_score = set(best_triage[best_triage >= threshold].index)
-    forced_set = set(args.benchmark_ligands or [])
+    forced_set = set(args.benchmark_ligands) if args.benchmark_ligands else set()
     if args.native_ligand:
         forced_set.add(args.native_ligand)
         for t in df["Title"]:

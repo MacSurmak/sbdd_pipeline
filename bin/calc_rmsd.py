@@ -11,17 +11,23 @@ import argparse
 import csv
 import logging
 import math
-import sys
 from pathlib import Path
+import sys
+from typing import Final
 from rdkit import Chem
-from rdkit.Chem import AllChem
+
+FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent
+if str(FRAMEWORK_DIR) not in sys.path:
+    sys.path.insert(0, str(FRAMEWORK_DIR))
+
+from cli.core.chem import compute_symmetry_rmsd
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 
-def _clean_heavy_mol(m):
+def _clean_heavy_mol(m: Chem.Mol) -> Chem.Mol:
     if m is None:
-        return None
+        raise ValueError("FATAL: _clean_heavy_mol received None molecule!")
     for atom in m.GetAtoms():
         if atom.GetAtomicNum() == 7 and atom.GetFormalCharge() == 0:
             if len(atom.GetBonds()) == 4 and all(
@@ -52,9 +58,9 @@ def _clean_heavy_mol(m):
     return m_heavy
 
 
-def read_heavy_atoms_mol(path: Path) -> list:
+def read_heavy_atoms_mol(path: Path) -> list[Chem.Mol]:
     """Reads 3D structures from SDF/PDB and returns list of heavy-atom molecules."""
-    raw_mols = []
+    raw_mols: list[Chem.Mol] = []
     if path.suffix.lower() == ".sdf":
         suppl = Chem.SDMolSupplier(str(path), sanitize=False, removeHs=False)
         for idx, m in enumerate(suppl, start=1):
@@ -82,21 +88,15 @@ def read_heavy_atoms_mol(path: Path) -> list:
     return clean_mols
 
 
-def calculate_pair_rmsd(m_ref, m_dock) -> float:
+def calculate_pair_rmsd(m_ref: Chem.Mol, m_dock: Chem.Mol) -> float:
     """
     Computes exact in-situ Cartesian RMSD across all symmetry automorphisms.
     Delegates strictly to canonical Single Source of Truth chem engine in cli.core.chem.
     """
-    framework_dir = Path(__file__).resolve().parent.parent
-    if str(framework_dir) not in sys.path:
-        sys.path.insert(0, str(framework_dir))
-
-    from cli.core.chem import compute_symmetry_rmsd
-
     return compute_symmetry_rmsd(m_ref, m_dock)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Calculate In-Situ Heavy-Atom RMSD")
     parser.add_argument(
         "--reference", required=True, help="Path to reference ligand (.sdf or .pdb)"
@@ -137,7 +137,7 @@ def main():
     best_rmsd = float("inf")
 
     # Evaluate all docked poses and find the minimum in-situ RMSD
-    for idx, m_dock in enumerate(docked_mols, start=1):
+    for m_dock in docked_mols:
         if not matched_title and m_dock.HasProp("_Name"):
             matched_title = m_dock.GetProp("_Name").strip()
 
@@ -162,7 +162,7 @@ def main():
         )
     )
 
-    final_title = matched_title or args.title
+    final_title = matched_title if matched_title else args.title
     if not final_title:
         raise ValueError(
             "FATAL: Ligand title could not be resolved from file properties or CLI arguments."

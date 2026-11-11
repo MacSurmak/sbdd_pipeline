@@ -6,11 +6,11 @@ generating a ready-to-use PyMOL script (.pml) with CGO 3D wireframe boxes.
 """
 
 import argparse
-import sys
 from pathlib import Path
-from typing import Tuple
+import sys
+from typing import Final, Tuple
 
-FRAMEWORK_DIR = Path(__file__).resolve().parent.parent
+FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent
 if str(FRAMEWORK_DIR) not in sys.path:
     sys.path.insert(0, str(FRAMEWORK_DIR))
 
@@ -55,7 +55,7 @@ def cgo_box_lines(
 ]"""
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Generate PyMOL docking box representation script"
     )

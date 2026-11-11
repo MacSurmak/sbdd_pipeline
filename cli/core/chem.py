@@ -4,17 +4,14 @@ Description: Chemoinformatics helpers for ligand standardization and identity ve
 Computes Standard InChIKey and Canonical SMILES via RDKit for topological deduplication.
 """
 
+import gzip
 import hashlib
 import math
 from pathlib import Path
-from typing import List, Tuple
+from typing import Sequence, Tuple
 from meeko import MoleculePreparation, PDBQTWriterLegacy
+import numpy as np
 from rdkit import Chem
-from rdkit.Chem import AllChem
-from rdkit.Chem.EnumerateStereoisomers import (
-    EnumerateStereoisomers,
-    StereoEnumerationOptions,
-)
 from rdkit.Chem.MolStandardize import rdMolStandardize
 
 
@@ -98,95 +95,6 @@ def _format_stereo_tag(mol: Chem.Mol, inchikey: str) -> str:
     return parts[1] if len(parts) > 1 else inchikey[:8]
 
 
-def expand_stereoisomers(
-    mol: Chem.Mol, base_name: str, max_isomers: int = 32
-) -> List[Tuple[Chem.Mol, str]]:
-    """
-    Checks for unspecified covalent stereocenters (chiral atoms '?' or STEREOANY double bonds)
-    on the uncharged molecular skeleton. If unspecified centers exist, deterministically enumerates
-    all physically embeddable stereoisomers so every Substance in the 3NF DB has 100% explicit chirality.
-    """
-    mol_copy = Chem.Mol(mol)
-    mol_copy.UpdatePropertyCache(strict=False)
-    Chem.SanitizeMol(mol_copy)
-    _perceive_stereochemistry(mol_copy)
-
-    if mol_copy.GetNumHeavyAtoms() == 1 and mol_copy.GetNumAtoms() == 1:
-        return [(mol_copy, base_name)]
-
-    uncharger = rdMolStandardize.Uncharger()
-    heavy_neutral = uncharger.uncharge(Chem.RemoveHs(mol_copy))
-    Chem.AssignStereochemistry(
-        heavy_neutral, force=False, cleanIt=True, flagPossibleStereoCenters=True
-    )
-
-    chiral_centers = Chem.FindMolChiralCenters(
-        heavy_neutral, includeUnassigned=True, useLegacyImplementation=False
-    )
-    has_unassigned_atoms = any(tag == "?" for _, tag in chiral_centers)
-    has_unassigned_bonds = any(
-        b.GetBondType() == Chem.BondType.DOUBLE
-        and b.GetStereo() == Chem.BondStereo.STEREOANY
-        for b in heavy_neutral.GetBonds()
-    )
-
-    if not has_unassigned_atoms and not has_unassigned_bonds:
-        return [(mol_copy, base_name)]
-
-    # Strip 3D conformers before stereoisomer enumeration so RDKit embeds each isomer cleanly
-    mol_no_conf = Chem.RemoveHs(mol_copy)
-    mol_no_conf.RemoveAllConformers()
-    Chem.AssignStereochemistry(
-        mol_no_conf, force=False, cleanIt=True, flagPossibleStereoCenters=True
-    )
-
-    opts = StereoEnumerationOptions(
-        tryEmbedding=True, unique=True, maxIsomers=max_isomers, onlyUnassigned=True
-    )
-    raw_isomers = list(EnumerateStereoisomers(mol_no_conf, options=opts))
-    if not raw_isomers:
-        raise ValueError(
-            f"FATAL: Stereoisomer enumeration failed to produce any physically embeddable isomer for '{base_name}'!"
-        )
-
-    unique_isomers: List[Tuple[Chem.Mol, str]] = []
-    seen_inchikeys = set()
-    for iso in raw_isomers:
-        iso_h = Chem.AddHs(iso)
-        params = AllChem.ETKDGv3()
-        params.randomSeed = 42
-        res_cid = AllChem.EmbedMolecule(iso_h, params)
-        if res_cid < 0:
-            res_cid = AllChem.EmbedMolecule(iso_h, useRandomCoords=True, randomSeed=42)
-        if res_cid < 0:
-            raise ValueError(
-                f"FATAL: Failed to generate 3D coordinates for enumerated stereoisomer of '{base_name}'!"
-            )
-        AllChem.UFFOptimizeMolecule(iso_h, maxIters=200)
-        _perceive_stereochemistry(iso_h)
-
-        ik, _, _, _ = get_mol_identity(iso_h)
-        if ik in seen_inchikeys:
-            continue
-        seen_inchikeys.add(ik)
-        unique_isomers.append((iso_h, ik))
-
-    if len(unique_isomers) == 1:
-        # All enumerated bond/atom variations collapsed to a single symmetric molecule;
-        # preserve the original input conformation and base_name untouched!
-        mol_copy.SetProp("_Name", base_name)
-        return [(mol_copy, base_name)]
-
-    results: List[Tuple[Chem.Mol, str]] = []
-    for iso_h, ik in unique_isomers:
-        stereo_tag = _format_stereo_tag(iso_h, ik)
-        iso_title = f"{base_name}_{stereo_tag}"
-        iso_h.SetProp("_Name", iso_title)
-        results.append((iso_h, iso_title))
-
-    return results
-
-
 def get_mol_identity(source: str | Path | Chem.Mol) -> Tuple[str, str, str, int]:
     """
     Parses a chemical structure, perceives 3D/2D stereochemistry, neutralizes ionizable groups,
@@ -255,14 +163,14 @@ def get_microstate_identity(
     )
 
 
-def signed_chiral_volume(conf, center_idx: int, nbr_indices: list[int]) -> float:
+def signed_chiral_volume(
+    conf: Chem.Conformer, center_idx: int, nbr_indices: list[int]
+) -> float:
     """
     Computes signed scalar triple product for a 4-coordinate tetrahedral center:
     V = (v1 - v0) . [(v2 - v0) x (v3 - v0)]
     Enforces strict mathematical invariant for R/S stereochemical parity validation.
     """
-    import numpy as np
-
     if len(nbr_indices) < 3:
         return 0.0
     p0 = conf.GetAtomPosition(center_idx)
@@ -275,211 +183,11 @@ def signed_chiral_volume(conf, center_idx: int, nbr_indices: list[int]) -> float
     return float(np.dot(v1, np.cross(v2, v3)))
 
 
-def transfer_coordinates_to_template(
-    template_mol,
-    source_mol_or_coords=None,
-    source_mol=None,
-    source_elements=None,
-    relax_missing_hydrogens: bool = False,
-):
+def _validate_transferred_bonds(res_mol: Chem.Mol, res_conf: Chem.Conformer) -> None:
     """
-    Universal Single Source of Truth for Chemical Topology Restoration & Coordinate Transfer.
-
-    Supports two distinct physical input modalities:
-    1. NumPy Array (N, 3): Direct in-memory coordinates from MD simulation frames (MDAnalysis).
-       Executes 0.01 ms direct index transfer with element verification and built-in physical bond gating.
-    2. RDKit Chem.Mol: 3D conformations from docking engines (Glide, GNINA).
-       Evaluates all symmetry automorphisms, enforces chiral volume parity (V_chiral), selects minimal
-       in-situ RMSD, and reconstructs missing non-polar hydrogens (MMFF94/UFF) with fixed heavy atoms.
-
-    Built-in Fail-Fast physical assertion:
-    Verifies that all covalent X-H bond lengths are strictly within 0.80 - 1.35 Å and heavy bonds within 1.00 - 2.20 Å.
+    Fail-Fast physical barrier: verifies that all covalent X-H bond lengths are strictly
+    within 0.80 - 1.35 A and heavy bonds within 1.00 - 2.20 A.
     """
-    from rdkit import Chem
-    from rdkit.Chem import AllChem
-    import numpy as np
-
-    src = source_mol_or_coords if source_mol_or_coords is not None else source_mol
-    if template_mol is None or src is None:
-        raise ValueError(
-            "FATAL: transfer_coordinates_to_template received None for template or source!"
-        )
-
-    tmpl = Chem.Mol(template_mol)
-    tmpl_n_atoms = tmpl.GetNumAtoms()
-    res_mol = Chem.Mol(tmpl)
-    res_conf = res_mol.GetConformer()
-
-    # -------------------------------------------------------------------------
-    # MODALITY 1: Direct NumPy / Sequence Coordinate Array (All-Atom MD Stream)
-    # -------------------------------------------------------------------------
-    if isinstance(src, (np.ndarray, list)):
-        coords = np.asarray(src, dtype=np.float64)
-        if coords.ndim != 2 or coords.shape[1] != 3:
-            raise ValueError(
-                f"FATAL: Expected coordinate array of shape (N, 3), got: {coords.shape}"
-            )
-
-        if coords.shape[0] != tmpl_n_atoms:
-            raise ValueError(
-                f"FATAL: Coordinate count mismatch! Template has {tmpl_n_atoms} atoms, "
-                f"source array has {coords.shape[0]}."
-            )
-
-        if source_elements is not None:
-            tmpl_elements = [a.GetSymbol().upper() for a in tmpl.GetAtoms()]
-            src_elem_clean = [str(e).strip().upper() for e in source_elements]
-            if tmpl_elements != src_elem_clean:
-                raise ValueError(
-                    f"FATAL: Element sequence mismatch between template and MD atoms!\n"
-                    f"Template: {tmpl_elements}\nSource:   {src_elem_clean}"
-                )
-
-        # Transfer all 3D coordinates (heavy atoms and all protons) in-memory
-        for i in range(tmpl_n_atoms):
-            p = coords[i]
-            if abs(p[0]) < 1e-4 and abs(p[1]) < 1e-4 and abs(p[2]) < 1e-4:
-                raise ValueError(
-                    f"FATAL: Degenerate coordinate (0, 0, 0) detected at atom index {i}!"
-                )
-            res_conf.SetAtomPosition(i, [float(p[0]), float(p[1]), float(p[2])])
-
-    # -------------------------------------------------------------------------
-    # MODALITY 2: RDKit Chem.Mol Conformation (Docking engines / GNINA / Glide)
-    # -------------------------------------------------------------------------
-    elif isinstance(src, Chem.Mol):
-        src_mol = src
-        src_conf = src_mol.GetConformer()
-        src_n_atoms = src_mol.GetNumAtoms()
-
-        tmpl_elements = [a.GetSymbol().upper() for a in tmpl.GetAtoms()]
-        src_elements = [a.GetSymbol().upper() for a in src_mol.GetAtoms()]
-        direct_possible = src_n_atoms == tmpl_n_atoms and tmpl_elements == src_elements
-
-        if direct_possible and not relax_missing_hydrogens:
-            for i in range(tmpl_n_atoms):
-                pos = src_conf.GetAtomPosition(i)
-                res_conf.SetAtomPosition(i, pos)
-        else:
-            # Tag original atom indices in template before removing hydrogens to prevent index drift
-            for idx, a in enumerate(tmpl.GetAtoms()):
-                a.SetIntProp("_orig_idx", idx)
-
-            tmpl_heavy = Chem.RemoveHs(tmpl, sanitize=False)
-            src_heavy = Chem.RemoveHs(src_mol, sanitize=False)
-
-            n_tmpl_h = tmpl_heavy.GetNumAtoms()
-            n_src_h = src_heavy.GetNumAtoms()
-            if n_tmpl_h != n_src_h:
-                raise ValueError(
-                    f"FATAL: Heavy atom count mismatch: template={n_tmpl_h}, source={n_src_h}"
-                )
-
-            Chem.AssignStereochemistry(tmpl_heavy, force=True, cleanIt=True)
-            chiral_centers = []
-            tmpl_h_conf = tmpl_heavy.GetConformer()
-            for a in tmpl_heavy.GetAtoms():
-                if a.GetChiralTag() in (
-                    Chem.ChiralType.CHI_TETRAHEDRAL_CW,
-                    Chem.ChiralType.CHI_TETRAHEDRAL_CCW,
-                ):
-                    nbrs = [nbr.GetIdx() for nbr in a.GetNeighbors()]
-                    if len(nbrs) >= 3:
-                        vol = signed_chiral_volume(tmpl_h_conf, a.GetIdx(), nbrs)
-                        if abs(vol) > 0.05:
-                            chiral_centers.append((a.GetIdx(), nbrs, np.sign(vol)))
-
-            q_tmpl = Chem.Mol(tmpl_heavy)
-            q_src = Chem.Mol(src_heavy)
-            for q in (q_tmpl, q_src):
-                for b in q.GetBonds():
-                    b.SetBondType(Chem.BondType.SINGLE)
-                    b.SetIsAromatic(False)
-                for a in q.GetAtoms():
-                    a.SetFormalCharge(0)
-                    a.SetIsotope(0)
-
-            matches = q_src.GetSubstructMatches(q_tmpl, uniquify=False)
-            if not matches:
-                raise ValueError(
-                    "FATAL: Topological isomorphism failed between template and source molecule!"
-                )
-
-            src_h_conf = src_heavy.GetConformer()
-            best_match = None
-            best_sq_dist = float("inf")
-
-            for match in matches:
-                chiral_valid = True
-                for tmpl_c, tmpl_nbrs, expected_sign in chiral_centers:
-                    src_c = match[tmpl_c]
-                    src_nbrs = [match[n] for n in tmpl_nbrs]
-                    src_vol = signed_chiral_volume(src_h_conf, src_c, src_nbrs)
-                    if np.sign(src_vol) != expected_sign and abs(src_vol) > 0.05:
-                        chiral_valid = False
-                        break
-                if not chiral_valid:
-                    continue
-
-                sq_dist = 0.0
-                for t_i, s_i in enumerate(match):
-                    pt = tmpl_h_conf.GetAtomPosition(t_i)
-                    ps = src_h_conf.GetAtomPosition(s_i)
-                    sq_dist += (
-                        (pt.x - ps.x) ** 2 + (pt.y - ps.y) ** 2 + (pt.z - ps.z) ** 2
-                    )
-
-                if sq_dist < best_sq_dist:
-                    best_sq_dist = sq_dist
-                    best_match = match
-
-            if best_match is None:
-                raise ValueError(
-                    "FATAL: Stereochemical parity check failed! Inversion of chiral center detected."
-                )
-
-            heavy_map = {}
-            for t_idx, s_idx in enumerate(best_match):
-                # Retrieve true original index in all-atom tmpl via preserved _orig_idx property
-                orig_t = tmpl_heavy.GetAtomWithIdx(t_idx).GetIntProp("_orig_idx")
-                orig_s = s_idx
-                heavy_map[orig_t] = orig_s
-                pos = src_h_conf.GetAtomPosition(orig_s)
-                res_conf.SetAtomPosition(orig_t, pos)
-
-            if src_n_atoms < tmpl_n_atoms and relax_missing_hydrogens:
-                temp_h = Chem.RemoveHs(res_mol)
-                temp_h = Chem.AddHs(temp_h, addCoords=True)
-                temp_c = temp_h.GetConformer()
-                for orig_t, orig_s in heavy_map.items():
-                    tmpl_hs = [
-                        nbr.GetIdx()
-                        for nbr in tmpl.GetAtomWithIdx(orig_t).GetNeighbors()
-                        if nbr.GetAtomicNum() == 1
-                    ]
-                    temp_hs = [
-                        nbr.GetIdx()
-                        for nbr in temp_h.GetAtomWithIdx(orig_t).GetNeighbors()
-                        if nbr.GetAtomicNum() == 1
-                    ]
-                    for k in range(min(len(tmpl_hs), len(temp_hs))):
-                        res_conf.SetAtomPosition(
-                            tmpl_hs[k], temp_c.GetAtomPosition(temp_hs[k])
-                        )
-
-        for prop in src_mol.GetPropNames():
-            res_mol.SetProp(prop, src_mol.GetProp(prop))
-        if src_mol.HasProp("_Name"):
-            res_mol.SetProp("_Name", src_mol.GetProp("_Name"))
-
-    else:
-        raise TypeError(
-            f"FATAL: Unsupported source type: {type(src)}. Expected Chem.Mol or numpy array."
-        )
-
-    # -------------------------------------------------------------------------
-    # FAIL-FAST PHYSICAL BARRIER: Strict Validation of Covalent Bond Lengths
-    # -------------------------------------------------------------------------
     for bond in res_mol.GetBonds():
         a1, a2 = bond.GetBeginAtom(), bond.GetEndAtom()
         p1 = res_conf.GetAtomPosition(a1.GetIdx())
@@ -495,27 +203,217 @@ def transfer_coordinates_to_template(
                 raise ValueError(
                     f"FATAL PHYSICAL VIOLATION: Severed covalent bond detected during coordinate transfer! "
                     f"Bond {hv_a.GetSymbol()}{hv_a.GetIdx()+1}-{h_a.GetSymbol()}{h_a.GetIdx()+1} "
-                    f"has unphysical length {dist:.3f} Å (allowed range: 0.80 - 1.35 Å)."
+                    f"has unphysical length {dist:.3f} A (allowed range: 0.80 - 1.35 A)."
                 )
         else:
             if dist > 2.20 or dist < 1.00:
                 raise ValueError(
                     f"FATAL PHYSICAL VIOLATION: Distorted heavy covalent bond detected! "
                     f"Bond {a1.GetSymbol()}{a1.GetIdx()+1}-{a2.GetSymbol()}{a2.GetIdx()+1} "
-                    f"has unphysical length {dist:.3f} Å (allowed range: 1.00 - 2.20 Å)."
+                    f"has unphysical length {dist:.3f} A (allowed range: 1.00 - 2.20 A)."
                 )
 
+
+def transfer_array_to_template(
+    template_mol: Chem.Mol,
+    coords: np.ndarray,
+    source_elements: Sequence[str] | None,
+) -> Chem.Mol:
+    """
+    Transfers a (N, 3) NumPy coordinate array from an all-atom MD frame onto a canonical
+    RDKit template molecule with element sequence and covalent bond length verification.
+    """
+    if template_mol is None:
+        raise ValueError("FATAL: transfer_array_to_template received None for template_mol!")
+
+    tmpl = Chem.Mol(template_mol)
+    tmpl_n_atoms = tmpl.GetNumAtoms()
+    res_mol = Chem.Mol(tmpl)
+    res_conf = res_mol.GetConformer()
+
+    coords_arr = np.asarray(coords, dtype=np.float64)
+    if coords_arr.ndim != 2 or coords_arr.shape[1] != 3:
+        raise ValueError(
+            f"FATAL: Expected coordinate array of shape (N, 3), got: {coords_arr.shape}"
+        )
+
+    if coords_arr.shape[0] != tmpl_n_atoms:
+        raise ValueError(
+            f"FATAL: Coordinate count mismatch! Template has {tmpl_n_atoms} atoms, "
+            f"source array has {coords_arr.shape[0]}."
+        )
+
+    if source_elements is not None:
+        tmpl_elements = [a.GetSymbol().upper() for a in tmpl.GetAtoms()]
+        src_elem_clean = [str(e).strip().upper() for e in source_elements]
+        if tmpl_elements != src_elem_clean:
+            raise ValueError(
+                f"FATAL: Element sequence mismatch between template and MD atoms!\n"
+                f"Template: {tmpl_elements}\nSource:   {src_elem_clean}"
+            )
+
+    for i in range(tmpl_n_atoms):
+        p = coords_arr[i]
+        if abs(p[0]) < 1e-4 and abs(p[1]) < 1e-4 and abs(p[2]) < 1e-4:
+            raise ValueError(
+                f"FATAL: Degenerate coordinate (0, 0, 0) detected at atom index {i}!"
+            )
+        res_conf.SetAtomPosition(i, [float(p[0]), float(p[1]), float(p[2])])
+
+    _validate_transferred_bonds(res_mol, res_conf)
     return res_mol
 
 
-def compute_symmetry_rmsd(template_mol, target_mol) -> float:
+def transfer_coordinates_to_template(
+    template_mol: Chem.Mol,
+    source_mol: Chem.Mol,
+    relax_missing_hydrogens: bool,
+) -> Chem.Mol:
+    """
+    Single Source of Truth for Chemical Topology Restoration & Coordinate Transfer
+    between RDKit Chem.Mol conformations (Glide, Uni-Dock, GNINA, tLEaP).
+    Evaluates all symmetry automorphisms, enforces chiral volume parity, selects minimal
+    in-situ RMSD, and reconstructs missing non-polar hydrogens when requested.
+    """
+    if template_mol is None or source_mol is None:
+        raise ValueError(
+            "FATAL: transfer_coordinates_to_template received None for template or source!"
+        )
+
+    tmpl = Chem.Mol(template_mol)
+    tmpl_n_atoms = tmpl.GetNumAtoms()
+    res_mol = Chem.Mol(tmpl)
+    res_conf = res_mol.GetConformer()
+
+    src_conf = source_mol.GetConformer()
+    src_n_atoms = source_mol.GetNumAtoms()
+
+    tmpl_elements = [a.GetSymbol().upper() for a in tmpl.GetAtoms()]
+    src_elements = [a.GetSymbol().upper() for a in source_mol.GetAtoms()]
+    direct_possible = src_n_atoms == tmpl_n_atoms and tmpl_elements == src_elements
+
+    if direct_possible and not relax_missing_hydrogens:
+        for i in range(tmpl_n_atoms):
+            pos = src_conf.GetAtomPosition(i)
+            res_conf.SetAtomPosition(i, pos)
+    else:
+        for idx, a in enumerate(tmpl.GetAtoms()):
+            a.SetIntProp("_orig_idx", idx)
+
+        tmpl_heavy = Chem.RemoveHs(tmpl, sanitize=False)
+        src_heavy = Chem.RemoveHs(source_mol, sanitize=False)
+
+        n_tmpl_h = tmpl_heavy.GetNumAtoms()
+        n_src_h = src_heavy.GetNumAtoms()
+        if n_tmpl_h != n_src_h:
+            raise ValueError(
+                f"FATAL: Heavy atom count mismatch: template={n_tmpl_h}, source={n_src_h}"
+            )
+
+        Chem.AssignStereochemistry(tmpl_heavy, force=True, cleanIt=True)
+        chiral_centers: list[tuple[int, list[int], float]] = []
+        tmpl_h_conf = tmpl_heavy.GetConformer()
+        for a in tmpl_heavy.GetAtoms():
+            if a.GetChiralTag() in (
+                Chem.ChiralType.CHI_TETRAHEDRAL_CW,
+                Chem.ChiralType.CHI_TETRAHEDRAL_CCW,
+            ):
+                nbrs = [nbr.GetIdx() for nbr in a.GetNeighbors()]
+                if len(nbrs) >= 3:
+                    vol = signed_chiral_volume(tmpl_h_conf, a.GetIdx(), nbrs)
+                    if abs(vol) > 0.05:
+                        chiral_centers.append((a.GetIdx(), nbrs, float(np.sign(vol))))
+
+        q_tmpl = Chem.Mol(tmpl_heavy)
+        q_src = Chem.Mol(src_heavy)
+        for q in (q_tmpl, q_src):
+            for b in q.GetBonds():
+                b.SetBondType(Chem.BondType.SINGLE)
+                b.SetIsAromatic(False)
+            for a in q.GetAtoms():
+                a.SetFormalCharge(0)
+                a.SetIsotope(0)
+
+        matches = q_src.GetSubstructMatches(q_tmpl, uniquify=False)
+        if not matches:
+            raise ValueError(
+                "FATAL: Topological isomorphism failed between template and source molecule!"
+            )
+
+        src_h_conf = src_heavy.GetConformer()
+        best_match: tuple[int, ...] | None = None
+        best_sq_dist = float("inf")
+
+        for match in matches:
+            chiral_valid = True
+            for tmpl_c, tmpl_nbrs, expected_sign in chiral_centers:
+                src_c = match[tmpl_c]
+                src_nbrs = [match[n] for n in tmpl_nbrs]
+                src_vol = signed_chiral_volume(src_h_conf, src_c, src_nbrs)
+                if float(np.sign(src_vol)) != expected_sign and abs(src_vol) > 0.05:
+                    chiral_valid = False
+                    break
+            if not chiral_valid:
+                continue
+
+            sq_dist = 0.0
+            for t_i, s_i in enumerate(match):
+                pt = tmpl_h_conf.GetAtomPosition(t_i)
+                ps = src_h_conf.GetAtomPosition(s_i)
+                sq_dist += (
+                    (pt.x - ps.x) ** 2 + (pt.y - ps.y) ** 2 + (pt.z - ps.z) ** 2
+                )
+
+            if sq_dist < best_sq_dist:
+                best_sq_dist = sq_dist
+                best_match = match
+
+        if best_match is None:
+            raise ValueError(
+                "FATAL: Stereochemical parity check failed! Inversion of chiral center detected."
+            )
+
+        heavy_map: dict[int, int] = {}
+        for t_idx, s_idx in enumerate(best_match):
+            orig_t = tmpl_heavy.GetAtomWithIdx(t_idx).GetIntProp("_orig_idx")
+            heavy_map[orig_t] = s_idx
+            pos = src_h_conf.GetAtomPosition(s_idx)
+            res_conf.SetAtomPosition(orig_t, pos)
+
+        if src_n_atoms < tmpl_n_atoms and relax_missing_hydrogens:
+            temp_h = Chem.RemoveHs(res_mol)
+            temp_h = Chem.AddHs(temp_h, addCoords=True)
+            temp_c = temp_h.GetConformer()
+            for orig_t in heavy_map:
+                tmpl_hs = [
+                    nbr.GetIdx()
+                    for nbr in tmpl.GetAtomWithIdx(orig_t).GetNeighbors()
+                    if nbr.GetAtomicNum() == 1
+                ]
+                temp_hs = [
+                    nbr.GetIdx()
+                    for nbr in temp_h.GetAtomWithIdx(orig_t).GetNeighbors()
+                    if nbr.GetAtomicNum() == 1
+                ]
+                for k in range(min(len(tmpl_hs), len(temp_hs))):
+                    res_conf.SetAtomPosition(
+                        tmpl_hs[k], temp_c.GetAtomPosition(temp_hs[k])
+                    )
+
+    for prop in source_mol.GetPropNames():
+        res_mol.SetProp(prop, source_mol.GetProp(prop))
+    if source_mol.HasProp("_Name"):
+        res_mol.SetProp("_Name", source_mol.GetProp("_Name"))
+
+    _validate_transferred_bonds(res_mol, res_conf)
+    return res_mol
+
+
+def compute_symmetry_rmsd(template_mol: Chem.Mol, target_mol: Chem.Mol) -> float:
     """
     Computes exact in-situ heavy-atom RMSD across all symmetry automorphisms.
     Single Source of Truth implementation matching transfer_coordinates_to_template.
     """
-    from rdkit import Chem
-    import numpy as np
-
     tmpl_heavy = Chem.RemoveHs(template_mol, sanitize=False)
     target_heavy = Chem.RemoveHs(target_mol, sanitize=False)
 
@@ -574,9 +472,6 @@ def compute_pairwise_symmetry_rmsd_matrix(
     Returns:
         (min_rmsd_for_each_a, min_rmsd_for_each_b)
     """
-    from rdkit import Chem
-    import numpy as np
-
     if not mols_a or not mols_b:
         return ([float("inf")] * len(mols_a), [float("inf")] * len(mols_b))
 
@@ -601,7 +496,7 @@ def compute_pairwise_symmetry_rmsd_matrix(
     if not matches:
         matches = [tuple(range(n_heavy))]
 
-    def _extract_heavy_coords(mol_list):
+    def _extract_heavy_coords(mol_list: list[Chem.Mol]) -> np.ndarray:
         coords_arr = np.empty((len(mol_list), n_heavy, 3), dtype=np.float64)
         for m_i, m in enumerate(mol_list):
             m_h = Chem.RemoveHs(m, sanitize=False)
@@ -630,7 +525,76 @@ def compute_pairwise_symmetry_rmsd_matrix(
     return min_for_a, min_for_b
 
 
-def compute_autobox_geometry(ref_path: str | Path, autobox_add: float) -> dict:
+def _parse_mae_atom_coords(mae_path: Path) -> list[tuple[float, float, float]]:
+    """
+    Parses 3D atom coordinates (r_m_x_coord, r_m_y_coord, r_m_z_coord) directly from
+    Maestro .mae / .maegz m_atom blocks in pure Python without crossing into the
+    proprietary Schrodinger runtime.
+    """
+    if mae_path.suffix.lower() == ".maegz":
+        with gzip.open(mae_path, "rt", encoding="utf-8", errors="ignore") as gz_f:
+            lines = gz_f.read().splitlines()
+    else:
+        lines = mae_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+
+    coords: list[tuple[float, float, float]] = []
+    in_atom_block = False
+    in_data_rows = False
+    headers: list[str] = []
+    x_idx = -1
+    y_idx = -1
+    z_idx = -1
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("m_atom[") and "{" in line:
+            in_atom_block = True
+            in_data_rows = False
+            headers = []
+            continue
+        if in_atom_block:
+            if line == ":::":
+                if not in_data_rows:
+                    in_data_rows = True
+                    if (
+                        "r_m_x_coord" not in headers
+                        or "r_m_y_coord" not in headers
+                        or "r_m_z_coord" not in headers
+                    ):
+                        raise ValueError(
+                            f"FATAL: Coordinate columns missing in m_atom block of {mae_path}!"
+                        )
+                    x_idx = headers.index("r_m_x_coord") + 1
+                    y_idx = headers.index("r_m_y_coord") + 1
+                    z_idx = headers.index("r_m_z_coord") + 1
+                else:
+                    in_atom_block = False
+                    in_data_rows = False
+                continue
+            if line == "}":
+                in_atom_block = False
+                in_data_rows = False
+                continue
+            if not in_data_rows:
+                headers.append(line.split()[0])
+            else:
+                tokens = line.split()
+                if len(tokens) > max(x_idx, y_idx, z_idx):
+                    coords.append(
+                        (
+                            float(tokens[x_idx]),
+                            float(tokens[y_idx]),
+                            float(tokens[z_idx]),
+                        )
+                    )
+    return coords
+
+
+def compute_autobox_geometry(
+    ref_path: str | Path, autobox_add: float
+) -> dict[str, tuple[float, ...]]:
     """
     Single Source of Truth (SSOT) for pocket bounding box and centroid geometry.
     Reads reference ligand 3D coordinates (.sdf, .pdb, .mae, .maegz) and computes:
@@ -658,10 +622,7 @@ def compute_autobox_geometry(ref_path: str | Path, autobox_add: float) -> dict:
             pos = conf.GetAtomPosition(i)
             coords.append((float(pos.x), float(pos.y), float(pos.z)))
     elif suffix in (".mae", ".maegz"):
-        from schrodinger import structure
-
-        st = structure.StructureReader.read(str(p))
-        coords = [(float(a.x), float(a.y), float(a.z)) for a in st.atom]
+        coords = _parse_mae_atom_coords(p)
     else:
         raise ValueError(
             f"FATAL: Unsupported reference ligand format '{suffix}' for {p}"
