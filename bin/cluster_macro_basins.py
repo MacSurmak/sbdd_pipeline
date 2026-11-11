@@ -7,14 +7,14 @@ and physical medoid discovery in top-k PCA/TICA subspace (0% artificial noise di
 
 import argparse
 import json
-import sys
 from pathlib import Path
 import numpy as np
-from sklearn.cluster import KMeans
 from scipy.spatial.distance import cdist
+from sklearn.cluster import AgglomerativeClustering, HDBSCAN, KMeans
+from sklearn.metrics import silhouette_score
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Partition trajectory phase space into macro-basins and identify medoids"
     )
@@ -119,18 +119,6 @@ def main():
     )
 
     if algo == "hdbscan":
-        try:
-            from sklearn.cluster import HDBSCAN
-        except ImportError:
-            try:
-                import hdbscan as hdb_mod
-
-                HDBSCAN = hdb_mod.HDBSCAN
-            except ImportError:
-                raise ImportError(
-                    "FATAL: Neither 'sklearn.cluster.HDBSCAN' nor 'hdbscan' module is available in environment!"
-                )
-
         # True multidimensional phase space clustering: execute HDBSCAN on k-D TICA/PCA coordinates!
         # UMAP 2D is reserved strictly as a visual canvas.
         k_components = min(proj.shape[1], 6)
@@ -153,8 +141,6 @@ def main():
             )
 
     if algo == "hierarchical":
-        from sklearn.cluster import AgglomerativeClustering
-
         if n_frames > 15000:
             raise ValueError(
                 f"FATAL: Hierarchical clustering requires evaluating a full pairwise distance matrix (N x N), "
@@ -162,7 +148,7 @@ def main():
                 "Use algorithm='hdbscan' (density on 2D UMAP) or algorithm='auto_kmeans' for massive multi-replica ensembles."
             )
 
-        # Exact pairwise Cartesian RMSD in Ångströms
+        # Exact pairwise Cartesian RMSD in Angstroms
         dists = cdist(coords, coords, metric="euclidean") / np.sqrt(
             float(n_heavy_atoms)
         )
@@ -175,8 +161,6 @@ def main():
         labels = agg.fit_predict(dists)
 
     if algo == "auto_kmeans":
-        from sklearn.metrics import silhouette_score
-
         k_components = min(proj.shape[1], 6)
         max_k = min(8, max(2, n_frames // min_size))
         best_k = 2

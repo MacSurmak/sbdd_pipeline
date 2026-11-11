@@ -8,26 +8,24 @@ Completely avoids writing intermediate temporary XTC files to disk.
 
 import argparse
 import json
-import sys
 from pathlib import Path
-import numpy as np
+import sys
+from typing import Final
 import MDAnalysis as mda
 from MDAnalysis.analysis.align import rotation_matrix
+import numpy as np
+from scipy import linalg
+import umap
 
-try:
-    import umap
-except ImportError:
-    print("FATAL: umap-learn is required in current environment.", file=sys.stderr)
-    sys.exit(1)
-
-# Add current script directory to sys.path to import local utilities
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 from utils.atom_selection import AtomSelectionParser
 
 
 def parse_ndx(ndx_path: Path) -> dict[str, list[int]]:
     """Parses standard GROMACS NDX file into dictionary of group_name -> 0-based atom indices."""
-    groups = {}
+    groups: dict[str, list[int]] = {}
     current_group = None
     with open(ndx_path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
@@ -38,83 +36,8 @@ def parse_ndx(ndx_path: Path) -> dict[str, list[int]]:
                 current_group = line_str[1:-1].strip()
                 groups[current_group] = []
             elif current_group is not None:
-                # GROMACS NDX atom indices are 1-based; convert to 0-based for MDAnalysis
                 groups[current_group].extend([int(x) - 1 for x in line_str.split()])
     return groups
-
-
-def resolve_atom_group(
-    u: mda.Universe,
-    group_name: str,
-    ndx_groups: dict[str, list[int]],
-    ligand_resname: str,
-    pocket_radius: float,
-    desc: str,
-) -> mda.AtomGroup:
-    """
-    Deterministically resolves atom selection via NDX, macros, or explicit queries.
-    Strict Fail-Fast law: crashes immediately if selection resolves to 0 atoms.
-    """
-    g_clean = group_name.strip()
-    g_lower = g_clean.lower()
-
-    # 1. Match named group from index.ndx
-    if ndx_groups:
-        for ndx_name, idx_list in ndx_groups.items():
-            if ndx_name.strip().lower() == g_lower:
-                ag = u.atoms[idx_list]
-                if len(ag) > 0:
-                    return ag
-
-    # 2. Match standard biophysical macros
-    if g_lower in ["backbone", "bb"]:
-        ag = u.select_atoms("protein and (name CA or name C or name N)")
-        if len(ag) > 0:
-            return ag
-    elif g_lower in ["c-alpha", "ca"]:
-        ag = u.select_atoms("protein and name CA")
-        if len(ag) > 0:
-            return ag
-    elif g_lower in ["pocket"]:
-        if not ligand_resname:
-            raise ValueError(
-                f"FATAL: Group '{group_name}' for {desc} requires an explicit ligand residue name, "
-                "but none was provided and system is Apo."
-            )
-        lig_atoms = u.select_atoms(f"resname {ligand_resname} and not name H*")
-        if len(lig_atoms) == 0:
-            raise ValueError(
-                f"FATAL: Reference ligand '{ligand_resname}' not found in structure for {desc} pocket definition!"
-            )
-        ag = u.select_atoms(
-            f"(same residue as (protein and not name H* and not type H and around {pocket_radius} resname {ligand_resname})) and not name H* and not type H"
-        )
-        if len(ag) > 0:
-            return ag
-    elif g_lower in ["ligand", "lig"]:
-        if not ligand_resname:
-            raise ValueError(
-                f"FATAL: Group '{group_name}' for {desc} requires a ligand residue name, but none was provided."
-            )
-        ag = u.select_atoms(f"resname {ligand_resname} and not name H*")
-        if len(ag) > 0:
-            return ag
-
-    # 3. Match raw MDAnalysis selection syntax
-    try:
-        ag = u.select_atoms(g_clean)
-        if len(ag) > 0:
-            return ag
-    except Exception as e:
-        raise ValueError(
-            f"FATAL: Failed to evaluate selection string '{g_clean}' for {desc}: {e}"
-        )
-
-    avail_ndx = list(ndx_groups.keys()) if ndx_groups else []
-    raise ValueError(
-        f"FATAL: Selection group '{group_name}' for {desc} resolved to 0 atoms!\n"
-        f"Available groups in index.ndx: {avail_ndx}"
-    )
 
 
 def compute_tica(
@@ -125,10 +48,7 @@ def compute_tica(
     Enforces strict physical boundaries: zero cross-correlation across independent trajectories.
     Eliminates rank deficiency via SVD whitening before solving standard Hermitian eigensystem.
     """
-    from scipy import linalg
-
     total_samples = sum(len(r) for r in rep_coords_list)
-    n_features = rep_coords_list[0].shape[1]
 
     # Global centroid across all replicates
     all_coords = np.vstack(rep_coords_list)
@@ -206,8 +126,6 @@ def compute_pca(
     Computes Principal Component Analysis (PCA) on Cartesian covariance matrix.
     Utilizes SVD decomposition on centered coordinates to eliminate memory blowups.
     """
-    from scipy import linalg
-
     n_samples, n_features = data.shape
     mean_vec = np.mean(data, axis=0)
     centered = data - mean_vec
@@ -227,7 +145,7 @@ def compute_pca(
     return proj, var_exp, k
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Stream trajectories, superimpose in memory, and reduce dimensionality"
     )

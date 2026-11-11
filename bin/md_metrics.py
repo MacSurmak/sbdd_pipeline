@@ -5,19 +5,22 @@ Description: Standalone CLI to calculate MD trajectory metrics (RMSD, RMSF, Cont
 Outputs clean CSV tables and JSON summary without graphical dependencies.
 """
 import argparse
-import sys
 import json
 from pathlib import Path
-import numpy as np
-import pandas as pd
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import MDAnalysis as mda
 from MDAnalysis.analysis import align, rms
 from MDAnalysis.lib.distances import capped_distance
+import numpy as np
+import pandas as pd
 
 
 def compute_rmsd_rmsf(
-    struct_path: str, xtc_path: str, ligand_resname: str, cofactor_resnames: list
-):
+    struct_path: str, xtc_path: str, ligand_resname: str, cofactor_resnames: list[str]
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     # Load trajectory using GROMACS GRO or topology file natively without PDB column corruption
     u = mda.Universe(struct_path, xtc_path)
     ref = mda.Universe(struct_path)
@@ -106,7 +109,7 @@ def compute_contacts(
     c_heavy: float,
     c_hyd: float,
     c_pol: float,
-):
+) -> pd.DataFrame:
     u = mda.Universe(struct_path, xtc_path)
     prot = u.select_atoms("protein")
 
@@ -184,81 +187,72 @@ def compute_contacts(
     return df_contacts
 
 
-def generate_rmsd_plot(df_rmsd: pd.DataFrame, out_png: Path):
+def generate_rmsd_plot(df_rmsd: pd.DataFrame, out_png: Path) -> None:
     """Renders a clean multi-component RMSD plot without graphical display."""
-    try:
-        import matplotlib
+    plt.figure(figsize=(10, 5), dpi=300)
+    time_col = df_rmsd["Time_ns"]
 
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        plt.figure(figsize=(10, 5), dpi=300)
-        time_col = df_rmsd["Time_ns"]
-
-        if "Prot_BB_RMSD_A" in df_rmsd.columns:
-            plt.plot(
-                time_col,
-                df_rmsd["Prot_BB_RMSD_A"],
-                label="Protein Backbone",
-                color="#1f77b4",
-                linewidth=1.5,
-            )
-        if "Prot_Heavy_RMSD_A" in df_rmsd.columns:
-            plt.plot(
-                time_col,
-                df_rmsd["Prot_Heavy_RMSD_A"],
-                label="Protein Heavy Atoms",
-                color="#aec7e8",
-                linewidth=1.0,
-                alpha=0.7,
-            )
-
-        for col in df_rmsd.columns:
-            if col.startswith("Lig_"):
-                label_name = col.replace("Lig_", "").replace("_RMSD_A", " (Ligand)")
-                plt.plot(
-                    time_col,
-                    df_rmsd[col],
-                    label=label_name,
-                    color="#d62728",
-                    linewidth=2.0,
-                )
-            elif col.startswith("Cofactor_"):
-                label_name = col.replace("Cofactor_", "").replace(
-                    "_RMSD_A", " (Cofactor)"
-                )
-                plt.plot(
-                    time_col,
-                    df_rmsd[col],
-                    label=label_name,
-                    color="#ff7f0e",
-                    linestyle="--",
-                    linewidth=1.6,
-                )
-
-        # Reference threshold line for stability
-        plt.axhline(
-            y=2.0,
-            color="#7f7f7f",
-            linestyle=":",
+    if "Prot_BB_RMSD_A" in df_rmsd.columns:
+        plt.plot(
+            time_col,
+            df_rmsd["Prot_BB_RMSD_A"],
+            label="Protein Backbone",
+            color="#1f77b4",
+            linewidth=1.5,
+        )
+    if "Prot_Heavy_RMSD_A" in df_rmsd.columns:
+        plt.plot(
+            time_col,
+            df_rmsd["Prot_Heavy_RMSD_A"],
+            label="Protein Heavy Atoms",
+            color="#aec7e8",
             linewidth=1.0,
             alpha=0.7,
-            label="2.0 Å Threshold",
         )
 
-        plt.title("Molecular Dynamics RMSD Trajectory", fontsize=12, fontweight="bold")
-        plt.xlabel("Simulation Time (ns)", fontsize=10)
-        plt.ylabel("RMSD (Å)", fontsize=10)
-        plt.grid(True, linestyle=":", alpha=0.6)
-        plt.legend(loc="upper left", frameon=True)
-        plt.tight_layout()
-        plt.savefig(out_png)
-        plt.close()
-    except Exception as e:
-        raise RuntimeError(f"FATAL: Failed to render RMSD plot {out_png}: {e}") from e
+    for col in df_rmsd.columns:
+        if col.startswith("Lig_"):
+            label_name = col.replace("Lig_", "").replace("_RMSD_A", " (Ligand)")
+            plt.plot(
+                time_col,
+                df_rmsd[col],
+                label=label_name,
+                color="#d62728",
+                linewidth=2.0,
+            )
+        elif col.startswith("Cofactor_"):
+            label_name = col.replace("Cofactor_", "").replace(
+                "_RMSD_A", " (Cofactor)"
+            )
+            plt.plot(
+                time_col,
+                df_rmsd[col],
+                label=label_name,
+                color="#ff7f0e",
+                linestyle="--",
+                linewidth=1.6,
+            )
+
+    plt.axhline(
+        y=2.0,
+        color="#7f7f7f",
+        linestyle=":",
+        linewidth=1.0,
+        alpha=0.7,
+        label="2.0 A Threshold",
+    )
+
+    plt.title("Molecular Dynamics RMSD Trajectory", fontsize=12, fontweight="bold")
+    plt.xlabel("Simulation Time (ns)", fontsize=10)
+    plt.ylabel("RMSD (A)", fontsize=10)
+    plt.grid(True, linestyle=":", alpha=0.6)
+    plt.legend(loc="upper left", frameon=True)
+    plt.tight_layout()
+    plt.savefig(out_png)
+    plt.close()
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Calculate MD metrics (RMSD, RMSF, Contacts)"
     )
@@ -286,67 +280,59 @@ def main():
     out_dir = Path(args.outdir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        df_rmsd, df_rmsf = compute_rmsd_rmsf(
-            args.struct, args.xtc, args.ligand, args.cofactors
-        )
-        df_rmsd.to_csv(out_dir / "rmsd.csv", index=False)
-        df_rmsf.to_csv(out_dir / "rmsf.csv", index=False)
-        generate_rmsd_plot(df_rmsd, out_dir / "rmsd_plot.png")
+    df_rmsd, df_rmsf = compute_rmsd_rmsf(
+        args.struct, args.xtc, args.ligand, args.cofactors
+    )
+    df_rmsd.to_csv(out_dir / "rmsd.csv", index=False)
+    df_rmsf.to_csv(out_dir / "rmsf.csv", index=False)
+    generate_rmsd_plot(df_rmsd, out_dir / "rmsd_plot.png")
 
-        df_contacts = compute_contacts(
-            args.struct,
-            args.xtc,
-            args.ligand,
-            c_heavy=args.heavy_cutoff,
-            c_hyd=args.hydrophobic_cutoff,
-            c_pol=args.polar_cutoff,
-        )
-        df_contacts.to_csv(out_dir / "contacts.csv", index=False)
+    df_contacts = compute_contacts(
+        args.struct,
+        args.xtc,
+        args.ligand,
+        c_heavy=args.heavy_cutoff,
+        c_hyd=args.hydrophobic_cutoff,
+        c_pol=args.polar_cutoff,
+    )
+    df_contacts.to_csv(out_dir / "contacts.csv", index=False)
 
-        summary = {
-            "Prot_BB_RMSD_Mean_A": round(float(df_rmsd["Prot_BB_RMSD_A"].mean()), 3),
-            "Prot_BB_RMSD_Std_A": round(float(df_rmsd["Prot_BB_RMSD_A"].std()), 3),
-            "Prot_BB_RMSD_Last_A": round(float(df_rmsd["Prot_BB_RMSD_A"].iloc[-1]), 3),
-            "Molecules": {},
-        }
+    mol_stats: dict[str, dict[str, float]] = {}
+    first_lig: str | None = None
+    for col in df_rmsd.columns:
+        if col.startswith("Lig_") or col.startswith("Cofactor_"):
+            if col.startswith("Lig_") and first_lig is None:
+                first_lig = col
+            s = df_rmsd[col].dropna()
+            if not s.empty:
+                mol_stats[col] = {
+                    "Mean_A": round(float(s.mean()), 3),
+                    "Std_A": round(float(s.std()), 3),
+                    "Last_A": round(float(s.iloc[-1]), 3),
+                }
 
-        # Dynamically record stats for each ligand and cofactor
-        first_lig = None
-        for col in df_rmsd.columns:
-            if col.startswith("Lig_") or col.startswith("Cofactor_"):
-                if col.startswith("Lig_") and first_lig is None:
-                    first_lig = col
-                s = df_rmsd[col].dropna()
-                if not s.empty:
-                    summary["Molecules"][col] = {
-                        "Mean_A": round(float(s.mean()), 3),
-                        "Std_A": round(float(s.std()), 3),
-                        "Last_A": round(float(s.iloc[-1]), 3),
-                    }
-
-        # Backwards-compatible fields
-        if first_lig:
-            summary["Lig_Heavy_RMSD_Mean_A"] = summary["Molecules"][first_lig]["Mean_A"]
-            summary["Lig_Heavy_RMSD_Last_A"] = summary["Molecules"][first_lig]["Last_A"]
-        else:
-            summary["Lig_Heavy_RMSD_Mean_A"] = None
-            summary["Lig_Heavy_RMSD_Last_A"] = None
-
-        summary["Top_Contacts"] = (
+    summary = {
+        "Prot_BB_RMSD_Mean_A": round(float(df_rmsd["Prot_BB_RMSD_A"].mean()), 3),
+        "Prot_BB_RMSD_Std_A": round(float(df_rmsd["Prot_BB_RMSD_A"].std()), 3),
+        "Prot_BB_RMSD_Last_A": round(float(df_rmsd["Prot_BB_RMSD_A"].iloc[-1]), 3),
+        "Molecules": mol_stats,
+        "Lig_Heavy_RMSD_Mean_A": (
+            mol_stats[first_lig]["Mean_A"] if first_lig else None
+        ),
+        "Lig_Heavy_RMSD_Last_A": (
+            mol_stats[first_lig]["Last_A"] if first_lig else None
+        ),
+        "Top_Contacts": (
             df_contacts.head(10).to_dict(orient="records")
             if not df_contacts.empty
             else []
-        )
+        ),
+    }
 
-        with open(out_dir / "md_metrics_summary.json", "w") as f:
-            json.dump(summary, f, indent=2)
+    with open(out_dir / "md_metrics_summary.json", "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
 
-        print(f"MD metrics calculated successfully. Saved to {out_dir}")
-
-    except Exception as e:
-        print(f"Error calculating MD metrics: {e}", file=sys.stderr)
-        sys.exit(1)
+    print(f"MD metrics calculated successfully. Saved to {out_dir}")
 
 
 if __name__ == "__main__":

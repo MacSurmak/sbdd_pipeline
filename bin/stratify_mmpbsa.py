@@ -9,20 +9,21 @@ Computes Boltzmann ensemble aggregate and renders multi-replica color-coded RMSD
 
 import argparse
 import json
-import re
-import sys
 from pathlib import Path
-import numpy as np
-import pandas as pd
-
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.collections import LineCollection
+import numpy as np
+import pandas as pd
+
+type StratifyClusterStat = dict[str, int | float]
+type StratifySummary = dict[
+    str, str | int | float | list[StratifyClusterStat]
+]
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Stratify MM-PBSA binding free energy across conformational macro-basins"
     )
@@ -216,7 +217,7 @@ def detect_plateaus_exclusion(
 
 
 def load_replicate_mmpbsa_from_manifest(
-    manifest_records: list[dict],
+    manifest_records: list[dict[str, str]],
 ) -> dict[str, pd.DataFrame]:
     """Loads per-replicate DELTA binding free energy time series strictly from deterministic manifest."""
     rep_dfs = {}
@@ -255,26 +256,39 @@ def load_replicate_mmpbsa_from_manifest(
     return rep_dfs
 
 
-def main():
-    args = parse_args()
-    system_name = args.system
-    temp_k = float(args.temp_k)
+def stratify_system_mmpbsa(
+    system_name: str,
+    labels_path: Path,
+    time_map_path: Path,
+    manifest_records: list[dict[str, str]],
+    temp_k: float,
+    paradigm: str,
+    smoothing_tau_ns: float,
+    significance_z_crit: float,
+    dilation_buffer_ns: float,
+    min_dwell_ns: float,
+    enforce_cluster_continuity: bool,
+    out_json: Path,
+    out_plot: Path,
+    out_timeseries: Path,
+) -> StratifySummary:
+    """
+    Executes conformation-conditioned MM-PBSA stratification in-process, writing
+    timeseries TSV, summary JSON, and multi-replica trajectory plot PNG.
+    """
     kb = 0.001987204  # Boltzmann constant in kcal/(mol * K)
 
-    labels_p = Path(args.labels).resolve()
-    time_map_p = Path(args.time_map).resolve()
-    manifest_p = Path(args.replicates_manifest).resolve()
+    labels_p = labels_path.resolve()
+    time_map_p = time_map_path.resolve()
 
-    if not labels_p.exists() or not time_map_p.exists() or not manifest_p.exists():
+    if not labels_p.exists() or not time_map_p.exists():
         raise FileNotFoundError(
-            "FATAL: Required labels array, time map, or replicates manifest JSON deliverable missing!"
+            "FATAL: Required labels array or time map JSON deliverable missing!"
         )
 
     labels = np.load(labels_p)
     with open(time_map_p, "r", encoding="utf-8") as f:
         time_map = json.load(f)
-    with open(manifest_p, "r", encoding="utf-8") as f:
-        manifest_records = json.load(f)
 
     if len(labels) != len(time_map):
         raise ValueError(
@@ -337,16 +351,16 @@ def main():
         )
         r_clusters = c_labels[nearest_idx]
 
-        p_mask, sm_vals, sigma_th = detect_plateaus_exclusion(
+        p_mask, sm_vals, _sigma_th = detect_plateaus_exclusion(
             times=r_times,
             rmsd=r_vals,
             cluster_arr=r_clusters,
-            paradigm=args.paradigm,
-            tau_ns=float(args.smoothing_tau_ns),
-            z_crit=float(args.significance_z_crit),
-            buffer_ns=float(args.dilation_buffer_ns),
-            min_dwell_ns=float(args.min_dwell_ns),
-            enforce_cluster=bool(args.enforce_cluster_continuity),
+            paradigm=paradigm,
+            tau_ns=float(smoothing_tau_ns),
+            z_crit=float(significance_z_crit),
+            buffer_ns=float(dilation_buffer_ns),
+            min_dwell_ns=float(min_dwell_ns),
+            enforce_cluster=bool(enforce_cluster_continuity),
         )
 
         replicate_plateau_masks[rep_key] = (r_times, p_mask)
@@ -406,9 +420,9 @@ def main():
 
     df_strat = pd.DataFrame(stratified_samples)
     total_energy_points = len(df_strat)
-    df_strat.to_csv(args.out_timeseries, sep="\t", index=False)
+    df_strat.to_csv(out_timeseries, sep="\t", index=False)
     print(
-        f"[STRATIFY] Saved complete timeseries with plateau mask -> {args.out_timeseries}",
+        f"[STRATIFY] Saved complete timeseries with plateau mask -> {out_timeseries}",
         flush=True,
     )
 
@@ -468,7 +482,7 @@ def main():
     else:
         boltzmann_total_dg = float(df_strat["delta_g"].mean())
 
-    summary_manifest = {
+    summary_manifest: StratifySummary = {
         "system": system_name,
         "temperature_kelvin": temp_k,
         "total_independent_samples": total_energy_points,
@@ -476,7 +490,7 @@ def main():
         "clusters": cluster_results,
     }
 
-    with open(args.out_json, "w", encoding="utf-8") as jf:
+    with open(out_json, "w", encoding="utf-8") as jf:
         json.dump(summary_manifest, jf, indent=2)
 
     # 6. Render Publication Multi-Replica Color-Coded Trajectory Plot
@@ -555,8 +569,8 @@ def main():
             elif in_p and val == 0:
                 in_p = False
                 p_end = i
-                c_id = cluster_assigned[p_start]
-                col = color_map.get(c_id, "#00e5ff")
+                c_id = int(cluster_assigned[p_start])
+                col = color_map[c_id] if c_id in color_map else "#00e5ff"
                 ax.plot(
                     r_times_f[p_start:p_end],
                     sm_vals_f[p_start:p_end],
@@ -602,7 +616,7 @@ def main():
     line_trans = plt.Line2D([0], [0], color="red", alpha=0.3, lw=4.0)
     custom_lines.append(line_trans)
     legend_labels.append(
-        f"Excluded Non-Equilibrium Transition (|Δμ| ≥ {args.significance_z_crit}σ or τ < {args.min_dwell_ns} ns)"
+        f"Excluded Non-Equilibrium Transition (|d_mu| >= {significance_z_crit} sigma or tau < {min_dwell_ns} ns)"
     )
 
     fig.legend(
@@ -628,12 +642,41 @@ def main():
         fontweight="bold",
     )
     plt.tight_layout(rect=[0.03, 0.03, 0.98, 0.95])
-    plt.savefig(args.out_plot)
+    plt.savefig(out_plot)
     plt.close()
 
     print(
-        f"✓ Stratification completed successfully -> {args.out_json} & {args.out_plot}",
+        f"✓ Stratification completed successfully -> {out_json} & {out_plot}",
         flush=True,
+    )
+    return summary_manifest
+
+
+def main() -> None:
+    args = parse_args()
+    manifest_p = Path(args.replicates_manifest).resolve()
+    if not manifest_p.exists():
+        raise FileNotFoundError(
+            f"FATAL: Replicates manifest JSON deliverable missing: {manifest_p}"
+        )
+    with open(manifest_p, "r", encoding="utf-8") as f:
+        manifest_records: list[dict[str, str]] = json.load(f)
+
+    stratify_system_mmpbsa(
+        system_name=str(args.system),
+        labels_path=Path(args.labels),
+        time_map_path=Path(args.time_map),
+        manifest_records=manifest_records,
+        temp_k=float(args.temp_k),
+        paradigm=str(args.paradigm),
+        smoothing_tau_ns=float(args.smoothing_tau_ns),
+        significance_z_crit=float(args.significance_z_crit),
+        dilation_buffer_ns=float(args.dilation_buffer_ns),
+        min_dwell_ns=float(args.min_dwell_ns),
+        enforce_cluster_continuity=bool(args.enforce_cluster_continuity),
+        out_json=Path(args.out_json),
+        out_plot=Path(args.out_plot),
+        out_timeseries=Path(args.out_timeseries),
     )
 
 

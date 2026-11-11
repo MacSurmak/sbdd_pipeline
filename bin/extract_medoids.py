@@ -8,36 +8,58 @@ Produces PDB v3.3, converts to MAE via structconvert, and emits structured TSV r
 
 import argparse
 import json
+import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from typing import Final
 import MDAnalysis as mda
 from rdkit import Chem
 
 # Inject framework root for canonical chem engine
-FRAMEWORK_DIR = Path(__file__).resolve().parent.parent
+FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent
 if str(FRAMEWORK_DIR) not in sys.path:
     sys.path.insert(0, str(FRAMEWORK_DIR))
 
-from cli.core.chem import transfer_coordinates_to_template
+from cli.core.chem import transfer_array_to_template
 
 
-def convert_to_mae(src_path: Path, dst_path: Path):
-    """Converts PDB/SDF to MAE using Schrödinger structconvert with strict Fail-Fast enforcement."""
+def convert_to_mae(src_path: Path, dst_path: Path) -> None:
+    """
+    =====================================================================================
+    ARCHITECTURAL BOUNDARY: CROSS-RUNTIME ISOLATION CONTRACT
+    =====================================================================================
+    This worker runs in the system Conda environment (MDAnalysis + RDKit), whereas Maestro
+    .mae generation requires the proprietary Schrodinger `structconvert` utility inside
+    the Apptainer container (/opt/containers/bin/structconvert).
+    It invokes `structconvert` as an isolated external binary with strict timeout and
+    Fail-Fast output verification.
+    =====================================================================================
+    """
+    which_sc = shutil.which("structconvert")
     structconvert_bin = (
-        shutil.which("structconvert") or "/opt/containers/bin/structconvert"
+        which_sc
+        if which_sc is not None
+        else "/opt/containers/bin/structconvert"
     )
-    if Path(structconvert_bin).exists() or shutil.which("structconvert"):
+    if Path(structconvert_bin).exists() or which_sc is not None:
         cmd = [structconvert_bin, str(src_path), str(dst_path)]
-    elif shutil.which("schrodinger"):
+    elif shutil.which("schrodinger") is not None:
         cmd = ["schrodinger", "run", "structconvert", str(src_path), str(dst_path)]
     else:
         raise RuntimeError(
             "FATAL: Neither 'structconvert' nor 'schrodinger' binary found in PATH!"
         )
 
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        timeout=600,
+        check=False,
+    )
     if res.returncode != 0 or not dst_path.exists() or dst_path.stat().st_size == 0:
         raise RuntimeError(
             f"FATAL: structconvert failed for {src_path} -> {dst_path} (exit {res.returncode}):\n"
@@ -45,7 +67,7 @@ def convert_to_mae(src_path: Path, dst_path: Path):
         )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Extract medoid complexes on Slurm node"
     )
@@ -83,9 +105,9 @@ def main():
     if len(protein_atoms) == 0:
         raise ValueError(f"FATAL: Zero protein atoms found in {ref_pdb_path.name}!")
 
-    lig_spec = spec.get("ligand")
-    cofactors_spec = spec.get("cofactors", [])
-    clusters = spec.get("clusters", [])
+    lig_spec = spec["ligand"] if "ligand" in spec else None
+    cofactors_spec = spec["cofactors"] if "cofactors" in spec else []
+    clusters = spec["clusters"] if "clusters" in spec else []
 
     out_base = Path(args.outdir).resolve()
     receipt_lines = []
@@ -121,12 +143,12 @@ def main():
         )
 
         def _extract_small_molecule(
-            mol_spec: dict, is_primary_ligand: bool
+            mol_spec: dict[str, str | int | bool], is_primary_ligand: bool
         ) -> tuple[str, str]:
-            res_clean = mol_spec["res_name"].strip().upper()
-            inchikey = mol_spec["inchikey"]
-            state_id = mol_spec["state_id"]
-            is_ion = mol_spec.get("is_ion", False)
+            res_clean = str(mol_spec["res_name"]).strip().upper()
+            inchikey = str(mol_spec["inchikey"])
+            state_id = int(mol_spec["state_id"])
+            is_ion = bool(mol_spec["is_ion"]) if "is_ion" in mol_spec else False
 
             mol_atoms = u.select_atoms(f"resname {res_clean}")
             if len(mol_atoms) == 0:
@@ -170,11 +192,10 @@ def main():
                             else clean_n[:1].upper()
                         )
 
-                restored_pose = transfer_coordinates_to_template(
+                restored_pose = transfer_array_to_template(
                     template_mol=tmpl_mol,
-                    source_mol_or_coords=raw_positions,
+                    coords=raw_positions,
                     source_elements=mda_elements,
-                    relax_missing_hydrogens=False,
                 )
 
             pose_name = f"{new_frame_name}_{res_clean}_centroid"

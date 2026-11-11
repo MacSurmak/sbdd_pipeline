@@ -7,27 +7,26 @@ Plotly HTML interactive dashboard, publication PNG, and portable relative PyMOL 
 
 import argparse
 import json
-import shutil
-import sys
 from pathlib import Path
-import numpy as np
-
+import shutil
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from scipy.ndimage import gaussian_filter
 
 
-def compute_fes_2d(c1: np.ndarray, c2: np.ndarray, temp_k: float, bins: int = 80):
+def compute_fes_2d(
+    c1: np.ndarray, c2: np.ndarray, temp_k: float, bins: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Computes physical Delta G(x, y) = -kB * T * ln(P(x, y) / Pmax) in kcal/mol.
     Strictly masks unvisited phase space as NaN to render empty background
     without generating artificial energy plateaus.
     """
-    from scipy.ndimage import gaussian_filter
-
     kb = 0.001987204  # Boltzmann constant in kcal / (mol * K)
     hist, xedges, yedges = np.histogram2d(c1, c2, bins=bins, density=True)
     hist = hist.T
@@ -51,7 +50,7 @@ def compute_fes_2d(c1: np.ndarray, c2: np.ndarray, temp_k: float, bins: int = 80
     return xc, yc, dg
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Render thermodynamic reports and portable PyMOL sessions"
     )
@@ -133,8 +132,8 @@ def main():
     shutil.copy2(Path(args.struct).resolve(), ref_pdb)
 
     # 1. Compute Free Energy Surfaces
-    u_xc, u_yc, u_dg = compute_fes_2d(umap_2d[:, 0], umap_2d[:, 1], args.temp_k)
-    p_xc, p_yc, p_dg = compute_fes_2d(proj[:, 0], proj[:, 1], args.temp_k)
+    u_xc, u_yc, u_dg = compute_fes_2d(umap_2d[:, 0], umap_2d[:, 1], args.temp_k, 80)
+    p_xc, p_yc, p_dg = compute_fes_2d(proj[:, 0], proj[:, 1], args.temp_k, 80)
 
     # 2. Static Publication Figure
     fig, axes = plt.subplots(2, 2, figsize=(14, 11), dpi=250)
@@ -216,7 +215,14 @@ def main():
     bar_width = 0.5
     bottom_vals = np.zeros(len(medoids))
     for r in unique_reps:
-        counts = [m["replicate_breakdown"].get(r, 0) for m in medoids]
+        counts = [
+            (
+                int(m["replicate_breakdown"][r])
+                if r in m["replicate_breakdown"]
+                else 0
+            )
+            for m in medoids
+        ]
         ax4.bar(
             [f"Basin #{m['rank']}" for m in medoids],
             counts,
