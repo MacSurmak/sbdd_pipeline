@@ -3,16 +3,15 @@ File: cli/commands/select_hits.py
 Description: CLI handler to select top candidate hits from docking and promote them to Systems for MD.
 """
 
-import sys
-from pathlib import Path
+from typing import Final
 from rich.console import Console
-from cli.core.db import init_db
+from cli.core.db import get_session
 
-console = Console()
+console: Final[Console] = Console()
 
 
 def run_select_hits(
-    poses_name: str | None = None, top_n: int = 5, system_prefix: str = "hit"
+    poses_name: str | None, top_n: int, system_prefix: str
 ) -> None:
     """
     =========================================================================================
@@ -30,8 +29,8 @@ def run_select_hits(
       4. Commit transaction to SQLite atomically without modifying pose or frame assets.
     =========================================================================================
     """
-    session = init_db()
+    session = get_session()
     console.print(
-        f"[yellow]Notice: Full select-hits logic is pending implementation. Signature mapped successfully (poses={poses_name}, top={top_n}).[/yellow]"
+        f"[yellow]Notice: Full select-hits logic is pending implementation. Signature mapped successfully (poses={poses_name}, top={top_n}, prefix={system_prefix}).[/yellow]"
     )
     session.close()
