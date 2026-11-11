@@ -1,10 +1,25 @@
 #!/usr/bin/env python3
+"""
+=========================================================================================
+ARCHITECTURAL BOUNDARY: SCHRODINGER APPTAINER RUNTIME WORKER
+=========================================================================================
+WHY THIS SCRIPT RUNS EXCLUSIVELY INSIDE THE SCHRODINGER CONTAINER:
+  This script imports proprietary `schrodinger.structure` and invokes Glide, LigPrep,
+  Prime MM-GBSA, and PrepWizard binaries. Per the SBDD runtime isolation law, it must
+  only be executed via `/opt/containers/bin/schrodinger run python3` inside node-local
+  scratch ($SLURM_TMPDIR).
+=========================================================================================
+"""
+
 import argparse
-import sys
-import subprocess
+import json
 import os
-import re
 from pathlib import Path
+import re
+import subprocess
+import sys
+from rdkit import Chem, RDLogger
+from schrodinger import structure
 
 # Prevent Intel MKL libiomp5.so vs GNU libgomp.so collision (OMP: Error #15 SIGABRT)
 # inside Schrodinger 2025-3 internal Python numpy.linalg.svd (ligprep3/htreat.py)
@@ -13,7 +28,23 @@ os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 
 
-def get_tool(tool_name: str) -> list:
+def _resolve_scratch_dir() -> str:
+    if "SLURM_TMPDIR" in os.environ and os.environ["SLURM_TMPDIR"].strip():
+        return os.environ["SLURM_TMPDIR"].strip()
+    return "/tmp"
+
+
+def _collect_scratch_logs() -> str:
+    logs_dump: list[str] = []
+    for fname in sorted(os.listdir(".")):
+        if fname.endswith(".log") and Path(fname).is_file():
+            logs_dump.append(
+                f"--- {fname} ---\n{Path(fname).read_text(errors='ignore')}"
+            )
+    return "\n".join(logs_dump) if logs_dump else "No .log files found in scratch."
+
+
+def get_tool(tool_name: str) -> list[str]:
     if "SCHRODINGER" not in os.environ:
         print(
             "FATAL: Environment variable $SCHRODINGER is not defined! "
@@ -48,7 +79,7 @@ def get_tool(tool_name: str) -> list:
     sys.exit(1)
 
 
-def distill_schrodinger_errors(job_name: str, raw_stderr: str = "") -> str:
+def distill_schrodinger_errors(job_name: str, raw_stderr: str) -> str:
     critical_markers = [
         r"(lib.*\.so\..*?: cannot open shared object file: No such file or directory)",
         r"(Segmentation fault.*)",
@@ -76,9 +107,18 @@ def distill_schrodinger_errors(job_name: str, raw_stderr: str = "") -> str:
     return "Unknown internal Schrödinger error. See raw diagnostic logs."
 
 
-def run_cmd(cmd, env=None, job_name=None):
+def run_cmd(
+    cmd: list[str], env: dict[str, str], job_name: str
+) -> subprocess.CompletedProcess[str]:
     print(f"Exec: {' '.join(cmd)}")
-    res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=86400,
+        check=False,
+    )
     if res.returncode != 0:
         distilled = distill_schrodinger_errors(job_name, res.stderr)
         print(
@@ -92,9 +132,7 @@ def run_cmd(cmd, env=None, job_name=None):
     return res
 
 
-def cmd_gridgen(args):
-    from schrodinger import structure
-
+def cmd_gridgen(args: argparse.Namespace) -> None:
     st = structure.StructureReader.read(args.ref_lig_mae)
     if st.atom_total == 0:
         print("FATAL: Empty reference ligand", file=sys.stderr)
@@ -103,7 +141,7 @@ def cmd_gridgen(args):
     cy = sum(a.y for a in st.atom) / st.atom_total
     cz = sum(a.z for a in st.atom) / st.atom_total
 
-    with open("gridgen.in", "w") as f:
+    with open("gridgen.in", "w", encoding="utf-8") as f:
         f.write(f"GRIDFILE {args.out_zip}\n")
         f.write(f"RECEP_FILE {args.receptor_mae}\n")
         f.write(f"GRID_CENTER {cx:.4f}, {cy:.4f}, {cz:.4f}\n")
@@ -113,18 +151,22 @@ def cmd_gridgen(args):
         f.write(f"RECEP_VSCALE {args.recep_vscale}\n")
         f.write(f"RECEP_CCUT {args.recep_ccut}\n")
 
-    run_cmd(get_tool("glide") + ["gridgen.in", "-OVERWRITE", "-NOJOBID"])
+    run_cmd(
+        get_tool("glide") + ["gridgen.in", "-OVERWRITE", "-NOJOBID"],
+        env=os.environ.copy(),
+        job_name="gridgen",
+    )
 
 
-def cmd_glide_dock(args):
-    tmp_dir = os.environ.get("SLURM_TMPDIR", "/tmp")
+def cmd_glide_dock(args: argparse.Namespace) -> None:
+    tmp_dir = _resolve_scratch_dir()
     os.environ["SCHRODINGER_JOBDB"] = f"{tmp_dir}/schrodinger_jobdb_{os.getpid()}"
     Path(os.environ["SCHRODINGER_JOBDB"]).mkdir(parents=True, exist_ok=True)
     postdock_val = "yes" if str(args.postdock).lower() in ("true", "yes", "1") else "no"
     epik_val = (
         "yes" if str(args.epik_penalties).lower() in ("true", "yes", "1") else "no"
     )
-    with open("dock.in", "w") as f:
+    with open("dock.in", "w", encoding="utf-8") as f:
         f.write(f"GRIDFILE {args.grid_zip}\n")
         f.write(f"LIGANDFILE {args.ligands_mae}\n")
         f.write(f"PRECISION {args.precision}\n")
@@ -135,7 +177,11 @@ def cmd_glide_dock(args):
         f.write(f"FORCEFIELD {args.forcefield}\n")
         f.write(f"LIG_VSCALE {args.lig_vscale}\nLIG_CCUT {args.lig_ccut}\n")
 
-    run_cmd(get_tool("glide") + ["dock.in", "-OVERWRITE", "-NOJOBID"])
+    run_cmd(
+        get_tool("glide") + ["dock.in", "-OVERWRITE", "-NOJOBID"],
+        env=os.environ.copy(),
+        job_name="dock",
+    )
 
     if Path("dock_pv.maegz").exists():
         Path("dock_pv.maegz").rename(args.out_pv)
@@ -144,16 +190,16 @@ def cmd_glide_dock(args):
 
     # Export all docked ligand poses directly inline without spawning child Python interpreter
     if Path(args.out_pv).exists():
-        from schrodinger import structure
-
         with (
             structure.StructureReader(args.out_pv) as reader,
             structure.StructureWriter(args.out_sdf) as writer,
         ):
             for i, st in enumerate(reader):
-                if i == 0 and (
-                    st.property.get("b_glide_receptor", 0) == 1 or st.atom_total > 500
-                ):
+                is_rec_prop = (
+                    "b_glide_receptor" in st.property
+                    and st.property["b_glide_receptor"] == 1
+                )
+                if i == 0 and (is_rec_prop or st.atom_total > 500):
                     continue
                 writer.append(st)
     else:
@@ -162,9 +208,9 @@ def cmd_glide_dock(args):
         )
 
 
-def cmd_prime_mmgbsa(args):
+def cmd_prime_mmgbsa(args: argparse.Namespace) -> None:
     env = os.environ.copy()
-    tmp_dir = os.environ.get("SLURM_TMPDIR", "/tmp")
+    tmp_dir = _resolve_scratch_dir()
     env["SCHRODINGER_JOBDB"] = f"{tmp_dir}/schrodinger_jobdb_{os.getpid()}"
     Path(env["SCHRODINGER_JOBDB"]).mkdir(parents=True, exist_ok=True)
 
@@ -224,8 +270,6 @@ def cmd_prime_mmgbsa(args):
 
 
 def _normalize_sdf_v2000(sdf_path: Path) -> None:
-    from rdkit import Chem, RDLogger
-
     RDLogger.DisableLog("rdApp.*")
     suppl = Chem.SDMolSupplier(str(sdf_path), removeHs=False, sanitize=False)
     tmp_sdf = sdf_path.with_suffix(".sdf.tmp")
@@ -237,12 +281,9 @@ def _normalize_sdf_v2000(sdf_path: Path) -> None:
     tmp_sdf.replace(sdf_path)
 
 
-def cmd_ligprep(args):
-    import json
-    from schrodinger import structure
-
+def cmd_ligprep(args: argparse.Namespace) -> None:
     env = os.environ.copy()
-    tmp_dir = os.environ.get("SLURM_TMPDIR", "/tmp")
+    tmp_dir = _resolve_scratch_dir()
     env["SCHRODINGER_JOBDB"] = f"{tmp_dir}/schrodinger_jobdb_{os.getpid()}"
     Path(env["SCHRODINGER_JOBDB"]).mkdir(parents=True, exist_ok=True)
 
@@ -298,40 +339,41 @@ def cmd_ligprep(args):
         )
 
         if not batch_out_maegz.exists() or batch_out_maegz.stat().st_size == 0:
-            logs_dump = [
-                f"--- {lg.name} ---\n{lg.read_text(errors='ignore')}"
-                for lg in sorted(Path(".").glob("*.log"))
-            ]
             print(
                 f"FATAL: Ligprep batch output missing or empty!\n"
                 f"--- LIGPREP STDOUT ---\n{res.stdout}\n"
                 f"--- LIGPREP STDERR ---\n{res.stderr}\n"
-                + ("\n".join(logs_dump) if logs_dump else "No .log files found."),
+                f"{_collect_scratch_logs()}",
                 file=sys.stderr,
             )
             sys.exit(1)
 
-        grouped_sts: dict[str, list] = {}
+        grouped_sts: dict[str, list[structure.Structure]] = {}
         with structure.StructureReader(str(batch_out_maegz)) as reader:
             for st in reader:
-                t_name = (st.property.get("s_m_title") or st.title or "").strip()
+                t_name = (
+                    str(st.property["s_m_title"]).strip()
+                    if (
+                        "s_m_title" in st.property
+                        and st.property["s_m_title"] is not None
+                    )
+                    else (str(st.title).strip() if st.title else "")
+                )
                 if t_name:
-                    grouped_sts.setdefault(t_name, []).append(st.copy())
+                    if t_name not in grouped_sts:
+                        grouped_sts[t_name] = []
+                    grouped_sts[t_name].append(st.copy())
 
-        receipt_lines = []
+        receipt_lines: list[str] = []
         outdir_abs = Path(args.outdir).resolve()
         for item in items:
-            sub_name = item["name"]
-            inchikey = item["inchikey"]
-            st_list = grouped_sts.get(sub_name, [])
+            sub_name = str(item["name"])
+            inchikey = str(item["inchikey"])
+            st_list = grouped_sts[sub_name] if sub_name in grouped_sts else []
             if not st_list:
-                logs_dump = [
-                    f"--- {lg.name} ---\n{lg.read_text(errors='ignore')}"
-                    for lg in sorted(Path(".").glob("*.log"))
-                ]
                 print(
                     f"FATAL: LigPrep produced 0 conformers for substance '{sub_name}' ({inchikey})!\n"
-                    + ("\n".join(logs_dump) if logs_dump else ""),
+                    f"{_collect_scratch_logs()}",
                     file=sys.stderr,
                 )
                 sys.exit(1)
@@ -387,26 +429,22 @@ def cmd_ligprep(args):
         job_name=job_stem,
     )
     if not Path(args.out_maegz).exists() or Path(args.out_maegz).stat().st_size == 0:
-        logs_dump = []
-        for lg in sorted(Path(".").glob("*.log")):
-            logs_dump.append(f"--- {lg.name} ---\n{lg.read_text(errors='ignore')}")
-        logs_str = (
-            "\n".join(logs_dump) if logs_dump else "No .log files found in scratch."
-        )
         print(
             f"FATAL: Ligprep output missing or empty: {args.out_maegz}\n"
             f"--- LIGPREP STDOUT ---\n{res.stdout}\n"
             f"--- LIGPREP STDERR ---\n{res.stderr}\n"
-            f"{logs_str}",
+            f"{_collect_scratch_logs()}",
             file=sys.stderr,
         )
         sys.exit(1)
-    run_cmd(get_tool("structconvert") + [args.out_maegz, args.out_sdf], env=env)
+    run_cmd(
+        get_tool("structconvert") + [args.out_maegz, args.out_sdf],
+        env=env,
+        job_name=job_stem,
+    )
 
 
-def cmd_convert_ligand(args):
-    from schrodinger import structure
-
+def cmd_convert_ligand(args: argparse.Namespace) -> None:
     st = structure.StructureReader.read(args.in_sdf)
     st.title = args.title.strip()
     st.property["s_m_title"] = args.title.strip()
@@ -414,14 +452,11 @@ def cmd_convert_ligand(args):
     st.write(args.out_sdf)
 
 
-def cmd_batch_convert(args):
+def cmd_batch_convert(args: argparse.Namespace) -> None:
     """
     Executes high-throughput batch structure conversion in memory within a single
     Schrodinger container instance. Eliminates massive license verification latency.
     """
-    import json
-    from schrodinger import structure
-
     manifest_p = Path(args.manifest).resolve()
     if not manifest_p.exists():
         print(f"FATAL: Batch convert manifest {manifest_p} not found!", file=sys.stderr)
@@ -450,7 +485,7 @@ def cmd_batch_convert(args):
     )
 
 
-def cmd_prepwizard(args):
+def cmd_prepwizard(args: argparse.Namespace) -> None:
     complex_path = Path(args.complex_mae).resolve()
     out_path = Path(args.out_mae).resolve()
     target_ph = float(args.target_ph)
@@ -481,7 +516,7 @@ def cmd_prepwizard(args):
         prep_cmd.append("-captermini")
 
     prep_cmd.extend([str(complex_path), str(out_path)])
-    run_cmd(prep_cmd, job_name="prepwizard")
+    run_cmd(prep_cmd, env=os.environ.copy(), job_name="prepwizard")
 
     if not out_path.exists() or out_path.stat().st_size == 0:
         print(
@@ -490,7 +525,7 @@ def cmd_prepwizard(args):
         sys.exit(1)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 

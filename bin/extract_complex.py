@@ -16,7 +16,7 @@ logging.basicConfig(
 )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Extract components from macromolecular complex model"
     )
@@ -46,7 +46,7 @@ def main():
 
     try:
         st = structure.StructureReader.read(str(input_file), index=idx)
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError) as e:
         logging.error(f"Failed to read model index {idx} from {input_file}: {e}")
         sys.exit(1)
 

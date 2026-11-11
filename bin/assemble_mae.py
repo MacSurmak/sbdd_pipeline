@@ -9,7 +9,7 @@ import argparse
 from schrodinger import structure
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Assemble Holo MAE for Glide")
     parser.add_argument("--rec_mae", required=True, help="Input pure Apo receptor MAE")
     parser.add_argument(

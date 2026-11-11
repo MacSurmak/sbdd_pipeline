@@ -1,22 +1,38 @@
 #!/usr/bin/env python3
 import argparse
-import sys
-import subprocess
-import shutil
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Final, TextIO
+
+SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from parse_immers import parse_immers_datapar
 
 
-def run_cmd(cmd, stdin=None, stdout=None):
+def run_cmd(
+    cmd: list[str], stdin_f: TextIO | None, stdout_f: TextIO | None
+) -> None:
     print(f"Exec: {' '.join(cmd)}")
     res = subprocess.run(
-        cmd, stdin=stdin, stdout=stdout, stderr=subprocess.STDOUT, check=False
+        cmd,
+        stdin=stdin_f,
+        stdout=stdout_f,
+        stderr=subprocess.STDOUT,
+        env=os.environ.copy(),
+        timeout=7200,
+        check=False,
     )
     if res.returncode != 0:
         print(f"FATAL: Command failed: {' '.join(cmd)}", file=sys.stderr)
         sys.exit(res.returncode)
 
 
-def cmd_packmol(args):
+def cmd_packmol(args: argparse.Namespace) -> None:
     cmd = [
         "packmol-memgen",
         "--pdb",
@@ -43,7 +59,7 @@ def cmd_packmol(args):
         "-o",
         f"{args.out_id}_mem_complex",
     ]
-    run_cmd(cmd)
+    run_cmd(cmd, stdin_f=None, stdout_f=None)
 
     pdb1 = Path(f"{args.out_id}_mem_complex.pdb")
     pdb2 = Path(f"{args.out_id}_mem_complex_mempack.pdb")
@@ -54,23 +70,29 @@ def cmd_packmol(args):
         sys.exit(1)
 
 
-def cmd_immers(args):
+def cmd_immers(args: argparse.Namespace) -> None:
     res_lib = Path("/usr/local/share/immers/res.lib")
     if res_lib.exists():
         Path("res.lib").symlink_to(res_lib)
 
-    with open("immers.inp", "w") as f:
+    with open("immers.inp", "w", encoding="utf-8") as f:
         f.write(
             f"2\nno\n{args.pdb}\n1\n{args.membrane_type}\nPlanar\n{args.membrane_topo}\n{args.membrane_chains}\n"
         )
 
-    immers_bin = (
-        shutil.which("immers")
-        or "/opt/containers/bin/immers"
-        or "/usr/local/bin/immers"
-    )
-    with open("immers.inp", "r") as fin, open("immers.log", "w") as fout:
-        run_cmd([immers_bin], stdin=fin, stdout=fout)
+    which_immers = shutil.which("immers")
+    if which_immers is not None:
+        immers_bin = which_immers
+    elif Path("/opt/containers/bin/immers").exists():
+        immers_bin = "/opt/containers/bin/immers"
+    else:
+        immers_bin = "/usr/local/bin/immers"
+
+    with (
+        open("immers.inp", "r", encoding="utf-8") as fin,
+        open("immers.log", "w", encoding="utf-8") as fout,
+    ):
+        run_cmd([immers_bin], stdin_f=fin, stdout_f=fout)
 
     pdb_base = Path(args.pdb).stem
     out1, out2, final = (
@@ -87,22 +109,14 @@ def cmd_immers(args):
         print("FATAL: Immers PDB not found", file=sys.stderr)
         sys.exit(1)
 
-    subprocess.run(
-        [
-            sys.executable,
-            f"{Path(__file__).parent}/parse_immers.py",
-            "--datapar",
-            "datapar1",
-            "--out_json",
-            f"{args.out_id}_membrane.json",
-            "--out_txt",
-            f"{args.out_id}_membrane.txt",
-        ],
-        check=True,
+    parse_immers_datapar(
+        datapar_path=Path("datapar1"),
+        out_json=Path(f"{args.out_id}_membrane.json"),
+        out_txt=Path(f"{args.out_id}_membrane.txt"),
     )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 

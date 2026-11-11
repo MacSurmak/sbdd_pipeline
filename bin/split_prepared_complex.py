@@ -6,13 +6,13 @@ receptor (protein+cofactors) and native ligand.
 Preserves perfect in-pocket coordinates and correctly assigned protonation states.
 """
 import argparse
-import sys
+import json
 from pathlib import Path
+import sys
 from schrodinger import structure
-from schrodinger.structutils import analyze
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Deterministically split prepared complex into receptor and poses using manifest specification"
     )
@@ -54,11 +54,9 @@ def main():
         st = sts[0]
         for next_st in sts[1:]:
             st.extend(next_st)
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError) as e:
         print(f"FATAL: Could not read {args.complex_mae}: {e}", file=sys.stderr)
         sys.exit(1)
-
-    import json
 
     spec_path = Path(args.poses_spec_json)
     if not spec_path.exists():
@@ -74,10 +72,10 @@ def main():
         res_clean = item["res_name"].strip().upper()
         pose_name = item["pose_name"]
         inchikey = item["inchikey"]
-        is_lig = item.get("is_ligand", False)
-        is_ion = item.get("is_ion", False)
-        req_chain = item.get("chain_id")
-        req_resnum = item.get("resnum")
+        is_lig = bool(item["is_ligand"]) if "is_ligand" in item else False
+        is_ion = bool(item["is_ion"]) if "is_ion" in item else False
+        req_chain = item["chain_id"] if "chain_id" in item else None
+        req_resnum = item["resnum"] if "resnum" in item else None
 
         candidate_residues = [
             r for r in st.residue if r.pdbres.strip().upper() == res_clean

@@ -12,7 +12,7 @@ from pathlib import Path
 from schrodinger import structure
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Merge Glide Pose Viewer chunks without receptor duplication"
     )

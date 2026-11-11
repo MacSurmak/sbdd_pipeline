@@ -11,7 +11,7 @@ import csv
 from schrodinger import structure
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Filter Pose Viewer file by whitelist and optionally chunk"
     )
@@ -58,11 +58,19 @@ def main():
                 receptor = st.copy()
                 continue
 
-            title = (st.property.get("s_m_title") or st.title or "").strip()
+            title = (
+                str(st.property["s_m_title"]).strip()
+                if (
+                    "s_m_title" in st.property
+                    and st.property["s_m_title"] is not None
+                )
+                else (str(st.title).strip() if st.title else "")
+            )
             is_match = title in allowed_titles
-            if is_match and pose_counts.get(title, 0) < args.max_poses:
+            cur_count = pose_counts[title] if title in pose_counts else 0
+            if is_match and cur_count < args.max_poses:
                 whitelisted_poses.append(st.copy())
-                pose_counts[title] = pose_counts.get(title, 0) + 1
+                pose_counts[title] = cur_count + 1
 
     if not whitelisted_poses:
         print(

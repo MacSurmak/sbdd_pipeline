@@ -9,9 +9,8 @@ Schrodinger complex MAE, and extracts:
 Preserves all chemistry, bond orders, formal charges, and cofactors.
 """
 import argparse
-import sys
 import logging
-from pathlib import Path
+import sys
 from schrodinger import structure
 from schrodinger.structutils import analyze, rmsd, transform
 
@@ -20,7 +19,7 @@ logging.basicConfig(
 )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Orient complex structure via PPM 3.0 CA superposition"
     )
@@ -40,7 +39,7 @@ def main():
         raw_prot = structure.StructureReader.read(args.raw_protein, index=1)
         orient_prot = structure.StructureReader.read(args.oriented_protein, index=1)
         complex_st = structure.StructureReader.read(args.complex_mae, index=1)
-    except Exception as e:
+    except (OSError, ValueError, RuntimeError) as e:
         logging.error(f"Failed to read input structures for orientation: {e}")
         sys.exit(1)
 
