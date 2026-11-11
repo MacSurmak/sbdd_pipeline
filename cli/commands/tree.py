@@ -30,17 +30,15 @@ console: Final[Console] = Console()
 def _format_param_status(st: SubstanceState) -> str:
     if not (st.path_mol2 and st.path_frcmod):
         return ""
-    ff_str = (
-        st.forcefield.upper()
-        if (st.forcefield and st.forcefield.strip())
-        else "AMBER"
-    )
-    m_str = (
-        st.charge_method.upper()
-        if (st.charge_method and st.charge_method.strip())
-        else "PARAM"
-    )
-    return f" [bold green]+{m_str}({ff_str})[/bold green]"
+    if not st.forcefield or not st.forcefield.strip():
+        raise ValueError(
+            f"FATAL: SubstanceState '{st.state_hash}' has topology files but is missing 'forcefield' in 3NF DB!"
+        )
+    if not st.charge_method or not st.charge_method.strip():
+        raise ValueError(
+            f"FATAL: SubstanceState '{st.state_hash}' has topology files but is missing 'charge_method' in 3NF DB!"
+        )
+    return f" [bold green]+{st.charge_method.strip().upper()}({st.forcefield.strip().upper()})[/bold green]"
 
 
 def _render_detailed_substance_node(

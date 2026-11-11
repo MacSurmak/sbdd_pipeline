@@ -75,9 +75,13 @@ def main() -> None:
         sys.exit(1)
 
     plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
-    mode = str(plan_data["mode"]) if "mode" in plan_data else "matrix"
-    ligands = plan_data["ligands"] if "ligands" in plan_data else []
-    if not ligands:
+    if "mode" not in plan_data or "ligands" not in plan_data:
+        raise KeyError(
+            f"FATAL: Required keys 'mode' and 'ligands' missing in {plan_path}!"
+        )
+    mode = str(plan_data["mode"])
+    ligands = plan_data["ligands"]
+    if not isinstance(ligands, list) or not ligands:
         print("FATAL: No ligands specified in dock_plan.json!", file=sys.stderr)
         sys.exit(1)
 

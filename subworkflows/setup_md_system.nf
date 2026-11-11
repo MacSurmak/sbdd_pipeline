@@ -50,7 +50,7 @@ workflow SETUP_MD_SYSTEM {
         [ meta, rec_pdb, lig_sdf, ion_sdfs, cofactor_sdfs ]
     }
 
-    MERGE_PDB(ch_merge_in)
+    MERGE_PDB(ch_merge_in, ss_cutoff, water_names)
 
     // 1b. Deterministically build dry AMBER complex topology strictly for MM-PBSA
     ch_dry_in = MERGE_PDB.out.complex_pdb
@@ -59,6 +59,7 @@ workflow SETUP_MD_SYSTEM {
         ch_dry_in,
         water_leaprc,
         ss_cutoff,
+        water_names,
         protein_ff,
         gaff_ff,
         lipid_ff

@@ -166,6 +166,7 @@ def run_md_init() -> None:
         "lincs_iter",
         "compressibility",
         "tau_p",
+        "restraints_fc",
     ):
         if req_prod_key not in prod or prod[req_prod_key] is None:
             console.print(
@@ -179,11 +180,7 @@ def run_md_init() -> None:
         )
         sys.exit(1)
 
-    prod_fc_str = (
-        str(prod["restraints_fc"])
-        if ("restraints_fc" in prod and prod["restraints_fc"] is not None)
-        else "0"
-    )
+    prod_fc_str = str(prod["restraints_fc"])
     generate_mdp_protocol(
         templates_dir=tpl_dir,
         outdir=md_dir,
@@ -210,16 +207,15 @@ def run_md_init() -> None:
 def run_clean() -> None:
     cwd = Path.cwd()
     configs = load_project_configs(cwd)
-    proj_cfg = (
-        configs["project"]
-        if ("project" in configs and isinstance(configs["project"], dict))
-        else {}
-    )
-    proj_name = (
-        str(proj_cfg["name"])
-        if ("name" in proj_cfg and proj_cfg["name"])
-        else cwd.name
-    )
+    if (
+        "project" not in configs
+        or not isinstance(configs["project"], dict)
+        or "name" not in configs["project"]
+        or not configs["project"]["name"]
+    ):
+        raise ValueError("FATAL: 'project.name' is required in configs/project.yaml!")
+    proj_cfg = configs["project"]
+    proj_name = str(proj_cfg["name"])
     workdir = (
         str(proj_cfg["workdir"])
         if ("workdir" in proj_cfg and proj_cfg["workdir"])

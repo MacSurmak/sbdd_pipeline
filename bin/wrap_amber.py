@@ -179,7 +179,7 @@ def cmd_tleap_dry(args: argparse.Namespace) -> None:
         output_pdb=Path("complex_clean.pdb"),
         bonds_out=Path("apply_bonds.in"),
         ss_cutoff=float(args.ss_cutoff),
-        water_names="WAT,HOH,SOL,TIP3,OPC",
+        water_names=str(args.water_names),
     )
 
     atom_types_block = build_tleap_atom_types_block(args.mol2s)
@@ -348,6 +348,7 @@ def main() -> None:
     p_dry.add_argument("--complex_pdb", required=True)
     p_dry.add_argument("--water_leaprc", required=True)
     p_dry.add_argument("--ss_cutoff", required=True)
+    p_dry.add_argument("--water_names", required=True)
     p_dry.add_argument("--protein_ff", required=True)
     p_dry.add_argument("--gaff_ff", required=True)
     p_dry.add_argument("--lipid_ff", required=True)

@@ -818,44 +818,62 @@ def _build_dynamics_args(config: ConfigDict, project_dir: Path) -> list[str]:
 
 def _build_analyze_args(config: ConfigDict) -> list[str]:
     args: list[str] = []
-    md_cfg = _optional_section(config, "md_simulation")
-    metrics = _optional_section(md_cfg, "metrics")
-    if metrics:
-        for k, flag in [
-            ("heavy_cutoff", "--metric_heavy"),
-            ("hyd_cutoff", "--metric_hyd"),
-            ("pol_cutoff", "--metric_pol"),
-        ]:
-            if k in metrics:
-                args.extend([flag, str(metrics[k])])
+    md_cfg = _require_section(config, "md_simulation", "md.yaml")
+    metrics = _require_section(md_cfg, "metrics", "md.yaml")
+    for k, flag in (
+        ("heavy_cutoff", "--metric_heavy"),
+        ("hyd_cutoff", "--metric_hyd"),
+        ("pol_cutoff", "--metric_pol"),
+    ):
+        if k not in metrics or metrics[k] is None:
+            raise ValueError(
+                f"FATAL: 'md_simulation.metrics.{k}' is required in md.yaml!"
+            )
+        args.extend([flag, str(metrics[k])])
 
-    if "pbc_center" in md_cfg:
-        args.extend(["--pbc_center", str(md_cfg["pbc_center"])])
-    if "pbc_extract" in md_cfg:
-        args.extend(["--pbc_extract", str(md_cfg["pbc_extract"])])
+    for pbc_k in ("pbc_center", "pbc_extract"):
+        if pbc_k not in md_cfg or not md_cfg[pbc_k]:
+            raise ValueError(
+                f"FATAL: 'md_simulation.{pbc_k}' is required in md.yaml!"
+            )
+        args.extend([f"--{pbc_k}", str(md_cfg[pbc_k])])
 
-    sys_build = _optional_section(md_cfg, "system_build")
-    water_list = (
-        [str(x) for x in sys_build["water_names"]]
-        if ("water_names" in sys_build and isinstance(sys_build["water_names"], list))
-        else []
-    )
-    ion_list = (
-        [str(x) for x in sys_build["ion_names"]]
-        if ("ion_names" in sys_build and isinstance(sys_build["ion_names"], list))
-        else []
-    )
+    sys_build = _require_section(md_cfg, "system_build", "md.yaml")
+    if (
+        "water_names" not in sys_build
+        or not isinstance(sys_build["water_names"], list)
+        or not sys_build["water_names"]
+    ):
+        raise ValueError(
+            "FATAL: 'md_simulation.system_build.water_names' must be a non-empty list in md.yaml!"
+        )
+    if (
+        "ion_names" not in sys_build
+        or not isinstance(sys_build["ion_names"], list)
+        or not sys_build["ion_names"]
+    ):
+        raise ValueError(
+            "FATAL: 'md_simulation.system_build.ion_names' must be a non-empty list in md.yaml!"
+        )
+    water_list = [str(x) for x in sys_build["water_names"]]
+    ion_list = [str(x) for x in sys_build["ion_names"]]
     args.extend(["--water_names", ",".join(water_list)])
     args.extend(["--ion_names", ",".join(ion_list)])
 
-    mem_cfg = _optional_section(config, "membrane")
-    if "enabled" in mem_cfg and bool(mem_cfg["enabled"]):
+    mem_cfg = _require_section(config, "membrane", "membrane.yaml")
+    if "enabled" not in mem_cfg or mem_cfg["enabled"] is None:
+        raise ValueError("FATAL: 'membrane.enabled' is required in membrane.yaml!")
+    if bool(mem_cfg["enabled"]):
         args.extend(["--membrane", "true"])
-        lipid_list = (
-            [str(x) for x in mem_cfg["lipid_names"]]
-            if ("lipid_names" in mem_cfg and isinstance(mem_cfg["lipid_names"], list))
-            else []
-        )
+        if (
+            "lipid_names" not in mem_cfg
+            or not isinstance(mem_cfg["lipid_names"], list)
+            or not mem_cfg["lipid_names"]
+        ):
+            raise ValueError(
+                "FATAL: 'membrane.lipid_names' must be a non-empty list in membrane.yaml!"
+            )
+        lipid_list = [str(x) for x in mem_cfg["lipid_names"]]
         args.extend(["--lipid_names", ",".join(lipid_list)])
         if "thickness" in mem_cfg and mem_cfg["thickness"] is not None:
             args.extend(["--membrane_thickness", str(mem_cfg["thickness"])])

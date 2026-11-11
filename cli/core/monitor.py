@@ -7,14 +7,43 @@ import socket
 import sys
 import time
 from typing import Final
-from rich.console import Console
+from rich.console import Console, RenderableType
 from rich.markup import escape
 from rich.progress import (
     BarColumn,
     Progress,
+    Task,
     TaskID,
     TextColumn,
 )
+
+
+class HierarchicalProgress(Progress):
+    """
+    Renders parent tasks followed immediately by their nested child subtasks
+    using strictly the public `self.tasks` property and `self.make_tasks_table()`.
+    """
+
+    def __init__(
+        self,
+        *columns: TextColumn | BarColumn,
+        console: Console,
+    ) -> None:
+        super().__init__(*columns, console=console)
+        self.ordered_bar_ids: list[TaskID] = []
+
+    def get_renderables(self) -> list[RenderableType]:
+        task_by_id: dict[TaskID, Task] = {t.id: t for t in self.tasks}
+        ordered_tasks: list[Task] = []
+        seen_ids: set[TaskID] = set()
+        for bar_id in self.ordered_bar_ids:
+            if bar_id in task_by_id and bar_id not in seen_ids:
+                ordered_tasks.append(task_by_id[bar_id])
+                seen_ids.add(bar_id)
+        for t in self.tasks:
+            if t.id not in seen_ids:
+                ordered_tasks.append(t)
+        return [self.make_tasks_table(ordered_tasks)]
 
 type TelemetryValue = (
     str
@@ -147,7 +176,7 @@ def run_monitor(port: int) -> None:
     sock.bind(("127.0.0.1", port))
     sock.setblocking(False)
 
-    progress = Progress(
+    progress = HierarchicalProgress(
         TextColumn("[bold cyan]{task.description}"),
         TextColumn("[bold yellow]{task.fields[node_display]}[/bold yellow]"),
         BarColumn(),
@@ -500,6 +529,20 @@ def run_monitor(port: int) -> None:
                             step_info=step_info,
                             eta=f_eta,
                         )
+
+                new_order: list[TaskID] = []
+                root_ids = [
+                    t
+                    for t in task_bars
+                    if not (t in task_is_subtask and task_is_subtask[t])
+                ]
+                for r_id in root_ids:
+                    new_order.append(task_bars[r_id])
+                    if r_id in task_children:
+                        for c_id in sorted(task_children[r_id]):
+                            if c_id in task_bars:
+                                new_order.append(task_bars[c_id])
+                progress.ordered_bar_ids = new_order
 
                 time.sleep(0.05)
 

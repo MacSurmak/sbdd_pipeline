@@ -7,6 +7,7 @@ Zero string-based foreign keys. Zero suffix renaming hacks.
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 from typing import Final
@@ -690,6 +691,50 @@ def _migrate_schema(engine: Engine) -> None:
             if "charge_method" not in existing_st_cols:
                 conn.exec_driver_sql(
                     "ALTER TABLE substance_states ADD COLUMN charge_method VARCHAR(32)"
+                )
+
+            rows_to_backfill = conn.exec_driver_sql(
+                "SELECT id, path_frcmod FROM substance_states "
+                "WHERE state = 'ready' AND path_frcmod IS NOT NULL "
+                "AND (forcefield IS NULL OR charge_method IS NULL)"
+            ).fetchall()
+            for st_id, frcmod_path_str in rows_to_backfill:
+                frc_p = Path(str(frcmod_path_str))
+                if not frc_p.exists():
+                    continue
+                header_line = (
+                    frc_p.read_text(encoding="utf-8", errors="ignore")
+                    .splitlines()[0]
+                    .strip()
+                )
+                if "OpenFF" in header_line:
+                    inferred_ff = (
+                        "openff-2.3.0"
+                        if "2.3.0" in header_line
+                        else (
+                            "openff-2.2.1"
+                            if "2.2.1" in header_line
+                            else "openff-2.1.0"
+                        )
+                    )
+                    if "Method: RESP" in header_line:
+                        inferred_m = "resp"
+                    elif "Method: ASHGC" in header_line:
+                        inferred_m = "ashgc"
+                    else:
+                        inferred_m = "bcc"
+                else:
+                    inferred_ff = "gaff2"
+                    has_resp_artifact = any(
+                        (frc_p.parent / fname).exists()
+                        for fname in os.listdir(frc_p.parent)
+                        if fname.endswith(("_opt.sdf", "_charges.crg"))
+                    )
+                    inferred_m = "resp" if has_resp_artifact else "bcc"
+
+                conn.exec_driver_sql(
+                    "UPDATE substance_states SET forcefield = ?, charge_method = ? WHERE id = ?",
+                    (inferred_ff, inferred_m, int(st_id)),
                 )
 
     # Idempotently instantiate newly declared 3NF analytical tables

@@ -6,36 +6,398 @@ Replaces multi-step bash scripting and wildcard globbing in modules/ai/inpaint.n
 """
 
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Final
+from Bio import Align
+from Bio.PDB import (
+    Chain,
+    MMCIFParser,
+    Model,
+    PDBIO,
+    PDBParser,
+    Select,
+    Structure,
+    Superimposer,
+    is_aa,
+)
+from Bio.PDB.Polypeptide import protein_letters_3to1
+from Bio.PDB.Residue import Residue
+from colabfold.batch import convert_pdb_to_mmcif
+import numpy as np
+from openmm import CustomExternalForce, LangevinMiddleIntegrator
+from openmm.app import ForceField, HBonds, NoCutoff, PDBFile, Simulation
+from openmm.unit import (
+    femtoseconds,
+    kelvin,
+    kilojoules_per_mole,
+    nanometer,
+    picoseconds,
+)
+from pdbfixer import PDBFixer
 
-SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
-HEAL_DIR: Final[Path] = SCRIPT_DIR / "heal"
+
+class ProteinOnlySelect(Select):
+    def accept_residue(self, res: Residue) -> int:
+        return 1 if is_aa(res) and res.get_id()[0] == " " else 0
 
 
-def _run_step(cmd: list[str], desc: str, timeout_s: int) -> str:
-    print(f"[{desc}] Exec: {' '.join(cmd)}", flush=True)
-    res = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        env=os.environ.copy(),
-        timeout=timeout_s,
-        check=False,
+class HetatmSelect(Select):
+    def accept_residue(self, res: Residue) -> int:
+        return 1 if not (is_aa(res) and res.get_id()[0] == " ") else 0
+
+
+def _get_pdb_sequence(chain: Chain.Chain) -> tuple[str, list[tuple[str, int, str]]]:
+    seq: list[str] = []
+    res_ids: list[tuple[str, int, str]] = []
+    for res in chain:
+        if is_aa(res) and "CA" in res:
+            resname = res.get_resname()
+            if resname not in protein_letters_3to1:
+                raise ValueError(
+                    f"FATAL: Unrecognized amino acid residue '{resname}' in structure!"
+                )
+            seq.append(protein_letters_3to1[resname])
+            res_ids.append(res.get_id())
+    return "".join(seq), res_ids
+
+
+def detect_gaps_and_clamp(
+    fasta_seq: str,
+    crystal_path: Path,
+    out_gaps: Path,
+    out_protein: Path,
+    out_hetatm: Path,
+    out_clamped_fasta: Path,
+) -> None:
+    cryst_str = str(crystal_path).lower()
+    parser_struct = (
+        MMCIFParser(QUIET=True)
+        if cryst_str.endswith((".cif", ".mmcif"))
+        else PDBParser(QUIET=True)
     )
-    if res.returncode != 0:
-        print(
-            f"FATAL: {desc} failed with exit code {res.returncode}!\n"
-            f"--- STDOUT ---\n{res.stdout}\n"
-            f"--- STDERR ---\n{res.stderr}",
-            file=sys.stderr,
-            flush=True,
+    st = parser_struct.get_structure("struct", str(crystal_path))
+
+    best_chain = None
+    best_len = 0
+    for chain in st[0]:
+        seq, _ = _get_pdb_sequence(chain)
+        if len(seq) > best_len:
+            best_len = len(seq)
+            best_chain = chain
+
+    if best_chain is None:
+        raise ValueError(
+            f"FATAL: No amino acids found in crystal structure {crystal_path}."
         )
-        sys.exit(res.returncode)
-    return res.stdout
+
+    io = PDBIO()
+    io.set_structure(best_chain.get_parent())
+    io.save(str(out_protein), ProteinOnlySelect())
+
+    io.set_structure(st[0])
+    io.save(str(out_hetatm), HetatmSelect())
+
+    clean_fasta = "".join(
+        line.strip().upper()
+        for line in fasta_seq.splitlines()
+        if not line.startswith(">")
+    )
+    pdb_seq, pdb_res_ids = _get_pdb_sequence(best_chain)
+
+    aligner = Align.PairwiseAligner()
+    aligner.mode = "global"
+    aligner.match_score = 2
+    aligner.mismatch_score = -1
+    aligner.open_gap_score = -5
+    aligner.extend_gap_score = -0.5
+
+    alignments = aligner.align(clean_fasta, pdb_seq)
+    best_alignment = alignments[0]
+
+    blocks_fasta = best_alignment.aligned[0]
+    blocks_pdb = best_alignment.aligned[1]
+
+    raw_pairs: list[dict[str, int | str]] = []
+    for (f_start, f_end), (p_start, _p_end) in zip(blocks_fasta, blocks_pdb):
+        for offset in range(f_end - f_start):
+            f_idx = f_start + offset + 1
+            p_idx = p_start + offset
+            pid = pdb_res_ids[p_idx]
+            raw_pairs.append(
+                {
+                    "fasta_resSeq": int(f_idx),
+                    "crystal_seq": int(pid[1]),
+                    "crystal_icode": str(pid[2]),
+                }
+            )
+
+    aligned_indices = sorted([int(p["fasta_resSeq"]) for p in raw_pairs])
+    first_resolved = aligned_indices[0]
+    last_resolved = aligned_indices[-1]
+
+    clamped_seq = clean_fasta[first_resolved - 1 : last_resolved]
+    clamped_offset = first_resolved - 1
+
+    aligned_set = set(aligned_indices)
+    internal_gaps: list[dict[str, int | str | bool]] = []
+    in_gap = False
+    gap_start = 0
+
+    for i in range(first_resolved, last_resolved + 1):
+        if i not in aligned_set:
+            if not in_gap:
+                in_gap = True
+                gap_start = i
+        elif in_gap:
+            internal_gaps.append(
+                {
+                    "af2_start": int(gap_start - clamped_offset),
+                    "af2_end": int((i - 1) - clamped_offset),
+                    "orig_start": int(gap_start),
+                    "orig_end": int(i - 1),
+                    "sequence": str(clean_fasta[gap_start - 1 : i - 1]),
+                    "is_terminal": False,
+                }
+            )
+            in_gap = False
+
+    clamped_superposition_pairs = [
+        {
+            "af2_resSeq": int(p["fasta_resSeq"]) - clamped_offset,
+            "crystal_seq": int(p["crystal_seq"]),
+            "crystal_icode": str(p["crystal_icode"]),
+        }
+        for p in raw_pairs
+    ]
+
+    output_data = {
+        "fasta_length": len(clamped_seq),
+        "chain_id": best_chain.id,
+        "first_resolved": first_resolved,
+        "last_resolved": last_resolved,
+        "internal_gaps": internal_gaps,
+        "superposition_pairs": clamped_superposition_pairs,
+    }
+
+    with open(out_gaps, "w", encoding="utf-8") as f:
+        json.dump(output_data, f, indent=2)
+
+    with open(out_clamped_fasta, "w", encoding="utf-8") as f:
+        f.write(f">clamped\n{clamped_seq}\n")
+
+
+def prep_colabfold_template(protein_pdb: Path, fasta_path: Path) -> None:
+    os.makedirs("custom_templates", exist_ok=True)
+    with open(fasta_path, "r", encoding="utf-8") as f:
+        lines = [line.strip() for line in f if not line.startswith(">")]
+
+    with open("query.fasta", "w", encoding="utf-8") as f:
+        f.write(">tmpl\n")
+        f.write("".join(lines) + "\n")
+
+    p = PDBParser(QUIET=True)
+    st = p.get_structure("tmpl", str(protein_pdb))
+    for model in st:
+        for chain in model:
+            chain.id = "A"
+            break
+        break
+
+    tmpl_pdb = Path("custom_templates/tmpl.pdb")
+    io = PDBIO()
+    io.set_structure(st)
+    io.save(str(tmpl_pdb))
+    convert_pdb_to_mmcif(tmpl_pdb)
+    tmpl_pdb.unlink()
+
+
+def graft_loops_onto_crystal(
+    crystal_pdb: Path, af2_model_pdb: Path, map_json: Path, out_pdb: Path
+) -> str:
+    with open(map_json, "r", encoding="utf-8") as f:
+        mapping = json.load(f)
+
+    parser_pdb = PDBParser(QUIET=True)
+    crystal_st = parser_pdb.get_structure("crystal", str(crystal_pdb))
+    af2_st = parser_pdb.get_structure("af2", str(af2_model_pdb))
+
+    c_chain = list(crystal_st.get_chains())[0]
+    a_chain = list(af2_st.get_chains())[0]
+
+    af2_to_cryst = {
+        int(p["af2_resSeq"]): (" ", int(p["crystal_seq"]), str(p["crystal_icode"]))
+        for p in mapping["superposition_pairs"]
+    }
+
+    c_atoms_global = []
+    a_atoms_global = []
+    for pair in mapping["superposition_pairs"]:
+        c_res_id = (" ", int(pair["crystal_seq"]), str(pair["crystal_icode"]))
+        a_res_id = (" ", int(pair["af2_resSeq"]), " ")
+        if c_res_id in c_chain and a_res_id in a_chain:
+            if "CA" in c_chain[c_res_id] and "CA" in a_chain[a_res_id]:
+                c_atoms_global.append(c_chain[c_res_id]["CA"])
+                a_atoms_global.append(a_chain[a_res_id]["CA"])
+
+    global_imposer = Superimposer()
+    global_imposer.set_atoms(c_atoms_global, a_atoms_global)
+    global_imposer.apply(af2_st.get_atoms())
+    report_lines = [f"Global Baseline Core CA RMSD: {global_imposer.rms:.4f} A"]
+
+    loop_transformed_residues: dict[int, Residue] = {}
+
+    for g in mapping["internal_gaps"]:
+        start = int(g["af2_start"])
+        end = int(g["af2_end"])
+        is_terminal = bool(g["is_terminal"]) if "is_terminal" in g else False
+
+        n_stems = [
+            start - offset for offset in range(1, 5) if (start - offset) in af2_to_cryst
+        ]
+        c_stems = [
+            end + offset for offset in range(1, 5) if (end + offset) in af2_to_cryst
+        ]
+
+        has_two_sided = (len(n_stems) >= 2 and len(c_stems) >= 2) and not is_terminal
+        c_stem_atoms = []
+        a_stem_atoms = []
+
+        if has_two_sided:
+            for idx in n_stems + c_stems:
+                c_res_id = af2_to_cryst[idx]
+                a_res_id = (" ", idx, " ")
+                if c_res_id in c_chain and a_res_id in a_chain:
+                    for aname in ("N", "CA", "C"):
+                        if aname in c_chain[c_res_id] and aname in a_chain[a_res_id]:
+                            c_stem_atoms.append(c_chain[c_res_id][aname])
+                            a_stem_atoms.append(a_chain[a_res_id][aname])
+
+        if has_two_sided and len(c_stem_atoms) >= 12:
+            local_imposer = Superimposer()
+            local_imposer.set_atoms(c_stem_atoms, a_stem_atoms)
+            for r_idx in range(start, end + 1):
+                a_res_id = (" ", r_idx, " ")
+                if a_res_id in a_chain:
+                    res_copy = a_chain[a_res_id].copy()
+                    for atom in res_copy:
+                        atom.coord = (
+                            np.dot(atom.coord, local_imposer.rotran[0])
+                            + local_imposer.rotran[1]
+                        )
+                    loop_transformed_residues[r_idx] = res_copy
+            report_lines.append(
+                f"Loop [{start}-{end}]: Grafted with local stem RMSD {local_imposer.rms:.4f} A"
+            )
+        else:
+            for r_idx in range(start, end + 1):
+                a_res_id = (" ", r_idx, " ")
+                if a_res_id in a_chain:
+                    loop_transformed_residues[r_idx] = a_chain[a_res_id].copy()
+            report_lines.append(
+                f"Region [{start}-{end}]: Terminal overhang preserved globally."
+            )
+
+    hybrid_st = Structure.Structure("hybrid")
+    hybrid_model = Model.Model(0)
+    hybrid_chain = Chain.Chain("A")
+    hybrid_model.add(hybrid_chain)
+    hybrid_st.add(hybrid_model)
+
+    for i in range(1, int(mapping["fasta_length"]) + 1):
+        if i in loop_transformed_residues:
+            res = loop_transformed_residues[i]
+            res.id = (" ", i, " ")
+            hybrid_chain.add(res)
+        elif i in af2_to_cryst:
+            c_res_id = af2_to_cryst[i]
+            if c_res_id in c_chain:
+                res = c_chain[c_res_id].copy()
+                res.id = (" ", i, " ")
+                hybrid_chain.add(res)
+
+    io = PDBIO()
+    io.set_structure(hybrid_st)
+    io.save(str(out_pdb))
+    return "\n".join(report_lines) + "\n"
+
+
+def heal_seams_openmm(stitched_pdb: Path, map_json: Path, out_pdb: Path) -> str:
+    with open(map_json, "r", encoding="utf-8") as f:
+        mapping = json.load(f)
+
+    relax_residues: set[int] = set()
+    for g in mapping["internal_gaps"]:
+        start_relax = int(g["af2_start"]) - 2
+        end_relax = int(g["af2_end"]) + 2
+        for i in range(start_relax, end_relax + 1):
+            relax_residues.add(i)
+
+    fixer = PDBFixer(filename=str(stitched_pdb))
+    fixer.missingResidues = {}
+    fixer.findMissingAtoms()
+    fixer.addMissingAtoms()
+    fixer.addMissingHydrogens(7.4)
+
+    forcefield = ForceField("amber14-all.xml", "implicit/obc2.xml")
+    system = forcefield.createSystem(
+        fixer.topology, nonbondedMethod=NoCutoff, constraints=HBonds
+    )
+
+    force = CustomExternalForce("k*((x-x0)^2+(y-y0)^2+(z-z0)^2)")
+    force.addGlobalParameter("k", 10000.0 * kilojoules_per_mole / nanometer**2)
+    force.addPerParticleParameter("x0")
+    force.addPerParticleParameter("y0")
+    force.addPerParticleParameter("z0")
+
+    restrained = 0
+    for atom in fixer.topology.atoms():
+        raw_res_id = str(atom.residue.id).strip()
+        res_id = int(raw_res_id) if raw_res_id.lstrip("-").isdigit() else -1
+
+        if res_id not in relax_residues and atom.element.symbol != "H":
+            pos = fixer.positions[atom.index]
+            force.addParticle(atom.index, (pos[0], pos[1], pos[2]))
+            restrained += 1
+
+    system.addForce(force)
+
+    integrator = LangevinMiddleIntegrator(
+        300 * kelvin, 1 / picoseconds, 2 * femtoseconds
+    )
+    simulation = Simulation(fixer.topology, system, integrator)
+    simulation.context.setPositions(fixer.positions)
+    simulation.minimizeEnergy(maxIterations=2000)
+
+    state = simulation.context.getState(getPositions=True)
+    with open(out_pdb, "w", encoding="utf-8") as f:
+        PDBFile.writeFile(simulation.topology, state.getPositions(), f, keepIds=True)
+
+    return f"OpenMM Relaxation Complete. Restrained {restrained} heavy atoms.\n"
+
+
+def restore_complex_hetatm(
+    healed_pdb: Path, hetatm_pdb: Path, out_pdb: Path
+) -> None:
+    healed_lines = [
+        line
+        for line in healed_pdb.read_text(encoding="utf-8").splitlines(keepends=True)
+        if line.startswith(("ATOM", "TER"))
+    ]
+    het_lines = [
+        line
+        for line in hetatm_pdb.read_text(encoding="utf-8").splitlines(keepends=True)
+        if line.startswith(("ATOM", "HETATM"))
+    ]
+
+    with open(out_pdb, "w", encoding="utf-8") as f:
+        f.writelines(healed_lines)
+        if healed_lines and not healed_lines[-1].startswith("TER"):
+            f.write("TER\n")
+        f.writelines(het_lines)
+        f.write("END\n")
 
 
 def _locate_rank001_pdb(af2_dir: Path) -> Path:
@@ -55,7 +417,7 @@ def _locate_rank001_pdb(af2_dir: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Execute atomic protein loop healing pipeline"
+        description="Execute atomic protein loop healing pipeline in-process"
     )
     parser.add_argument("--crystal", required=True, help="Input raw PDB/CIF path")
     parser.add_argument("--fasta_seq", required=True, help="Target FASTA sequence")
@@ -67,117 +429,81 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    seq_file = Path("sequence.fasta")
-    seq_file.write_text(f">target\n{args.fasta_seq.strip()}\n", encoding="utf-8")
+    gaps_json = Path("gaps.json")
+    protein_pdb = Path("protein_only.pdb")
+    hetatm_pdb = Path("hetatm_only.pdb")
+    clamped_fasta = Path("clamped_sequence.fasta")
 
-    # 1. Detect gaps and clamp sequence
-    _run_step(
-        [
-            "colabfold_python",
-            str(HEAL_DIR / "1_detect_gaps.py"),
-            "--fasta",
-            str(seq_file),
-            "--crystal",
-            str(Path(args.crystal).resolve()),
-            "--out_gaps",
-            "gaps.json",
-            "--out_protein",
-            "protein_only.pdb",
-            "--out_hetatm",
-            "hetatm_only.pdb",
-            "--out_clamped_fasta",
-            "clamped_sequence.fasta",
-        ],
-        desc="Detect Gaps",
-        timeout_s=600,
+    # 1. Detect gaps and clamp sequence in-process
+    detect_gaps_and_clamp(
+        fasta_seq=str(args.fasta_seq),
+        crystal_path=Path(args.crystal).resolve(),
+        out_gaps=gaps_json,
+        out_protein=protein_pdb,
+        out_hetatm=hetatm_pdb,
+        out_clamped_fasta=clamped_fasta,
     )
 
-    # 2. Prepare ColabFold custom template
-    _run_step(
-        [
-            "colabfold_python",
-            str(HEAL_DIR / "2_prep_cf.py"),
-            "--protein",
-            "protein_only.pdb",
-            "--fasta",
-            "clamped_sequence.fasta",
-        ],
-        desc="Prep ColabFold Template",
-        timeout_s=600,
-    )
+    # 2. Prepare ColabFold custom template in-process
+    prep_colabfold_template(protein_pdb=protein_pdb, fasta_path=clamped_fasta)
 
-    # 3. Predict loops via ColabFold
-    _run_step(
-        [
-            "colabfold_batch",
-            "--templates",
-            "--custom-template-path",
-            "custom_templates",
-            "--msa-mode",
-            "single_sequence",
-            "--num-models",
-            "1",
-            "--num-recycle",
-            "3",
-            "query.fasta",
-            "af2_output",
-        ],
-        desc="ColabFold Single-Sequence Prediction",
-        timeout_s=14400,
+    # 3. Predict loops via external ColabFold binary
+    cmd_cf = [
+        "colabfold_batch",
+        "--templates",
+        "--custom-template-path",
+        "custom_templates",
+        "--msa-mode",
+        "single_sequence",
+        "--num-models",
+        "1",
+        "--num-recycle",
+        "3",
+        "query.fasta",
+        "af2_output",
+    ]
+    res = subprocess.run(
+        cmd_cf,
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        timeout=14400,
+        check=False,
     )
+    if res.returncode != 0:
+        print(
+            f"FATAL: ColabFold prediction failed (exit {res.returncode}):\n"
+            f"{res.stdout}\n{res.stderr}",
+            file=sys.stderr,
+        )
+        sys.exit(res.returncode)
 
     af2_model_pdb = _locate_rank001_pdb(Path("af2_output"))
 
-    # 4. Graft internal loops onto crystal core
-    graft_out = _run_step(
-        [
-            "colabfold_python",
-            str(HEAL_DIR / "3_graft_loops.py"),
-            "--crystal",
-            "protein_only.pdb",
-            "--af2_model",
-            str(af2_model_pdb),
-            "--map",
-            "gaps.json",
-            "--out",
-            "stitched.pdb",
-        ],
-        desc="Graft Loops",
-        timeout_s=600,
+    # 4. Graft internal loops onto crystal core in-process
+    stitched_pdb = Path("stitched.pdb")
+    graft_report = graft_loops_onto_crystal(
+        crystal_pdb=protein_pdb,
+        af2_model_pdb=af2_model_pdb,
+        map_json=gaps_json,
+        out_pdb=stitched_pdb,
     )
 
-    # 5. OpenMM physical seam relaxation
-    seam_out = _run_step(
-        [
-            "colabfold_python",
-            str(HEAL_DIR / "4_heal_seams.py"),
-            "--stitched",
-            "stitched.pdb",
-            "--map",
-            "gaps.json",
-            "--out",
-            "healed_protein.pdb",
-        ],
-        desc="OpenMM Seam Healing",
-        timeout_s=3600,
+    # 5. OpenMM physical seam relaxation in-process
+    healed_pdb = Path("healed_protein.pdb")
+    seam_report = heal_seams_openmm(
+        stitched_pdb=stitched_pdb,
+        map_json=gaps_json,
+        out_pdb=healed_pdb,
     )
 
-    Path(args.out_report).write_text(graft_out + seam_out, encoding="utf-8")
+    Path(args.out_report).write_text(graft_report + seam_report, encoding="utf-8")
 
-    # 6. Restore HETATM complex
-    _run_step(
-        [
-            "colabfold_python",
-            str(HEAL_DIR / "5_restore_complex.py"),
-            "--healed",
-            "healed_protein.pdb",
-            "--hetatm",
-            "hetatm_only.pdb",
-            "--out",
-            str(args.out_pdb),
-        ],
-        desc="Restore Complex",
-        timeout_s=600,
+    # 6. Restore HETATM complex in-process
+    restore_complex_hetatm(
+        healed_pdb=healed_pdb,
+        hetatm_pdb=hetatm_pdb,
+        out_pdb=Path(args.out_pdb),
     )
 
 

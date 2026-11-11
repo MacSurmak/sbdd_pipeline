@@ -47,16 +47,20 @@ def run_orca(inp_file: Path, out_file: Path, nprocs: int) -> None:
         f"Exec: {orca_bin} {inp_file.name}",
         flush=True,
     )
-    with open(out_file, "w", encoding="utf-8") as out_f:
-        res = subprocess.run(
-            [orca_bin, inp_file.name],
-            stdout=out_f,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=env,
-            timeout=86400,
-            check=False,
-        )
+    res = subprocess.run(
+        [orca_bin, inp_file.name],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=86400,
+        check=False,
+    )
+    combined_out = (res.stdout if res.stdout else "") + (
+        res.stderr if res.stderr else ""
+    )
+    out_file.write_text(combined_out, encoding="utf-8")
+    if combined_out:
+        print(combined_out, end="", flush=True)
 
     if not out_file.exists() or out_file.stat().st_size == 0:
         raise RuntimeError(f"FATAL: ORCA failed to produce output log: {out_file}")
