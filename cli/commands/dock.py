@@ -9,6 +9,7 @@ import math
 import statistics
 from pathlib import Path
 import sys
+from typing import Final
 from rdkit import Chem
 from rich.console import Console
 from rich.table import Table
@@ -27,11 +28,17 @@ from cli.core.db import (
     Substance,
     SubstanceState,
     Target,
-    init_db,
+    get_session,
 )
 from cli.core.runner import execute_nextflow
 
-console = Console()
+type ReceptorPlanEntry = dict[str, str | list[str]]
+type LigandPlanEntry = dict[str, str | int | bool]
+type DockPlanDict = dict[
+    str, str | list[ReceptorPlanEntry] | list[LigandPlanEntry]
+]
+
+console: Final[Console] = Console()
 
 
 def _format_metric(val: float | str | None) -> str:
@@ -58,7 +65,7 @@ def _color_rmsd(val: float | None) -> str:
 
 
 def _resolve_frame_structural_poses(
-    session, frame: ReceptorFrame
+    session: Session, frame: ReceptorFrame
 ) -> tuple[Pose | None, list[Pose]]:
     """
     Deterministically resolves the reference pocket ligand pose and structural cofactor/ion poses
@@ -127,7 +134,7 @@ def _parse_mol_float_prop(mol: Chem.Mol, candidates: list[str]) -> float | None:
 
 
 def _ensure_substance_state_for_pose(
-    session, cwd: Path, substance: Substance, mol: Chem.Mol
+    session: Session, cwd: Path, substance: Substance, mol: Chem.Mol
 ) -> SubstanceState:
     _, _, _, state_hash, isomeric_smiles, formal_charge = get_microstate_identity(mol)
     state_entity = (
@@ -157,7 +164,7 @@ def _ensure_substance_state_for_pose(
 
 
 def _query_ready_structural_frames(
-    session, target: str | None, frame_names: list[str] | None
+    session: Session, target: str | None, frame_names: list[str] | None
 ) -> list[ReceptorFrame]:
     query = session.query(ReceptorFrame).filter(
         ReceptorFrame.state == "ready",
@@ -187,7 +194,7 @@ def _query_ready_structural_frames(
 
 def _build_receptor_plan_entry(
     r: ReceptorFrame, ref_pose: Pose, cof_poses: list[Pose]
-) -> dict:
+) -> ReceptorPlanEntry:
     if not r.path_mae or not r.path_pdb:
         raise ValueError(
             f"FATAL: ReceptorFrame '{r.name}' is missing path_mae or path_pdb in 3NF database!"
@@ -241,12 +248,12 @@ def _build_receptor_plan_entry(
 
 
 def _ingest_docking_receipt(
-    session,
+    session: Session,
     cwd: Path,
     run_name: str,
     mode: str,
-    plan: dict,
-    ref_mol_by_frame: dict[str, tuple[Substance, Chem.Mol]] | None = None,
+    ligands_plan: list[LigandPlanEntry],
+    ref_mol_by_frame: dict[str, tuple[Substance, Chem.Mol]] | None,
 ) -> tuple[
     DockingRun,
     dict[tuple[str, str], dict[str, list[tuple[DockedPose, Chem.Mol]]]],
@@ -260,12 +267,12 @@ def _ingest_docking_receipt(
         )
 
     substance_by_title = {
-        (
+        str(
             item["ligand_title"] if "ligand_title" in item else item["name"]
         ): session.query(Substance)
-        .filter(Substance.id == item["substance_id"])
+        .filter(Substance.id == int(item["substance_id"]))
         .one()
-        for item in plan["ligands"]
+        for item in ligands_plan
     }
     receipt_map: dict[tuple[str, str], Path] = {}
     with open(receipt_file, "r", encoding="utf-8") as rf:
@@ -645,14 +652,14 @@ def _ingest_matrix_screening_results(
 
 
 def run_dock(
-    target: str | None = None,
-    frame_names: list[str] | None = None,
-    batch_names: list[str] | None = None,
-    ligand_names: list[str] | None = None,
-    name: str | None = None,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    target: str | None,
+    frame_names: list[str] | None,
+    batch_names: list[str] | None,
+    ligand_names: list[str] | None,
+    name: str | None,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     """
     Runs Virtual Screening / Cross-Docking of library substances into ReceptorFrames.
@@ -660,7 +667,7 @@ def run_dock(
     modes (1..16) in 3NF DockingRun / DockedPose tables without native RMSD columns.
     """
     cwd = Path.cwd()
-    session = init_db()
+    session = get_session()
 
     frames = _query_ready_structural_frames(session, target, frame_names)
 
@@ -763,7 +770,13 @@ def run_dock(
 
     profile_name = "local" if local else "slurm"
     ret_code = execute_nextflow(
-        "screen", nf_args, cwd, profile=profile_name, resume=resume, configs=configs
+        "screen",
+        nf_args,
+        cwd,
+        profile=profile_name,
+        resume=resume,
+        auto_clean=False,
+        configs=configs,
     )
     if ret_code != 0:
         session.close()
@@ -1017,12 +1030,12 @@ def run_dock(
 
 
 def run_redock(
-    target: str | None = None,
-    frame_names: list[str] | None = None,
-    name: str | None = None,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    target: str | None,
+    frame_names: list[str] | None,
+    name: str | None,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     """
     Runs 1-to-1 Redocking of each ReceptorFrame's native structural ligand ('crystal' or 'md_centroid')
@@ -1030,7 +1043,7 @@ def run_redock(
     across all 16 generated modes and selects the best-reproducing pose per engine.
     """
     cwd = Path.cwd()
-    session = init_db()
+    session = get_session()
 
     frames = _query_ready_structural_frames(session, target, frame_names)
 
@@ -1124,7 +1137,13 @@ def run_redock(
 
     profile_name = "local" if local else "slurm"
     ret_code = execute_nextflow(
-        "screen", nf_args, cwd, profile=profile_name, resume=resume, configs=configs
+        "screen",
+        nf_args,
+        cwd,
+        profile=profile_name,
+        resume=resume,
+        auto_clean=False,
+        configs=configs,
     )
     if ret_code != 0:
         session.close()
@@ -1136,14 +1155,14 @@ def run_redock(
         cwd=cwd,
         run_name=run_name,
         mode="self",
-        plan=plan,
+        ligands_plan=plan["ligands"],
         ref_mol_by_frame=ref_mol_by_frame,
     )
 
     summary_rows = []
     for (frame_name, m_title), eng_dict in parsed_modes.items():
-        glide_list = eng_dict.get("glide", [])
-        unidock_list = eng_dict.get("unidock", [])
+        glide_list = eng_dict["glide"] if "glide" in eng_dict else []
+        unidock_list = eng_dict["unidock"] if "unidock" in eng_dict else []
 
         # Select representative pose strictly by minimum symmetry-aware In-Situ RMSD to native pose
         g_best = (

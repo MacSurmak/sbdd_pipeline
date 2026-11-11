@@ -10,18 +10,55 @@ from pathlib import Path
 from typing import Final
 from rich.console import Console
 from rich.table import Table
+from cli.core.config_loader import build_nextflow_args, load_project_configs
 from cli.core.db import (
     DockedPose,
     DockingRun,
     ReceptorFrame,
     Substance,
     System,
-    init_db,
+    get_session,
 )
 from cli.core.runner import execute_nextflow
-from cli.core.config_loader import load_project_configs, build_nextflow_args
 
 console: Final[Console] = Console()
+
+
+def _is_numeric_str(val_str: str) -> bool:
+    s = val_str.strip()
+    if not s or s.lower() in ("nan", "inf", "-inf", "+inf", "-"):
+        return False
+    if s[0] in ("+", "-"):
+        s = s[1:]
+    parts = s.split(".")
+    if len(parts) > 2:
+        return False
+    return all(p.isdigit() for p in parts if p != "") and any(
+        p.isdigit() for p in parts
+    )
+
+
+def _csv_cell(row: dict[str, str], key: str) -> str:
+    if key in row and row[key] is not None and str(row[key]).strip() != "":
+        return str(row[key]).strip()
+    return "-"
+
+
+def _fmt_metric_str(val_str: str) -> str:
+    if _is_numeric_str(val_str):
+        return f"{float(val_str):.2f}"
+    return val_str if (val_str and val_str.lower() != "nan") else "-"
+
+
+def _color_rmsd_str(val_str: str) -> str:
+    if _is_numeric_str(val_str):
+        v = float(val_str)
+        return (
+            f"[bold green]{v:.2f}[/bold green]"
+            if v <= 2.0
+            else f"[bold red]{v:.2f}[/bold red]"
+        )
+    return "-"
 
 
 def run_rescore(
@@ -32,7 +69,7 @@ def run_rescore(
 ) -> None:
     """Runs standalone Prime MM-GBSA and Consensus rescoring on the latest 3NF DockingRun."""
     cwd = Path.cwd()
-    session = init_db()
+    session = get_session()
 
     dock_run = session.query(DockingRun).order_by(DockingRun.created_at.desc()).first()
     if not dock_run:
@@ -145,7 +182,13 @@ def run_rescore(
     profile_name = "local" if local else "slurm"
 
     ret_code = execute_nextflow(
-        "rescore", nf_args, cwd, profile=profile_name, resume=resume, configs=configs
+        "rescore",
+        nf_args,
+        cwd,
+        profile=profile_name,
+        resume=resume,
+        auto_clean=False,
+        configs=configs,
     )
 
     if ret_code != 0:
@@ -236,54 +279,35 @@ def run_rescore(
     with open(res_csv, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            rec = row.get("Receptor", row.get("Frame", "-"))
-            lig = row.get("Title", "-")
-            gscore = row.get("GlideScore", "-")
-            uscore = row.get("UniDock_Vina", "-")
-            cnn = row.get("Glide_CNNaffinity") or row.get("UniDock_CNNaffinity") or "-"
-            mmgbsa = row.get("MMGBSA", "-")
-            g_rmsd = row.get("InSitu_RMSD_Glide_A", "-")
-            n_rmsd = row.get("InSitu_RMSD_UniDock_A", "-")
+            rec_cell = _csv_cell(row, "Receptor")
+            rec = rec_cell if rec_cell != "-" else _csv_cell(row, "Frame")
+            lig = _csv_cell(row, "Title")
+            gscore = _csv_cell(row, "GlideScore")
+            uscore = _csv_cell(row, "UniDock_Vina")
+            g_cnn = _csv_cell(row, "Glide_CNNaffinity")
+            cnn = g_cnn if g_cnn != "-" else _csv_cell(row, "UniDock_CNNaffinity")
+            mmgbsa = _csv_cell(row, "MMGBSA")
+            g_rmsd = _csv_cell(row, "InSitu_RMSD_Glide_A")
+            n_rmsd = _csv_cell(row, "InSitu_RMSD_UniDock_A")
 
-            def _fmt(val):
-                try:
-                    return f"{float(val):.2f}"
-                except (ValueError, TypeError):
-                    return str(val) if val and val != "nan" else "-"
-
-            def _color_rmsd(val_str):
-                if val_str and val_str not in ["nan", "-"]:
-                    try:
-                        v = float(val_str)
-                        return (
-                            f"[bold green]{v:.2f}[/bold green]"
-                            if v <= 2.0
-                            else f"[bold red]{v:.2f}[/bold red]"
-                        )
-                    except ValueError:
-                        return val_str
-                return "-"
-
-            verdict = "[dim]-[/dim]"
-            try:
-                vg = float(g_rmsd) if g_rmsd and g_rmsd not in ["nan", "-"] else None
-                vn = float(n_rmsd) if n_rmsd and n_rmsd not in ["nan", "-"] else None
-                if (vg is not None and vg <= 2.5) or (vn is not None and vn <= 2.5):
-                    verdict = "[bold green]✓ SUCCESS[/bold green]"
-                elif vg is not None or vn is not None:
-                    verdict = "[bold yellow]⚠ DRIFT[/bold yellow]"
-            except ValueError:
-                pass
+            vg = float(g_rmsd) if _is_numeric_str(g_rmsd) else None
+            vn = float(n_rmsd) if _is_numeric_str(n_rmsd) else None
+            if (vg is not None and vg <= 2.5) or (vn is not None and vn <= 2.5):
+                verdict = "[bold green]✓ SUCCESS[/bold green]"
+            elif vg is not None or vn is not None:
+                verdict = "[bold yellow]⚠ DRIFT[/bold yellow]"
+            else:
+                verdict = "[dim]-[/dim]"
 
             table.add_row(
                 rec,
                 lig,
-                _fmt(gscore),
-                _fmt(uscore),
-                _fmt(cnn),
-                _fmt(mmgbsa),
-                _color_rmsd(g_rmsd),
-                _color_rmsd(n_rmsd),
+                _fmt_metric_str(gscore),
+                _fmt_metric_str(uscore),
+                _fmt_metric_str(cnn),
+                _fmt_metric_str(mmgbsa),
+                _color_rmsd_str(g_rmsd),
+                _color_rmsd_str(n_rmsd),
                 verdict,
             )
 

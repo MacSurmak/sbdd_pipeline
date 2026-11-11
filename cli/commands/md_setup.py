@@ -5,27 +5,40 @@ Gathers 'raw' Systems, generates topologies, and atomically registers them as 'r
 """
 
 import json
-import sys
 from pathlib import Path
+import sys
+from typing import Final
+from rdkit import Chem
 from rich.console import Console
-from cli.core.db import init_db, Target, System, Substance, SubstanceState, Pose
+from cli.core.config_loader import (
+    build_nextflow_args,
+    load_project_configs,
+    validate_ligand_parametrization_config,
+)
+from cli.core.db import (
+    Pose,
+    SubstanceState,
+    System,
+    Target,
+    get_session,
+    system_cofactors,
+)
 from cli.core.runner import execute_nextflow
-from cli.core.config_loader import load_project_configs, build_nextflow_args
 
-console = Console()
+console: Final[Console] = Console()
 
 
 def run_md_setup(
-    systems: list[str] | None = None,
-    target: str | None = None,
-    force: bool = False,
-    reparametrize: bool = False,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    systems: list[str] | None,
+    target: str | None,
+    force: bool,
+    reparametrize: bool,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     cwd = Path.cwd()
-    session = init_db()
+    session = get_session()
     configs = load_project_configs(cwd)
 
     query = session.query(System)
@@ -61,40 +74,35 @@ def run_md_setup(
                 if state:
                     unique_states[state.id] = state
 
-    # 2. Check cache: identify microstates lacking valid topology matching target forcefield & method
-    from cli.core.config_loader import validate_ligand_parametrization_config
-
+    # 2. Check cache strictly via 3NF SubstanceState columns (forcefield & charge_method)
     param_cfg = validate_ligand_parametrization_config(configs)
-    target_ff = param_cfg["forcefield"].lower()
-    target_method = param_cfg["method"].lower()
+    target_ff = str(param_cfg["forcefield"]).lower()
+    target_method = str(param_cfg["method"]).lower()
 
-    missing_states = []
-    for state_id, state in unique_states.items():
+    missing_states: list[SubstanceState] = []
+    for state in unique_states.values():
         if reparametrize:
             missing_states.append(state)
             continue
-        mol2_ok = (
+        mol2_ok = bool(
             state.path_mol2
             and Path(state.path_mol2).exists()
             and Path(state.path_mol2).stat().st_size > 0
         )
-        frcmod_ok = (
+        frcmod_ok = bool(
             state.path_frcmod
             and Path(state.path_frcmod).exists()
             and Path(state.path_frcmod).stat().st_size > 0
         )
-        cache_valid = False
-        if mol2_ok and frcmod_ok:
-            frcmod_content = Path(state.path_frcmod).read_text(
-                encoding="utf-8", errors="ignore"
-            )
-            is_openff_cached = "OpenFF" in frcmod_content
-            if target_ff.startswith("openff"):
-                ff_match = target_ff in frcmod_content.lower()
-                method_match = f"method: {target_method}" in frcmod_content.lower()
-                cache_valid = is_openff_cached and ff_match and method_match
-            else:
-                cache_valid = not is_openff_cached
+        db_ff_match = (
+            state.forcefield is not None
+            and state.forcefield.strip().lower() == target_ff
+        )
+        db_method_match = (
+            state.charge_method is not None
+            and state.charge_method.strip().lower() == target_method
+        )
+        cache_valid = mol2_ok and frcmod_ok and db_ff_match and db_method_match
 
         if not cache_valid:
             missing_states.append(state)
@@ -103,16 +111,13 @@ def run_md_setup(
     if missing_states:
         method_label = (
             "ORCA RESP"
-            if param_cfg["method"] == "resp"
-            else ("AshGC GNN" if param_cfg["method"] == "ashgc" else "AM1-BCC")
+            if target_method == "resp"
+            else ("AshGC GNN" if target_method == "ashgc" else "AM1-BCC")
         )
         console.print(
-            f"[bold cyan]Lazy Parametrization ({method_label}): {len(missing_states)} chemical state(s) require {param_cfg['forcefield'].upper()} topology...[/bold cyan]"
+            f"[bold cyan]Lazy Parametrization ({method_label}): {len(missing_states)} chemical state(s) require {target_ff.upper()} topology...[/bold cyan]"
         )
         param_plan = []
-        from rdkit import Chem
-        from rdkit.Chem import AllChem
-        from cli.core.db import system_cofactors
 
         # Globally resolve deterministic cofactor / secondary component slots from 3NF database
         cofactor_states_query = (
@@ -197,6 +202,7 @@ def run_md_setup(
             cwd,
             profile=profile_name,
             resume=resume_param,
+            auto_clean=False,
             configs=configs,
         )
         if ret != 0:
@@ -213,7 +219,7 @@ def run_md_setup(
                 f"FATAL: Expected substance parametrization receipt {param_receipt} not found."
             )
 
-        for line in param_receipt.read_text().splitlines():
+        for line in param_receipt.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             r_hash, r_mol2, r_frcmod = line.strip().split("\t")
@@ -223,6 +229,8 @@ def run_md_setup(
             if state_to_update:
                 state_to_update.path_mol2 = str(Path(r_mol2).resolve())
                 state_to_update.path_frcmod = str(Path(r_frcmod).resolve())
+                state_to_update.forcefield = target_ff
+                state_to_update.charge_method = target_method
                 state_to_update.state = "ready"
 
         session.commit()
@@ -266,7 +274,7 @@ def run_md_setup(
                 mol2_paths.append(str(Path(state_mol2).resolve()))
                 frcmod_paths.append(str(Path(state_frcmod).resolve()))
 
-            p_sdf = s.pose.path_sdf or s.pose.path
+            p_sdf = s.pose.path_sdf if s.pose.path_sdf else s.pose.path
             if not p_sdf:
                 console.print(
                     f"[bold red]FATAL: Pose '{s.pose.name}' missing path_sdf.[/bold red]"
@@ -277,7 +285,7 @@ def run_md_setup(
 
         # 2. Strictly separate Ions and Organic Cofactors preserving 3NF entity types
         for c in s.cofactors:
-            c_sdf = c.path_sdf or c.path
+            c_sdf = c.path_sdf if c.path_sdf else c.path
             if not c_sdf or not Path(c_sdf).exists():
                 console.print(
                     f"[bold red]FATAL: System '{s.name}' component '{c.name}' missing SDF deliverable.[/bold red]"
@@ -335,7 +343,13 @@ def run_md_setup(
 
     profile_name = "local" if local else "slurm"
     ret_code = execute_nextflow(
-        "md-setup", nf_args, cwd, profile=profile_name, resume=resume, configs=configs
+        "md-setup",
+        nf_args,
+        cwd,
+        profile=profile_name,
+        resume=resume,
+        auto_clean=False,
+        configs=configs,
     )
 
     if ret_code != 0:

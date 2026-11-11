@@ -5,26 +5,27 @@ Executes chunked MD and guarantees atomic registration of Trajectory records.
 """
 
 import json
-import sys
 from pathlib import Path
+import sys
+from typing import Final
 from rich.console import Console
-from cli.core.db import init_db, Target, ReceptorFrame, Pose, System, Trajectory
+from cli.core.config_loader import build_nextflow_args, load_project_configs
+from cli.core.db import System, Target, Trajectory, get_session
 from cli.core.runner import execute_nextflow
-from cli.core.config_loader import load_project_configs, build_nextflow_args
 
-console = Console()
+console: Final[Console] = Console()
 
 
 def run_dynamics(
-    systems: list[str] | None = None,
-    target: str | None = None,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    systems: list[str] | None,
+    target: str | None,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     """Executes chunked MD and guarantees atomic registration of Trajectory records."""
     cwd = Path.cwd()
-    session = init_db()
+    session = get_session()
     configs = load_project_configs(cwd)
 
     # 1. Resolve Systems needing simulation and calculate required top-up replicates
@@ -97,7 +98,11 @@ def run_dynamics(
 
         # Strict Single Source of Truth: resolve all restraint files directly from DB
         env = s.environment_dict
-        posre_files = env.get("posre_files", [])
+        posre_files = (
+            [str(x) for x in env["posre_files"]]
+            if ("posre_files" in env and isinstance(env["posre_files"], list))
+            else []
+        )
         if not posre_files:
             raise ValueError(
                 f"FATAL: No position restraint files found in DB for system '{s.name}'. "
@@ -176,7 +181,13 @@ def run_dynamics(
     profile_name = "local" if local else "slurm"
 
     ret_code = execute_nextflow(
-        "dynamics", nf_args, cwd, profile=profile_name, resume=resume, configs=configs
+        "dynamics",
+        nf_args,
+        cwd,
+        profile=profile_name,
+        resume=resume,
+        auto_clean=False,
+        configs=configs,
     )
 
     if ret_code != 0:
