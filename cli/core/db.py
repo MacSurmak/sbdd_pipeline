@@ -5,37 +5,50 @@ Enforces surrogate integer primary keys, foreign key constraints, and state line
 Zero string-based foreign keys. Zero suffix renaming hacks.
 """
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
-from datetime import datetime, timezone
+import sqlite3
+from typing import Final
 from sqlalchemy import (
-    create_engine,
-    event,
     Column,
+    DateTime,
+    Float,
+    ForeignKey,
     Integer,
     String,
-    ForeignKey,
-    Text,
-    Float,
-    DateTime,
     Table,
+    Text,
     UniqueConstraint,
+    create_engine,
+    event,
 )
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import declarative_base, sessionmaker, relationship
+from sqlalchemy.orm import Session, declarative_base, relationship, sessionmaker
+from sqlalchemy.orm.attributes import Event
+from sqlalchemy.pool import ConnectionPoolEntry
 
-Base = declarative_base()
+type JsonScalar = str | int | float | bool | None
+type EnvValue = str | int | float | bool | list[str] | None
+type ParamValue = (
+    str | int | float | bool | list[int] | list[float] | list[str] | None
+)
+
+Base: Final = declarative_base()
 
 
 @event.listens_for(Engine, "connect")
-def set_sqlite_pragma(dbapi_connection, connection_record):
+def set_sqlite_pragma(
+    dbapi_connection: sqlite3.Connection,
+    _connection_record: ConnectionPoolEntry,
+) -> None:
     """Enforce foreign key constraints in SQLite."""
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.close()
 
 
-system_cofactors = Table(
+system_cofactors: Final[Table] = Table(
     "system_cofactors",
     Base.metadata,
     Column(
@@ -193,11 +206,13 @@ class SubstanceState(Base):
         Integer, nullable=False
     )  # Exact net charge for -nc in Antechamber
     state = Column(String, default="raw", nullable=False)  # 'raw', 'ready'
+    forcefield = Column(String(32), nullable=True)  # e.g. 'openff-2.3.0', 'gaff2'
+    charge_method = Column(String(32), nullable=True)  # e.g. 'resp', 'ashgc', 'bcc'
     path_sdf = Column(
         String, nullable=True
     )  # 3D reference conformer for this specific state
-    path_mol2 = Column(String, nullable=True)  # GAFF2 AM1-BCC topology
-    path_frcmod = Column(String, nullable=True)  # GAFF2 force field parameters
+    path_mol2 = Column(String, nullable=True)  # Validated AMBER mol2 topology
+    path_frcmod = Column(String, nullable=True)  # Validated AMBER frcmod parameters
     created_at = Column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
@@ -249,7 +264,7 @@ class Pose(Base):
     systems = relationship("System", back_populates="pose")
 
     @property
-    def substance(self):
+    def substance(self) -> Substance | None:
         return self.substance_state.substance if self.substance_state else None
 
     @property
@@ -265,13 +280,13 @@ class Pose(Base):
         return self.substance_state.path_frcmod if self.substance_state else None
 
     @property
-    def scores_dict(self) -> dict:
+    def scores_dict(self) -> dict[str, JsonScalar]:
         if not self.scores:
             return {}
         return json.loads(self.scores)
 
     @scores_dict.setter
-    def scores_dict(self, val: dict):
+    def scores_dict(self, val: dict[str, JsonScalar]) -> None:
         self.scores = json.dumps(val if val is not None else {})
 
 
@@ -328,13 +343,13 @@ class System(Base):
     )
 
     @property
-    def environment_dict(self) -> dict:
+    def environment_dict(self) -> dict[str, EnvValue]:
         if not self.environment:
             return {}
         return json.loads(self.environment)
 
     @environment_dict.setter
-    def environment_dict(self, val: dict):
+    def environment_dict(self, val: dict[str, EnvValue]) -> None:
         self.environment = json.dumps(val if val is not None else {})
 
 
@@ -406,13 +421,13 @@ class ClusteringRun(Base):
     )
 
     @property
-    def parameters_dict(self) -> dict:
+    def parameters_dict(self) -> dict[str, ParamValue]:
         if not self.parameters:
             return {}
         return json.loads(self.parameters)
 
     @parameters_dict.setter
-    def parameters_dict(self, val: dict):
+    def parameters_dict(self, val: dict[str, ParamValue]) -> None:
         self.parameters = json.dumps(val if val is not None else {})
 
 
@@ -552,22 +567,44 @@ class DockedPose(Base):
     substance_state = relationship("SubstanceState", back_populates="docked_poses")
 
 
-def _validate_non_scratch_path(target, value, oldvalue, initiator):
+type OrmEntity = (
+    Target
+    | ReceptorFrame
+    | Substance
+    | SubstanceState
+    | Pose
+    | System
+    | Trajectory
+    | ClusteringRun
+    | TrajectoryCluster
+    | MmpbsaRun
+    | DockingRun
+    | DockedPose
+)
+
+FORBIDDEN_SCRATCH_TOKENS: Final[tuple[str, ...]] = (
+    "/work/",
+    ".nextflow",
+    "/tmp/",
+    "slurm_tmp",
+    "nfs_scratch",
+    "nxf.",
+)
+
+
+def _validate_non_scratch_path(
+    target: OrmEntity,
+    value: str | None,
+    _oldvalue: str | None,
+    initiator: Event,
+) -> None:
     """
     Absolute barrier between ephemeral Nextflow/Slurm scratch and permanent DB records.
     Triggers fatal exception on any attempt to persist intermediate work directories.
     """
     if value:
         val_str = str(value)
-        forbidden_tokens = [
-            "/work/",
-            ".nextflow",
-            "/tmp/",
-            "slurm_tmp",
-            "nfs_scratch",
-            "nxf.",
-        ]
-        for token in forbidden_tokens:
+        for token in FORBIDDEN_SCRATCH_TOKENS:
             if token in val_str:
                 col_name = initiator.key if hasattr(initiator, "key") else "path"
                 cls_name = target.__class__.__name__
@@ -578,7 +615,7 @@ def _validate_non_scratch_path(target, value, oldvalue, initiator):
 
 
 # Attach strict validator to ALL file-referencing attributes across the entire schema
-for _model_attr in [
+for _model_attr in (
     ReceptorFrame.path,
     ReceptorFrame.path_mae,
     ReceptorFrame.path_pdb,
@@ -602,11 +639,11 @@ for _model_attr in [
     ClusteringRun.path_time_map,
     MmpbsaRun.path_csv,
     DockedPose.path_sdf,
-]:
+):
     event.listen(_model_attr, "set", _validate_non_scratch_path)
 
 
-FRAMEWORK_DIR = Path(__file__).resolve().parent.parent.parent
+FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 
 
 def _migrate_schema(engine: Engine) -> None:
@@ -642,6 +679,18 @@ def _migrate_schema(engine: Engine) -> None:
             conn.exec_driver_sql(
                 "ALTER TABLE systems ADD COLUMN path_dry_prmtop VARCHAR"
             )
+
+        cursor_st = conn.exec_driver_sql("PRAGMA table_info(substance_states)")
+        existing_st_cols = {row[1] for row in cursor_st.fetchall()}
+        if existing_st_cols:
+            if "forcefield" not in existing_st_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE substance_states ADD COLUMN forcefield VARCHAR(32)"
+                )
+            if "charge_method" not in existing_st_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE substance_states ADD COLUMN charge_method VARCHAR(32)"
+                )
 
     # Idempotently instantiate newly declared 3NF analytical tables
     Base.metadata.create_all(
@@ -687,16 +736,16 @@ def _migrate_schema(engine: Engine) -> None:
             )
 
 
-def get_session(db_path: Path = None):
+def get_session() -> Session:
     """
     Returns an active SQLAlchemy session for an existing project database.
     Strict Fail-Fast law: crashes immediately if sbdd_state.db does not exist.
     Never creates ghost databases on query or execution commands.
     """
-    return init_db(db_path=db_path, create_if_missing=False)
+    return init_db(db_path=None, create_if_missing=False)
 
 
-def init_db(db_path: Path = None, create_if_missing: bool = False):
+def init_db(db_path: Path | None, create_if_missing: bool) -> Session:
     """
     Initializes SQLite connection to the 3NF database.
     Strictly forbids database operations inside the framework source tree (/shared/sbdd_pipeline).

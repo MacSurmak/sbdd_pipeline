@@ -3,18 +3,24 @@ File: cli/core/runner.py
 Description: Nextflow orchestrator execution wrapper with Slurm monitoring and /shared scratch lifecycle.
 """
 
-import subprocess
-import shutil
-import sys
-import re
+import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
+from typing import Final
 from rich.console import Console
 
-console = Console()
-FRAMEWORK_DIR = Path(__file__).resolve().parent.parent.parent
+type ConfigValue = (
+    str | int | float | bool | None | list[ConfigValue] | dict[str, ConfigValue]
+)
+type ConfigDict = dict[str, ConfigValue]
+
+console: Final[Console] = Console()
+FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 
 
-def clean_shared_scratch(workdir: str, verbose: bool = True):
+def clean_shared_scratch(workdir: str, verbose: bool) -> None:
     """Safely cleans the project's scratch workspace."""
     scratch_dir = Path(workdir)
     if scratch_dir.exists():
@@ -22,12 +28,9 @@ def clean_shared_scratch(workdir: str, verbose: bool = True):
             console.print(
                 f"[yellow]Cleaning temporary files in {scratch_dir}...[/yellow]"
             )
-        try:
-            shutil.rmtree(scratch_dir)
-            if verbose:
-                console.print(f"[green]Successfully cleaned {scratch_dir}[/green]")
-        except Exception as e:
-            console.print(f"[red]Error cleaning {scratch_dir}: {e}[/red]")
+        shutil.rmtree(scratch_dir)
+        if verbose:
+            console.print(f"[green]Successfully cleaned {scratch_dir}[/green]")
     else:
         if verbose:
             console.print(f"[dim]No scratch directory found at {scratch_dir}[/dim]")
@@ -57,16 +60,14 @@ def _resolve_entrypoint_session_id(scratch_base: Path, entrypoint: str) -> str |
 
 def execute_nextflow(
     entrypoint: str,
-    extra_args: list,
+    extra_args: list[str],
     project_dir: Path,
-    profile: str = "slurm",
-    resume: bool = True,
-    auto_clean: bool = False,
-    configs: dict = None,
+    profile: str,
+    resume: bool,
+    auto_clean: bool,
+    configs: ConfigDict | None,
 ) -> int:
     """Invokes Nextflow orchestrator directly from the pristine /shared/sbdd_pipeline source tree."""
-    import os
-
     target_main = FRAMEWORK_DIR / "main.nf"
 
     project_name = project_dir.name
@@ -77,8 +78,18 @@ def execute_nextflow(
 
     default_scratch = f"/shared/work/{project_name}"
     scratch_base_str = default_scratch
-    if configs:
-        scratch_base_str = configs.get("project", {}).get("workdir", default_scratch)
+    if (
+        configs is not None
+        and "project" in configs
+        and isinstance(configs["project"], dict)
+    ):
+        proj_cfg = configs["project"]
+        if (
+            "workdir" in proj_cfg
+            and proj_cfg["workdir"] is not None
+            and str(proj_cfg["workdir"]).strip()
+        ):
+            scratch_base_str = str(proj_cfg["workdir"]).strip()
 
     scratch_base = Path(scratch_base_str)
     scratch_nxf_home = scratch_base / ".nextflow"
@@ -124,60 +135,53 @@ def execute_nextflow(
     console.print(f"[dim]Deliverables:    {project_dir.resolve()}[/dim]")
     console.print(f"[bold blue]Command:[/bold blue] {' '.join(cmd)}\n")
 
-    try:
-        proc = subprocess.Popen(cmd, cwd=scratch_base, env=env)
-        ret = proc.wait()
+    res = subprocess.run(
+        cmd,
+        cwd=scratch_base,
+        env=env,
+        timeout=864000,
+        check=False,
+    )
+    ret = res.returncode
 
-        if ret == 0:
-            console.print(
-                f"\n[bold green]✓ Subworkflow '{entrypoint}' finished successfully![/bold green]"
-            )
-            if auto_clean:
-                clean_shared_scratch(str(scratch_base), verbose=True)
-            return 0
-        else:
-            console.print(
-                f"\n[bold red]✗ Nextflow failed with exit code {ret}[/bold red]"
-            )
-
-            failed_dirs = []
-            if log_file.exists():
-                try:
-                    log_text = log_file.read_text(encoding="utf-8", errors="ignore")
-                    for m in re.findall(r"Work dir:\s*\n\s*(\S+)", log_text):
-                        clean_dir = m.strip()
-                        if clean_dir and clean_dir not in failed_dirs:
-                            failed_dirs.append(clean_dir)
-                except Exception:
-                    pass
-
-            target_scope = (
-                ", ".join(failed_dirs)
-                if (failed_dirs and len(failed_dirs) <= 2)
-                else (
-                    f"{failed_dirs[0]} (and {len(failed_dirs) - 1} more)"
-                    if failed_dirs
-                    else str(scratch_work)
-                )
-            )
-
-            console.print(
-                f"[dim]Note: Task working directory ({target_scope}) contains strictly Nextflow orchestration\n"
-                f"      metadata and scripts (.command.sh, .command.run, .command.err, .command.log).\n"
-                f"      Intermediate calculation files and logs NEVER reside here;\n"
-                f"      computations execute exclusively in node-local scratch ($SLURM_TMPDIR) and are purged upon exit.\n"
-                f"      To inspect error diagnostics, refer to the trace printed above or replicate the issue by manually running the command.[/dim]"
-            )
-            console.print(
-                f"[yellow]Scratch directory {scratch_base} preserved for '-resume'.[/yellow]"
-            )
-            return ret
-
-    except KeyboardInterrupt:
+    if ret == 0:
         console.print(
-            "\n[bold yellow]Execution canceled by user. Scratch preserved for resume.[/bold yellow]"
+            f"\n[bold green]✓ Subworkflow '{entrypoint}' finished successfully![/bold green]"
         )
-        return 130
-    except Exception as e:
-        console.print(f"\n[bold red]Failed to launch Nextflow: {e}[/bold red]")
-        return 1
+        if auto_clean:
+            clean_shared_scratch(str(scratch_base), verbose=True)
+        return 0
+
+    console.print(
+        f"\n[bold red]✗ Nextflow failed with exit code {ret}[/bold red]"
+    )
+
+    failed_dirs: list[str] = []
+    if log_file.exists():
+        log_text = log_file.read_text(encoding="utf-8", errors="ignore")
+        for m in re.findall(r"Work dir:\s*\n\s*(\S+)", log_text):
+            clean_dir = m.strip()
+            if clean_dir and clean_dir not in failed_dirs:
+                failed_dirs.append(clean_dir)
+
+    target_scope = (
+        ", ".join(failed_dirs)
+        if (failed_dirs and len(failed_dirs) <= 2)
+        else (
+            f"{failed_dirs[0]} (and {len(failed_dirs) - 1} more)"
+            if failed_dirs
+            else str(scratch_work)
+        )
+    )
+
+    console.print(
+        f"[dim]Note: Task working directory ({target_scope}) contains strictly Nextflow orchestration\n"
+        f"      metadata and scripts (.command.sh, .command.run, .command.err, .command.log).\n"
+        f"      Intermediate calculation files and logs NEVER reside here;\n"
+        f"      computations execute exclusively in node-local scratch ($SLURM_TMPDIR) and are purged upon exit.\n"
+        f"      To inspect error diagnostics, refer to the trace printed above or replicate the issue by manually running the command.[/dim]"
+    )
+    console.print(
+        f"[yellow]Scratch directory {scratch_base} preserved for '-resume'.[/yellow]"
+    )
+    return ret

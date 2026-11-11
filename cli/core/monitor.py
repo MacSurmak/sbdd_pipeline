@@ -1,21 +1,65 @@
 from datetime import datetime, timedelta
 import json
 import math
-import os
 import re
+import select
 import socket
-import subprocess
+import sys
 import time
+from typing import Final
 from rich.console import Console
 from rich.markup import escape
 from rich.progress import (
     BarColumn,
     Progress,
+    TaskID,
     TextColumn,
-    TimeElapsedColumn,
 )
 
-console = Console()
+type TelemetryValue = (
+    str
+    | int
+    | float
+    | bool
+    | None
+    | dict[str, "TelemetryValue"]
+    | list["TelemetryValue"]
+)
+type TelemetryDict = dict[str, TelemetryValue]
+
+console: Final[Console] = Console()
+
+CPU_ONLY_TOOLS: Final[frozenset[str]] = frozenset(
+    {
+        "glide",
+        "prime",
+        "prepwizard",
+        "orca",
+        "mmpbsa",
+        "packmol",
+        "declash",
+    }
+)
+
+
+def _dict_str(d: TelemetryDict, key: str, fallback: str) -> str:
+    if key in d and d[key] is not None and str(d[key]).strip() != "":
+        return str(d[key]).strip()
+    return fallback
+
+
+def _dict_int(d: TelemetryDict, key: str, fallback: int) -> int:
+    if key in d and isinstance(d[key], (int, float)) and not isinstance(d[key], bool):
+        val = int(d[key])
+        if val > 0:
+            return val
+    return fallback
+
+
+def _dict_sub(d: TelemetryDict, key: str) -> TelemetryDict:
+    if key in d and isinstance(d[key], dict):
+        return d[key]
+    return {}
 
 
 def format_steps(n: int | float | None) -> str:
@@ -83,13 +127,7 @@ def format_eta(seconds_left: float | None) -> str:
     return f"{dur_str} (ETA: {date_str})"
 
 
-import sqlite3
-from pathlib import Path
-
-TELEMETRY_DB = Path("/var/lib/sbdd/cluster_telemetry.db")
-
-
-def run_monitor(port: int = 8088):
+def run_monitor(port: int) -> None:
     """
     Renders high-frequency (20 FPS) real-time cluster progress bars by listening to the local
     UDP fanout stream on 127.0.0.1:8088 relayed by sbdd-telemetry.
@@ -105,12 +143,9 @@ def run_monitor(port: int = 8088):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     if hasattr(socket, "SO_REUSEPORT"):
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        except Exception:
-            pass
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
     sock.bind(("127.0.0.1", port))
-    sock.settimeout(0.05)
+    sock.setblocking(False)
 
     progress = Progress(
         TextColumn("[bold cyan]{task.description}"),
@@ -125,36 +160,26 @@ def run_monitor(port: int = 8088):
         console=console,
     )
 
-    task_bars = {}
-    last_seen = {}
+    task_bars: dict[str, TaskID] = {}
+    last_seen: dict[str, float] = {}
 
-    task_real_step = {}
-    task_packet_time = {}
-    task_rate_steps_s = {}
-    task_totals = {}
-    task_dts = {}
-    task_raw_step_info = {}
-    task_nodes = {}
-    task_gpus = {}
-    task_powers = {}
-    task_speeds = {}
-    task_etas = {}
-    task_names = {}
+    task_real_step: dict[str, int] = {}
+    task_packet_time: dict[str, float] = {}
+    task_rate_steps_s: dict[str, float] = {}
+    task_totals: dict[str, int] = {}
+    task_dts: dict[str, float | None] = {}
+    task_raw_step_info: dict[str, str] = {}
+    task_nodes: dict[str, str] = {}
+    task_gpus: dict[str, str] = {}
+    task_powers: dict[str, str] = {}
+    task_speeds: dict[str, str] = {}
+    task_etas: dict[str, str] = {}
+    task_names: dict[str, str] = {}
 
-    task_parents = {}
-    task_children = {}
-    task_is_subtask = {}
-    task_subtask_label = {}
-
-    cpu_only_tools = {
-        "glide",
-        "prime",
-        "prepwizard",
-        "orca",
-        "mmpbsa",
-        "packmol",
-        "declash",
-    }
+    task_parents: dict[str, str] = {}
+    task_children: dict[str, set[str]] = {}
+    task_is_subtask: dict[str, bool] = {}
+    task_subtask_label: dict[str, str] = {}
 
     try:
         with progress:
@@ -162,21 +187,28 @@ def run_monitor(port: int = 8088):
                 now = time.time()
 
                 while True:
-                    try:
-                        data, _ = sock.recvfrom(65535)
-                        payload = json.loads(data.decode("utf-8", errors="ignore"))
-                        t_id = payload.get("task", "unknown")
-                        if t_id == "unknown":
-                            continue
+                    ready, _, _ = select.select([sock], [], [], 0.0)
+                    if not ready:
+                        break
+                    data, _ = sock.recvfrom(65535)
+                    raw_text = data.decode("utf-8", errors="ignore").strip()
+                    if not raw_text.startswith("{"):
+                        continue
+                    payload: TelemetryDict = json.loads(raw_text)
+                    t_id = _dict_str(payload, "task", "unknown")
+                    if t_id == "unknown":
+                        continue
 
-                        if payload.get("event") == "exit":
-                            if t_id in task_bars:
-                                progress.remove_task(task_bars[t_id])
-                                del task_bars[t_id]
-                            p_id = task_parents.pop(t_id, None)
-                            if p_id and p_id in task_children:
+                    if _dict_str(payload, "event", "update") == "exit":
+                        if t_id in task_bars:
+                            progress.remove_task(task_bars[t_id])
+                            del task_bars[t_id]
+                        if t_id in task_parents:
+                            p_id = task_parents.pop(t_id)
+                            if p_id in task_children:
                                 task_children[p_id].discard(t_id)
-                            for child_id in list(task_children.pop(t_id, set())):
+                        if t_id in task_children:
+                            for child_id in list(task_children.pop(t_id)):
                                 if child_id in task_bars:
                                     progress.remove_task(task_bars[child_id])
                                     del task_bars[child_id]
@@ -184,156 +216,207 @@ def run_monitor(port: int = 8088):
                                 last_seen.pop(child_id, None)
                                 task_real_step.pop(child_id, None)
 
-                            last_seen.pop(t_id, None)
-                            task_real_step.pop(t_id, None)
-                            continue
+                        last_seen.pop(t_id, None)
+                        task_real_step.pop(t_id, None)
+                        continue
 
-                        last_seen[t_id] = now
-                        tool_raw = (payload.get("tool") or "mdrun").lower()
-                        parent_id = payload.get("parent_task")
-                        is_sub = bool(payload.get("is_subtask") or parent_id)
-                        task_is_subtask[t_id] = is_sub
+                    last_seen[t_id] = now
+                    tool_raw = _dict_str(payload, "tool", "mdrun").lower()
+                    parent_id = _dict_str(payload, "parent_task", "")
+                    is_sub_flag = (
+                        bool(payload["is_subtask"])
+                        if "is_subtask" in payload
+                        else False
+                    )
+                    is_sub = is_sub_flag if is_sub_flag else bool(parent_id != "")
+                    task_is_subtask[t_id] = is_sub
 
-                        if is_sub and parent_id:
-                            task_parents[t_id] = parent_id
-                            task_children.setdefault(parent_id, set()).add(t_id)
-                            task_subtask_label[t_id] = (
-                                payload.get("subtask_label") or t_id
-                            )
-
-                        step = payload.get("display_step", payload.get("step")) or 0
-                        total = payload.get("display_total", payload.get("total")) or 1
-                        dt_ps = payload.get("dt_ps")
-
-                        task_real_step[t_id] = step
-                        task_packet_time[t_id] = now
-                        task_totals[t_id] = total
-                        task_dts[t_id] = dt_ps
-                        task_raw_step_info[t_id] = payload.get("step_info")
-
-                        perf = payload.get("performance", {})
-                        rep_speed = perf.get("instant_ns_day") or perf.get(
-                            "cumulative_ns_day"
-                        )
-                        if rep_speed and dt_ps and dt_ps > 0:
-                            task_rate_steps_s[t_id] = rep_speed / (dt_ps * 86.4)
-                        else:
-                            task_rate_steps_s[t_id] = 0.0
-
-                        hw = payload.get("hardware", {})
-                        hw_gpu = hw.get("gpu", {})
-                        hw_cpu = hw.get("cpu", {})
-                        hw_mem = hw.get("memory", {})
-
-                        if tool_raw in cpu_only_tools:
-                            cores = hw_cpu.get("allocated_cores") or 1
-                            task_gpus[t_id] = f"CPU ({cores}c)"
-                            ram_used = hw_mem.get("ram_used_mb")
-                            task_powers[t_id] = (
-                                f"{ram_used / 1024.0:>4.1f} GB" if ram_used else "-- W"
-                            )
-                        else:
-                            gpu_name = hw_gpu.get("model") or "GPU"
-                            if "RTX" in gpu_name:
-                                gpu_short = "RTX " + gpu_name.split("RTX")[-1].strip()
-                            elif (
-                                "Tesla" in gpu_name
-                                or "A100" in gpu_name
-                                or "H100" in gpu_name
-                            ):
-                                gpu_short = gpu_name.split()[-1]
-                            else:
-                                gpu_short = gpu_name
-
-                            gpu_util = hw_gpu.get("utilization_gpu_pct")
-                            task_gpus[t_id] = (
-                                f"{gpu_short} ({gpu_util}%)"
-                                if gpu_util is not None
-                                else gpu_short
-                            )
-
-                            p_watts = hw_gpu.get("power_watts")
-                            task_powers[t_id] = (
-                                f"{p_watts:>5.1f} W" if p_watts is not None else "-- W"
-                            )
-
-                        multisim = payload.get("simulation", {}).get("multisim", {})
-                        n_reps = (
-                            int(multisim.get("replicas") or 1)
-                            if multisim.get("enabled")
-                            else 1
+                    if is_sub and parent_id != "":
+                        task_parents[t_id] = parent_id
+                        if parent_id not in task_children:
+                            task_children[parent_id] = set()
+                        task_children[parent_id].add(t_id)
+                        task_subtask_label[t_id] = _dict_str(
+                            payload, "subtask_label", t_id
                         )
 
-                        if n_reps > 1 and rep_speed:
-                            agg_speed = perf.get("aggregate_instant_ns_day") or (
-                                rep_speed * n_reps
-                            )
-                            task_speeds[t_id] = (
-                                f"{rep_speed:>4.1f} ns/d [Agg: {agg_speed:>5.1f} ({n_reps}x)]"
-                            )
-                        else:
-                            task_speeds[t_id] = payload.get("speed", "--")
+                    raw_step = _dict_int(payload, "step", 0)
+                    step = _dict_int(payload, "display_step", raw_step)
+                    raw_total = _dict_int(payload, "total", 1)
+                    total = _dict_int(payload, "display_total", raw_total)
 
-                        task_etas[t_id] = payload.get("eta", "--:--")
-                        task_nodes[t_id] = payload.get("node") or "node"
+                    dt_ps: float | None = None
+                    if (
+                        "dt_ps" in payload
+                        and isinstance(payload["dt_ps"], (int, float))
+                        and not isinstance(payload["dt_ps"], bool)
+                    ):
+                        dt_ps = float(payload["dt_ps"])
 
-                        clean_name = t_id.strip()
-                        m_chunk_wrap = re.match(
-                            r"^RUN_MD_CHUNK_\d+_(.+?)\s+(\(#\d+\))\s*\([^)]*\)$",
-                            clean_name,
-                        )
-                        if m_chunk_wrap:
-                            clean_name = (
-                                f"MD: {m_chunk_wrap.group(1)} {m_chunk_wrap.group(2)}"
-                            )
-                        elif ":" in clean_name and not clean_name.startswith(
-                            ("EQ:", "MD:", "SWISH:")
+                    task_real_step[t_id] = step
+                    task_packet_time[t_id] = now
+                    task_totals[t_id] = total
+                    task_dts[t_id] = dt_ps
+                    task_raw_step_info[t_id] = _dict_str(payload, "step_info", "")
+
+                    perf = _dict_sub(payload, "performance")
+                    rep_speed: float = 0.0
+                    if "instant_ns_day" in perf and isinstance(
+                        perf["instant_ns_day"], (int, float)
+                    ):
+                        rep_speed = float(perf["instant_ns_day"])
+                    elif "cumulative_ns_day" in perf and isinstance(
+                        perf["cumulative_ns_day"], (int, float)
+                    ):
+                        rep_speed = float(perf["cumulative_ns_day"])
+
+                    if rep_speed > 0.0 and dt_ps is not None and dt_ps > 0.0:
+                        task_rate_steps_s[t_id] = rep_speed / (dt_ps * 86.4)
+                    else:
+                        task_rate_steps_s[t_id] = 0.0
+
+                    hw = _dict_sub(payload, "hardware")
+                    hw_gpu = _dict_sub(hw, "gpu")
+                    hw_cpu = _dict_sub(hw, "cpu")
+                    hw_mem = _dict_sub(hw, "memory")
+
+                    if tool_raw in CPU_ONLY_TOOLS:
+                        cores = _dict_int(hw_cpu, "allocated_cores", 1)
+                        task_gpus[t_id] = f"CPU ({cores}c)"
+                        if "ram_used_mb" in hw_mem and isinstance(
+                            hw_mem["ram_used_mb"], (int, float)
                         ):
-                            clean_name = clean_name.split(":")[-1].strip()
+                            ram_used = float(hw_mem["ram_used_mb"])
+                            task_powers[t_id] = (
+                                f"{ram_used / 1024.0:>4.1f} GB"
+                                if ram_used > 0.0
+                                else "-- W"
+                            )
+                        else:
+                            task_powers[t_id] = "-- W"
+                    else:
+                        gpu_name = _dict_str(hw_gpu, "model", "GPU")
+                        if "RTX" in gpu_name:
+                            gpu_short = "RTX " + gpu_name.split("RTX")[-1].strip()
+                        elif (
+                            "Tesla" in gpu_name
+                            or "A100" in gpu_name
+                            or "H100" in gpu_name
+                        ):
+                            gpu_short = gpu_name.split()[-1]
+                        else:
+                            gpu_short = gpu_name
 
-                        if tool_raw not in ("mdrun", "gmx", "gromacs"):
-                            tag_prefix = f"[{tool_raw.upper()}] "
-                            if not clean_name.upper().startswith(
-                                f"[{tool_raw.upper()}]"
-                            ):
-                                clean_name = tag_prefix + clean_name
+                        if (
+                            "utilization_gpu_pct" in hw_gpu
+                            and hw_gpu["utilization_gpu_pct"] is not None
+                        ):
+                            gpu_util = hw_gpu["utilization_gpu_pct"]
+                            task_gpus[t_id] = f"{gpu_short} ({gpu_util}%)"
+                        else:
+                            task_gpus[t_id] = gpu_short
 
-                        task_names[t_id] = clean_name
+                        if (
+                            "power_watts" in hw_gpu
+                            and isinstance(hw_gpu["power_watts"], (int, float))
+                        ):
+                            p_watts = float(hw_gpu["power_watts"])
+                            task_powers[t_id] = f"{p_watts:>5.1f} W"
+                        else:
+                            task_powers[t_id] = "-- W"
 
-                    except (socket.timeout, BlockingIOError):
-                        break
-                    except Exception:
-                        break
+                    sim_block = _dict_sub(payload, "simulation")
+                    multisim = _dict_sub(sim_block, "multisim")
+                    ms_enabled = (
+                        bool(multisim["enabled"])
+                        if "enabled" in multisim
+                        else False
+                    )
+                    n_reps = (
+                        _dict_int(multisim, "replicas", 1) if ms_enabled else 1
+                    )
+
+                    if n_reps > 1 and rep_speed > 0.0:
+                        if "aggregate_instant_ns_day" in perf and isinstance(
+                            perf["aggregate_instant_ns_day"], (int, float)
+                        ):
+                            agg_speed = float(perf["aggregate_instant_ns_day"])
+                        else:
+                            agg_speed = rep_speed * n_reps
+                        task_speeds[t_id] = (
+                            f"{rep_speed:>4.1f} ns/d [Agg: {agg_speed:>5.1f} ({n_reps}x)]"
+                        )
+                    else:
+                        task_speeds[t_id] = _dict_str(payload, "speed", "--")
+
+                    task_etas[t_id] = _dict_str(payload, "eta", "--:--")
+                    task_nodes[t_id] = _dict_str(payload, "node", "node")
+
+                    clean_name = t_id.strip()
+                    m_chunk_wrap = re.match(
+                        r"^RUN_MD_CHUNK_\d+_(.+?)\s+(\(#\d+\))\s*\([^)]*\)$",
+                        clean_name,
+                    )
+                    if m_chunk_wrap:
+                        clean_name = (
+                            f"MD: {m_chunk_wrap.group(1)} {m_chunk_wrap.group(2)}"
+                        )
+                    elif ":" in clean_name and not clean_name.startswith(
+                        ("EQ:", "MD:", "SWISH:")
+                    ):
+                        clean_name = clean_name.split(":")[-1].strip()
+
+                    if tool_raw not in ("mdrun", "gmx", "gromacs"):
+                        tag_prefix = f"[{tool_raw.upper()}] "
+                        if not clean_name.upper().startswith(
+                            f"[{tool_raw.upper()}]"
+                        ):
+                            clean_name = tag_prefix + clean_name
+
+                    task_names[t_id] = clean_name
 
                 for t_id in list(task_bars.keys()):
-                    if now - last_seen.get(t_id, now) > 20.0:
+                    t_last = last_seen[t_id] if t_id in last_seen else now
+                    if now - t_last > 20.0:
                         progress.remove_task(task_bars[t_id])
                         del task_bars[t_id]
-                        p_id = task_parents.pop(t_id, None)
-                        if p_id and p_id in task_children:
-                            task_children[p_id].discard(t_id)
-                        for child_id in list(task_children.pop(t_id, set())):
-                            if child_id in task_bars:
-                                progress.remove_task(task_bars[child_id])
-                                del task_bars[child_id]
-                            task_parents.pop(child_id, None)
-                            last_seen.pop(child_id, None)
-                            task_real_step.pop(child_id, None)
+                        if t_id in task_parents:
+                            p_id = task_parents.pop(t_id)
+                            if p_id in task_children:
+                                task_children[p_id].discard(t_id)
+                        if t_id in task_children:
+                            for child_id in list(task_children.pop(t_id)):
+                                if child_id in task_bars:
+                                    progress.remove_task(task_bars[child_id])
+                                    del task_bars[child_id]
+                                task_parents.pop(child_id, None)
+                                last_seen.pop(child_id, None)
+                                task_real_step.pop(child_id, None)
                         last_seen.pop(t_id, None)
                         task_real_step.pop(t_id, None)
 
                 for t_id, real_st in list(task_real_step.items()):
-                    if now - last_seen.get(t_id, now) > 20.0:
+                    t_last = last_seen[t_id] if t_id in last_seen else now
+                    if now - t_last > 20.0:
                         continue
 
-                    rate_s = task_rate_steps_s.get(t_id, 0.0)
-                    time_delta = now - task_packet_time.get(t_id, now)
-                    total_st = task_totals.get(t_id, 1)
-                    dt_ps = task_dts.get(t_id)
-                    is_sub = task_is_subtask.get(t_id, False)
+                    rate_s = (
+                        task_rate_steps_s[t_id]
+                        if t_id in task_rate_steps_s
+                        else 0.0
+                    )
+                    pkt_t = (
+                        task_packet_time[t_id] if t_id in task_packet_time else now
+                    )
+                    time_delta = now - pkt_t
+                    total_st = task_totals[t_id] if t_id in task_totals else 1
+                    dt_ps = task_dts[t_id] if t_id in task_dts else None
+                    is_sub = (
+                        task_is_subtask[t_id] if t_id in task_is_subtask else False
+                    )
 
-                    if dt_ps is not None and dt_ps > 0:
-                        if rate_s > 0 and time_delta > 0:
+                    if dt_ps is not None and dt_ps > 0.0:
+                        if rate_s > 0.0 and time_delta > 0.0:
                             interpolated_st = min(
                                 total_st, int(real_st + rate_s * time_delta)
                             )
@@ -345,32 +428,58 @@ def run_monitor(port: int = 8088):
                         step_info = f"[cyan]{format_steps(interpolated_st)}/{format_steps(total_st)}[/cyan]{t_str}"
                     else:
                         interpolated_st = real_st
+                        raw_info = (
+                            task_raw_step_info[t_id]
+                            if t_id in task_raw_step_info
+                            else ""
+                        )
                         step_info = (
-                            task_raw_step_info.get(t_id)
-                            or f"[cyan]{format_steps(interpolated_st)}/{format_steps(total_st)}[/cyan]"
+                            raw_info
+                            if raw_info != ""
+                            else f"[cyan]{format_steps(interpolated_st)}/{format_steps(total_st)}[/cyan]"
                         )
 
+                    t_display_name = (
+                        task_names[t_id] if t_id in task_names else t_id
+                    )
                     if is_sub:
-                        lbl = task_subtask_label.get(t_id) or task_names.get(t_id, t_id)
+                        lbl = (
+                            task_subtask_label[t_id]
+                            if (
+                                t_id in task_subtask_label
+                                and task_subtask_label[t_id] != ""
+                            )
+                            else t_display_name
+                        )
                         desc = f"  [dim]└──[/dim] [bold cyan]{escape(lbl)}[/bold cyan]"
                         f_node_display = ""
                         f_gpu = ""
                         f_power = ""
-                        f_speed = task_speeds.get(t_id, "")
+                        f_speed = task_speeds[t_id] if t_id in task_speeds else ""
                         f_eta = ""
                     else:
-                        desc = f"[green]{escape(task_names.get(t_id, t_id))}[/green]"
-                        f_node_display = f"({escape(task_nodes.get(t_id, 'node'))})"
-                        f_gpu = escape(task_gpus.get(t_id, "GPU"))
-                        f_power = task_powers.get(t_id, "-- W")
-                        f_speed = task_speeds.get(t_id, "--")
-                        f_eta = task_etas.get(t_id, "--:--")
+                        desc = f"[green]{escape(t_display_name)}[/green]"
+                        node_val = (
+                            task_nodes[t_id] if t_id in task_nodes else "node"
+                        )
+                        gpu_val = task_gpus[t_id] if t_id in task_gpus else "GPU"
+                        f_node_display = f"({escape(node_val)})"
+                        f_gpu = escape(gpu_val)
+                        f_power = (
+                            task_powers[t_id] if t_id in task_powers else "-- W"
+                        )
+                        f_speed = (
+                            task_speeds[t_id] if t_id in task_speeds else "--"
+                        )
+                        f_eta = (
+                            task_etas[t_id] if t_id in task_etas else "--:--"
+                        )
 
                     if t_id not in task_bars:
                         task_bars[t_id] = progress.add_task(
                             desc,
-                            total=total_st,
-                            completed=interpolated_st,
+                            total=float(total_st),
+                            completed=float(interpolated_st),
                             node_display=f_node_display,
                             gpu=f_gpu,
                             power=f_power,
@@ -379,14 +488,11 @@ def run_monitor(port: int = 8088):
                             eta=f_eta,
                         )
                     else:
-                        task_obj = progress._tasks[task_bars[t_id]]
-                        if total_st is not None and task_obj.total != total_st:
-                            progress.update(task_bars[t_id], total=total_st)
-
                         progress.update(
                             task_bars[t_id],
                             description=desc,
-                            completed=interpolated_st,
+                            total=float(total_st),
+                            completed=float(interpolated_st),
                             node_display=f_node_display,
                             gpu=f_gpu,
                             power=f_power,
@@ -395,29 +501,9 @@ def run_monitor(port: int = 8088):
                             eta=f_eta,
                         )
 
-                # Reorder progress._tasks so child tasks are strictly nested directly below their parent
-                ordered_tasks = {}
-                root_ids = [
-                    t for t in task_bars.keys() if not task_is_subtask.get(t, False)
-                ]
-                for r_id in root_ids:
-                    if r_id in task_bars:
-                        r_bar_id = task_bars[r_id]
-                        if r_bar_id in progress._tasks:
-                            ordered_tasks[r_bar_id] = progress._tasks[r_bar_id]
-                        for c_id in sorted(task_children.get(r_id, set())):
-                            if c_id in task_bars:
-                                c_bar_id = task_bars[c_id]
-                                if c_bar_id in progress._tasks:
-                                    ordered_tasks[c_bar_id] = progress._tasks[c_bar_id]
-                for t_id, b_id in task_bars.items():
-                    if b_id in progress._tasks and b_id not in ordered_tasks:
-                        ordered_tasks[b_id] = progress._tasks[b_id]
-                progress._tasks = ordered_tasks
-
                 time.sleep(0.05)
 
     except KeyboardInterrupt:
-        console.print("\n[yellow]Monitoring stopped.[/yellow]")
-    finally:
         sock.close()
+        console.print("\n[yellow]Monitoring stopped.[/yellow]")
+        sys.exit(0)
