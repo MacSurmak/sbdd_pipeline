@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
 import argparse
 import json
-import sys
-from openmm.app import PDBFile, ForceField, HBonds, NoCutoff, Simulation
 from openmm import CustomExternalForce, LangevinMiddleIntegrator
+from openmm.app import ForceField, HBonds, NoCutoff, PDBFile, Simulation
 from openmm.unit import (
+    femtoseconds,
     kelvin,
-    picoseconds,
     kilojoules_per_mole,
     nanometer,
-    nanometers,
-    femtoseconds,
+    picoseconds,
 )
 from pdbfixer import PDBFixer
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--stitched", required=True)
     parser.add_argument("--map", required=True)
@@ -51,10 +49,8 @@ def main():
 
     restrained = 0
     for atom in fixer.topology.atoms():
-        try:
-            res_id = int(atom.residue.id)
-        except ValueError:
-            res_id = -1
+        raw_res_id = str(atom.residue.id).strip()
+        res_id = int(raw_res_id) if raw_res_id.lstrip("-").isdigit() else -1
 
         if not (res_id in relax_residues):
             if atom.element.symbol != "H":

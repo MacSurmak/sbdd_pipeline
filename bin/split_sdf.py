@@ -5,11 +5,10 @@ Splits an SDF library into chunks of N molecules.
 Splits an SDF library into chunks of N molecules with minimal memory footprint (streaming).
 """
 import argparse
-import sys
 from pathlib import Path
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Split SDF into batches")
     parser.add_argument("--input", required=True, help="Input SDF file")
     parser.add_argument(

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 import argparse
-import sys
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--healed", required=True)
     parser.add_argument("--hetatm", required=True)

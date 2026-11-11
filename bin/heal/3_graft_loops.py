@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 import argparse
 import json
-import sys
 import numpy as np
-from Bio.PDB import PDBParser, PDBIO, Superimposer, Structure, Model, Chain
+from Bio.PDB import Chain, Model, PDBIO, PDBParser, Structure, Superimposer
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--crystal", required=True)
     parser.add_argument("--af2_model", required=True)
@@ -14,10 +13,9 @@ def main():
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
-    with open(args.map, "r") as f:
+    with open(args.map, "r", encoding="utf-8") as f:
         mapping = json.load(f)
 
-    chain_id = mapping["chain_id"]
     parser_pdb = PDBParser(QUIET=True)
 
     crystal_st = parser_pdb.get_structure("crystal", args.crystal)
@@ -52,7 +50,7 @@ def main():
     for g in mapping["internal_gaps"]:
         start = g["af2_start"]
         end = g["af2_end"]
-        is_terminal = g.get("is_terminal", False)
+        is_terminal = bool(g["is_terminal"]) if "is_terminal" in g else False
 
         n_stems = [
             start - offset for offset in range(1, 5) if (start - offset) in af2_to_cryst

@@ -6,11 +6,10 @@ for parallel Glide and GNINA execution on Slurm.
 """
 
 import argparse
-import gzip
 import json
+from pathlib import Path
 import shutil
 import sys
-from pathlib import Path
 
 
 def merge_sdf_files(sdf_paths: list[Path], out_sdf: Path) -> None:
@@ -76,8 +75,8 @@ def main() -> None:
         sys.exit(1)
 
     plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
-    mode = plan_data.get("mode", "matrix")
-    ligands = plan_data.get("ligands", [])
+    mode = str(plan_data["mode"]) if "mode" in plan_data else "matrix"
+    ligands = plan_data["ligands"] if "ligands" in plan_data else []
     if not ligands:
         print("FATAL: No ligands specified in dock_plan.json!", file=sys.stderr)
         sys.exit(1)
@@ -87,6 +86,10 @@ def main() -> None:
 
     if mode == "self":
         for idx, lig in enumerate(ligands):
+            rec_name = str(lig["receptor"]) if "receptor" in lig else ""
+            sub_title = str(
+                lig["ligand_title"] if "ligand_title" in lig else lig["name"]
+            )
             if args.glide_batch_size > 0:
                 mae_in = Path(lig["path_mae"]).resolve()
                 out_mae = Path(f"glide_chunk_{idx:03d}.maegz")
@@ -94,9 +97,9 @@ def main() -> None:
                 glide_chunks.append(
                     {
                         "chunk_idx": idx,
-                        "receptor": lig.get("receptor", ""),
+                        "receptor": rec_name,
                         "file": out_mae.name,
-                        "substances": [lig.get("ligand_title", lig["name"])],
+                        "substances": [sub_title],
                     }
                 )
             if args.unidock_batch_size > 0:
@@ -106,9 +109,9 @@ def main() -> None:
                 unidock_chunks.append(
                     {
                         "chunk_idx": idx,
-                        "receptor": lig.get("receptor", ""),
+                        "receptor": rec_name,
                         "file": out_sdf.name,
-                        "substances": [lig.get("ligand_title", lig["name"])],
+                        "substances": [sub_title],
                     }
                 )
     else:
@@ -126,7 +129,12 @@ def main() -> None:
                         "receptor": "",
                         "file": out_mae.name,
                         "substances": [
-                            item.get("ligand_title", item["name"]) for item in batch
+                            str(
+                                item["ligand_title"]
+                                if "ligand_title" in item
+                                else item["name"]
+                            )
+                            for item in batch
                         ],
                     }
                 )
@@ -145,7 +153,12 @@ def main() -> None:
                         "receptor": "",
                         "file": out_sdf.name,
                         "substances": [
-                            item.get("ligand_title", item["name"]) for item in batch
+                            str(
+                                item["ligand_title"]
+                                if "ligand_title" in item
+                                else item["name"]
+                            )
+                            for item in batch
                         ],
                     }
                 )

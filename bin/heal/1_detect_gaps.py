@@ -1,68 +1,64 @@
 #!/usr/bin/env python3
 import argparse
 import json
+from pathlib import Path
 import sys
 from Bio import Align
-from Bio.PDB import PDBParser, PDBIO, Select, is_aa
+from Bio.PDB import MMCIFParser, PDBIO, PDBParser, Select, is_aa
+from Bio.PDB.Chain import Chain
 from Bio.PDB.Polypeptide import protein_letters_3to1
+from Bio.PDB.Residue import Residue
 
 
 class ProteinOnlySelect(Select):
-    def accept_residue(self, res):
+    def accept_residue(self, res: Residue) -> int:
         return 1 if is_aa(res) and res.get_id()[0] == " " else 0
 
 
-def get_pdb_sequence(chain):
-    seq = []
-    res_ids = []
+def get_pdb_sequence(chain: Chain) -> tuple[str, list[tuple[str, int, str]]]:
+    seq: list[str] = []
+    res_ids: list[tuple[str, int, str]] = []
     for res in chain:
         if is_aa(res) and "CA" in res:
             resname = res.get_resname()
-            char = protein_letters_3to1.get(resname, "X")
+            char = (
+                protein_letters_3to1[resname]
+                if resname in protein_letters_3to1
+                else "X"
+            )
             seq.append(char)
             res_ids.append(res.get_id())
     return "".join(seq), res_ids
 
 
-def read_fasta(fasta_file):
-    with open(fasta_file, "r") as f:
-        seq = []
-        for line in f:
-            if not line.startswith(">"):
-                seq.append(line.strip().upper())
+def read_fasta(fasta_file: str | Path) -> str:
+    with open(fasta_file, "r", encoding="utf-8") as f:
+        seq = [line.strip().upper() for line in f if not line.startswith(">")]
     return "".join(seq)
 
 
 class HetatmSelect(Select):
-    def accept_residue(self, res):
-        from Bio.PDB import is_aa
-
+    def accept_residue(self, res: Residue) -> int:
         # The input structure is already 100% sanitized upon import.
         # Retain any non-protein residue (explicitly whitelisted ligand/cofactors).
         return 1 if not (is_aa(res) and res.get_id()[0] == " ") else 0
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--fasta", required=True)
-    parser.add_argument("--crystal", required=True)
-    parser.add_argument("--out_gaps", default="gaps.json")
-    parser.add_argument("--out_protein", default="protein_only.pdb")
-    parser.add_argument("--out_hetatm", default="hetatm_only.pdb")
-    parser.add_argument("--out_clamped_fasta", default="clamped_sequence.fasta")
-    args = parser.parse_args()
-
-    cryst_path = str(args.crystal).lower()
-    if cryst_path.endswith((".cif", ".mmcif")):
-        from Bio.PDB import MMCIFParser
-
+def detect_gaps_and_clamp(
+    fasta_path: Path,
+    crystal_path: Path,
+    out_gaps: Path,
+    out_protein: Path,
+    out_hetatm: Path,
+    out_clamped_fasta: Path,
+) -> None:
+    cryst_str = str(crystal_path).lower()
+    if cryst_str.endswith((".cif", ".mmcif")):
         parser_struct = MMCIFParser(QUIET=True)
     else:
-        from Bio.PDB import PDBParser
-
         parser_struct = PDBParser(QUIET=True)
 
-    st = parser_struct.get_structure("struct", args.crystal)
+    st = parser_struct.get_structure("struct", str(crystal_path))
 
     # Auto-detect longest protein chain
     best_chain = None
@@ -80,13 +76,13 @@ def main():
     # Write clean standard PDBs
     io = PDBIO()
     io.set_structure(best_chain.get_parent())
-    io.save(args.out_protein, ProteinOnlySelect())
+    io.save(str(out_protein), ProteinOnlySelect())
 
     # Isolate HETATMs into clean standard PDB format
     io.set_structure(st[0])
-    io.save(args.out_hetatm, HetatmSelect())
+    io.save(str(out_hetatm), HetatmSelect())
 
-    fasta_seq = read_fasta(args.fasta)
+    fasta_seq = read_fasta(fasta_path)
     pdb_seq, pdb_res_ids = get_pdb_sequence(best_chain)
 
     aligner = Align.PairwiseAligner()
@@ -103,7 +99,7 @@ def main():
     blocks_pdb = best_alignment.aligned[1]
 
     raw_pairs = []
-    for (f_start, f_end), (p_start, p_end) in zip(blocks_fasta, blocks_pdb):
+    for (f_start, f_end), (p_start, _p_end) in zip(blocks_fasta, blocks_pdb):
         for offset in range(f_end - f_start):
             f_idx = f_start + offset + 1  # 1-based original FASTA index
             p_idx = p_start + offset
@@ -167,11 +163,31 @@ def main():
         "superposition_pairs": clamped_superposition_pairs,
     }
 
-    with open(args.out_gaps, "w", encoding="utf-8") as f:
+    with open(out_gaps, "w", encoding="utf-8") as f:
         json.dump(output_data, f, indent=2)
 
-    with open(args.out_clamped_fasta, "w", encoding="utf-8") as f:
+    with open(out_clamped_fasta, "w", encoding="utf-8") as f:
         f.write(f">clamped\n{clamped_seq}\n")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fasta", required=True)
+    parser.add_argument("--crystal", required=True)
+    parser.add_argument("--out_gaps", default="gaps.json")
+    parser.add_argument("--out_protein", default="protein_only.pdb")
+    parser.add_argument("--out_hetatm", default="hetatm_only.pdb")
+    parser.add_argument("--out_clamped_fasta", default="clamped_sequence.fasta")
+    args = parser.parse_args()
+
+    detect_gaps_and_clamp(
+        fasta_path=Path(args.fasta),
+        crystal_path=Path(args.crystal),
+        out_gaps=Path(args.out_gaps),
+        out_protein=Path(args.out_protein),
+        out_hetatm=Path(args.out_hetatm),
+        out_clamped_fasta=Path(args.out_clamped_fasta),
+    )
 
 
 if __name__ == "__main__":

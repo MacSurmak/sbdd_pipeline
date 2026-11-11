@@ -5,11 +5,10 @@ Extracts top-ranked hits from ranking.csv using standard library csv.
 """
 import argparse
 import csv
-import sys
 from pathlib import Path
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Select top hits from ranking.csv")
     parser.add_argument("--ranking_csv", required=True, help="Input ranking.csv file")
     parser.add_argument(
@@ -30,17 +29,35 @@ def main():
     )
     args = parser.parse_args()
 
-    selected = []
+    selected: list[tuple[str, str]] = []
     csv_path = Path(args.ranking_csv)
     if csv_path.exists() and csv_path.stat().st_size > 0:
         with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
             reader = csv.DictReader(f)
             for row in reader:
-                title = (
-                    row.get("Title") or row.get("title") or row.get("s_m_title") or ""
+                raw_title = (
+                    row["Title"]
+                    if ("Title" in row and row["Title"])
+                    else (
+                        row["title"]
+                        if ("title" in row and row["title"])
+                        else (
+                            row["s_m_title"]
+                            if ("s_m_title" in row and row["s_m_title"])
+                            else ""
+                        )
+                    )
                 )
-                title = title.strip()
-                frame = row.get("Frame") or row.get("frame")
+                title = raw_title.strip()
+                frame = (
+                    row["Frame"]
+                    if ("Frame" in row and row["Frame"])
+                    else (
+                        row["frame"]
+                        if ("frame" in row and row["frame"])
+                        else None
+                    )
+                )
 
                 if not frame:
                     raise ValueError(
