@@ -5,16 +5,35 @@ Description: Main CLI entrypoint for `sbdd` orchestrator tool.
 
 import argparse
 import sys
-import shutil
-import subprocess
-from pathlib import Path
+from typing import Final
 from rich.console import Console
-from rich.table import Table
+from cli.commands.add import add_fasta, add_ligand, add_receptor, add_traj
+from cli.commands.dock import run_dock, run_redock
+from cli.commands.dynamics import run_dynamics
+from cli.commands.heal import run_heal
+from cli.commands.md_setup import run_md_setup
+from cli.commands.prep import run_prep
+from cli.commands.project import run_clean, run_init, run_md_init, run_status
+from cli.commands.rescore import run_rescore
+from cli.commands.rm import remove_entity, remove_library_substances
+from cli.commands.select_hits import run_select_hits
+from cli.commands.traj import (
+    run_clean_traj,
+    run_cluster,
+    run_extract_medoids,
+    run_flag_traj,
+    run_md_analyze,
+    run_metrics,
+    run_mmpbsa,
+    run_stratify,
+)
+from cli.commands.tree import print_tree
+from cli.core.monitor import run_monitor
 
-console = Console()
+console: Final[Console] = Console()
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         prog="sbdd", description="SBDD Pipeline Nextflow HPC Orchestrator CLI"
     )
@@ -156,7 +175,7 @@ def main():
     )
 
     # Common options for orchestration
-    def add_common_wf_args(p):
+    def add_common_wf_args(p: argparse.ArgumentParser) -> None:
         p.add_argument("--local", action="store_true", help="Run locally without Slurm")
         p.add_argument(
             "--no-resume",
@@ -287,7 +306,7 @@ def main():
     add_common_wf_args(p_rescore)
 
     # 5. md-init
-    p_mdinit = subparsers.add_parser(
+    subparsers.add_parser(
         "md-init", help="Initialize editable MD protocol playlist"
     )
 
@@ -527,12 +546,12 @@ def main():
     add_common_wf_args(p_extract)
 
     # 9. clean
-    p_clean = subparsers.add_parser(
+    subparsers.add_parser(
         "clean", help="Clean /shared/work scratch directory for current project"
     )
 
     # 9. status
-    p_stat = subparsers.add_parser(
+    subparsers.add_parser(
         "status", help="Inspect Slurm queue and Nextflow job status"
     )
 
@@ -558,9 +577,7 @@ def main():
     subcmd = args.subcommand
 
     if subcmd == "add":
-        from cli.commands.add import add_receptor, add_ligand, add_traj, add_fasta
-
-        if args.add_type in ["structure", "receptor", "complex"]:
+        if args.add_type in ("structure", "receptor", "complex"):
             add_receptor(
                 paths=args.path if isinstance(args.path, list) else [args.path],
                 target=args.target,
@@ -591,13 +608,9 @@ def main():
                 clean_xtc=args.clean_xtc,
                 ref_pdb=args.ref_pdb,
             )
-    elif subcmd in ["tree", "ls"]:
-        from cli.commands.tree import print_tree
-
+    elif subcmd in ("tree", "ls"):
         print_tree(batch=args.batch, substance=args.substance)
     elif subcmd == "rm":
-        from cli.commands.rm import remove_entity, remove_library_substances
-
         if args.library:
             remove_library_substances()
         elif args.target:
@@ -609,12 +622,8 @@ def main():
             )
             sys.exit(1)
     elif subcmd == "init":
-        from cli.commands.project import run_init
-
         run_init(directory=args.directory, name=args.name, force=args.force)
     elif subcmd == "heal":
-        from cli.commands.heal import run_heal
-
         run_heal(
             target=args.target,
             urgent=args.urgent,
@@ -622,20 +631,12 @@ def main():
             resume=not args.no_resume,
         )
     elif subcmd == "md-init":
-        from cli.commands.project import run_md_init
-
         run_md_init()
     elif subcmd == "status":
-        from cli.commands.project import run_status
-
         run_status()
     elif subcmd == "clean":
-        from cli.commands.project import run_clean
-
         run_clean()
-    elif subcmd in ["prep", "prepare"]:
-        from cli.commands.prep import run_prep
-
+    elif subcmd in ("prep", "prepare"):
         run_prep(
             target=args.target,
             frames=(
@@ -647,9 +648,7 @@ def main():
             local=args.local,
             resume=not args.no_resume,
         )
-    elif subcmd in ["dock", "screen"]:
-        from cli.commands.dock import run_dock
-
+    elif subcmd in ("dock", "screen"):
         run_dock(
             target=args.target,
             frame_names=(
@@ -673,8 +672,6 @@ def main():
             resume=not args.no_resume,
         )
     elif subcmd == "redock":
-        from cli.commands.dock import run_redock
-
         run_redock(
             target=args.target,
             frame_names=(
@@ -688,8 +685,6 @@ def main():
             resume=not args.no_resume,
         )
     elif subcmd == "rescore":
-        from cli.commands.rescore import run_rescore
-
         run_rescore(
             use_whitelist=args.use_whitelist,
             urgent=args.urgent,
@@ -697,16 +692,12 @@ def main():
             resume=not args.no_resume,
         )
     elif subcmd == "select-hits":
-        from cli.commands.select_hits import run_select_hits
-
         run_select_hits(
             poses_name=args.poses,
             top_n=args.top,
             system_prefix=args.system_prefix,
         )
     elif subcmd == "md-setup":
-        from cli.commands.md_setup import run_md_setup
-
         run_md_setup(
             systems=(
                 [s.strip() for s in args.systems.split(",") if s.strip()]
@@ -720,9 +711,7 @@ def main():
             local=args.local,
             resume=not args.no_resume,
         )
-    elif subcmd in ["dynamics", "md", "md-run"]:
-        from cli.commands.dynamics import run_dynamics
-
+    elif subcmd in ("dynamics", "md", "md-run"):
         run_dynamics(
             systems=(
                 [s.strip() for s in args.systems.split(",") if s.strip()]
@@ -735,8 +724,6 @@ def main():
             resume=not args.no_resume,
         )
     elif subcmd == "md-analyze":
-        from cli.commands.traj import run_md_analyze
-
         run_md_analyze(
             traj=args.traj,
             tpr=args.tpr,
@@ -748,8 +735,6 @@ def main():
             clean_scratch=args.clean_scratch,
         )
     elif subcmd == "traj-flag":
-        from cli.commands.traj import run_flag_traj
-
         run_flag_traj(
             trajectory=args.trajectory,
             status=args.status,
@@ -757,8 +742,6 @@ def main():
             enable=args.enable,
         )
     elif subcmd == "traj-clean":
-        from cli.commands.traj import run_clean_traj
-
         run_clean_traj(
             systems=(
                 [s.strip() for s in args.systems.split(",") if s.strip()]
@@ -776,8 +759,6 @@ def main():
             resume=not args.no_resume,
         )
     elif subcmd == "traj-mmpbsa":
-        from cli.commands.traj import run_mmpbsa
-
         run_mmpbsa(
             systems=(
                 [s.strip() for s in args.systems.split(",") if s.strip()]
@@ -795,8 +776,6 @@ def main():
             resume=not args.no_resume,
         )
     elif subcmd == "traj-stratify":
-        from cli.commands.traj import run_stratify
-
         run_stratify(
             system=args.system,
             all_systems=args.all,
@@ -804,8 +783,6 @@ def main():
             temp_k=args.temp_k,
         )
     elif subcmd == "traj-metrics":
-        from cli.commands.traj import run_metrics
-
         run_metrics(
             systems=(
                 [s.strip() for s in args.systems.split(",") if s.strip()]
@@ -823,8 +800,6 @@ def main():
             resume=not args.no_resume,
         )
     elif subcmd == "traj-cluster":
-        from cli.commands.traj import run_cluster
-
         run_cluster(
             systems=(
                 [s.strip() for s in args.systems.split(",") if s.strip()]
@@ -854,8 +829,6 @@ def main():
             resume=not args.no_resume,
         )
     elif subcmd == "traj-extract-medoids":
-        from cli.commands.traj import run_extract_medoids
-
         run_extract_medoids(
             clustering=args.clustering,
             system=args.system,
@@ -864,9 +837,7 @@ def main():
             local=args.local,
             resume=not args.no_resume,
         )
-    elif subcmd in ["watch", "progress", "top"]:
-        from cli.core.monitor import run_monitor
-
+    elif subcmd in ("watch", "progress", "top"):
         run_monitor(port=args.port)
 
 

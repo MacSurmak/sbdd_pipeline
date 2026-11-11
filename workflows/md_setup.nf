@@ -3,29 +3,8 @@
  * Standalone setup routine to parametrize MD topologies
  */
 
-include { SETUP_MD_SYSTEM } from '../subworkflows/setup_md_system'
-
-process PUBLISH_MD_SYSTEM {
-    tag "${meta.id}"
-    publishDir path: { "${params.outdir}/systems/${meta.id}/md_topology" }, mode: 'copy'
-
-    input:
-    tuple val(meta), path(gro), path(top), path(ndx), path(posre), path(dry_prmtop)
-
-    output:
-    tuple val(meta), path("${meta.id}_step3.gro"), path("${meta.id}_topol.top"), path("${meta.id}_index.ndx"), path("posre_*.itp", includeInputs: true), path("${meta.id}_complex_dry.prmtop"), path("${meta.id}_complex_dry.top")
-
-    script:
-    """
-    cp -L "${gro}" "${meta.id}_step3.gro"
-    cp -L "${top}" "${meta.id}_topol.top"
-    cp -L "${ndx}" "${meta.id}_index.ndx"
-    cp -L "${dry_prmtop}" "${meta.id}_complex_dry.prmtop"
-    python3 ${projectDir}/bin/convert_amber_to_gmx.py \\
-        --prmtop "${dry_prmtop}" \\
-        --out_top "${meta.id}_complex_dry.top"
-    """
-}
+include { SETUP_MD_SYSTEM   } from '../subworkflows/setup_md_system'
+include { PUBLISH_MD_SYSTEM } from '../modules/amber/publish_md_system'
 
 workflow MD_SETUP_WF {
     if (!params.md_plan) { error "FATAL: Parameter --md_plan is required for md-setup." }

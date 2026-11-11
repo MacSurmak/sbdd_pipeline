@@ -19,8 +19,6 @@ process APPLY_MEMBRANE {
     schrodinger run ${projectDir}/bin/apply_membrane.py \\
         --input ${prepared_mae} \\
         --info ${membrane_info} \\
-        --output tmp_${meta.id}_prepared_mem.mae
-
-    mv tmp_${meta.id}_prepared_mem.mae ${meta.id}_prepared_mem.mae
+        --output ${meta.id}_prepared_mem.mae
     """
 }

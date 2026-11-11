@@ -80,11 +80,8 @@ workflow PREPARE_RECEPTOR {
         ch_final_complex_mae = PREPWIZARD.out.prepared_mae
     }
 
-    // Create explicit staging JSON file for pose specifications in the task directory
     ch_split_in = ch_final_complex_mae.map { meta, complex_mae ->
-        def spec_json = file("${workDir}/stage_${meta.name}_spec.json")
-        spec_json.text = groovy.json.JsonOutput.toJson(meta.heterogens ?: [])
-        [ meta, complex_mae, spec_json ]
+        [ meta, complex_mae, file(meta.spec_json) ]
     }
 
     SPLIT_PREPARED(ch_split_in)
