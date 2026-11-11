@@ -8,83 +8,89 @@ PDB-lexical atom naming, and strict immunity against standard AMBER force field 
 
 import argparse
 import math
-import sys
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Final, List
+from openff.toolkit import ForceField, Molecule
+from openff.toolkit.utils.nagl_wrapper import NAGLToolkitWrapper
+from openff.toolkit.utils.toolkits import GLOBAL_TOOLKIT_REGISTRY
+from openff.units import unit
+from rdkit import Chem
 
-AMBER_RESERVED_TYPES: Set[str] = {
-    # ff19SB & standard protein / nucleic
-    "C",
-    "CA",
-    "CB",
-    "CC",
-    "CD",
-    "CK",
-    "CM",
-    "CN",
-    "CQ",
-    "CR",
-    "CT",
-    "CV",
-    "CW",
-    "CX",
-    "CY",
-    "CZ",
-    "C*",
-    "1C",
-    "2C",
-    "3C",
-    "H",
-    "H1",
-    "H2",
-    "H3",
-    "H4",
-    "H5",
-    "HA",
-    "HC",
-    "HN",
-    "HO",
-    "HP",
-    "HS",
-    "HW",
-    "HX",
-    "HY",
-    "N",
-    "NA",
-    "NB",
-    "NC",
-    "NT",
-    "NY",
-    "N2",
-    "N3",
-    "N*",
-    "O",
-    "O2",
-    "OH",
-    "OS",
-    "OW",
-    "S",
-    "SH",
-    "P",
-    # Standard Ions & Water
-    "K",
-    "K+",
-    "Na",
-    "NA",
-    "Cl",
-    "CL",
-    "Cl-",
-    "MG",
-    "ZN",
-    "CA",
-    "C0",
-    "MW",
-    "EP",
-    "LP",
-}
+AMBER_RESERVED_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        # ff19SB & standard protein / nucleic
+        "C",
+        "CA",
+        "CB",
+        "CC",
+        "CD",
+        "CK",
+        "CM",
+        "CN",
+        "CQ",
+        "CR",
+        "CT",
+        "CV",
+        "CW",
+        "CX",
+        "CY",
+        "CZ",
+        "C*",
+        "1C",
+        "2C",
+        "3C",
+        "H",
+        "H1",
+        "H2",
+        "H3",
+        "H4",
+        "H5",
+        "HA",
+        "HC",
+        "HN",
+        "HO",
+        "HP",
+        "HS",
+        "HW",
+        "HX",
+        "HY",
+        "N",
+        "NA",
+        "NB",
+        "NC",
+        "NT",
+        "NY",
+        "N2",
+        "N3",
+        "N*",
+        "O",
+        "O2",
+        "OH",
+        "OS",
+        "OW",
+        "S",
+        "SH",
+        "P",
+        # Standard Ions & Water
+        "K",
+        "K+",
+        "Na",
+        "NA",
+        "Cl",
+        "CL",
+        "Cl-",
+        "MG",
+        "ZN",
+        "CA",
+        "C0",
+        "MW",
+        "EP",
+        "LP",
+    }
+)
 
-SAFE_PREFIXES = "1234567890JQXUWYG"
-ALPHANUMERIC = "0123456789abcdefghijklmnopqrstuvwxyz"
+SAFE_PREFIXES: Final[str] = "1234567890JQXUWYG"
+ALPHANUMERIC: Final[str] = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
 def allocate_atom_types(n_atoms: int, start_prefix: str) -> List[str]:
@@ -151,7 +157,7 @@ def load_external_crg_charges(charges_path: Path, expected_atoms: int) -> List[f
     return charges
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Translate OpenFF Sage force field to AMBER mol2 + frcmod"
     )
@@ -175,12 +181,6 @@ def main():
     parser.add_argument("--out_mol2", required=True, help="Output mol2 path")
     parser.add_argument("--out_frcmod", required=True, help="Output frcmod path")
     args = parser.parse_args()
-
-    from rdkit import Chem
-    from openff.toolkit import ForceField, Molecule
-    from openff.toolkit.utils.nagl_wrapper import NAGLToolkitWrapper
-    from openff.toolkit.utils.toolkits import GLOBAL_TOOLKIT_REGISTRY
-    from openff.units import unit
 
     sdf_path = Path(args.sdf).resolve()
     if not sdf_path.exists() or sdf_path.stat().st_size == 0:
@@ -308,18 +308,22 @@ def main():
 
     # 8. Proper Dihedrals: Mathematical symmetric tie-breaking canonicalization
     tors_coll = interchange.collections["ProperTorsions"]
-    dihe_params = {}
+    dihe_params: dict[tuple[str, str, str, str], list[tuple[int, float, float, int]]] = {}
     for top_key, pot_key in tors_coll.key_map.items():
         i, j, k, l = top_key.atom_indices
         pot = tors_coll.potentials[pot_key]
         k_val = float(pot.parameters["k"].m_as("kilocalorie / mole"))
         period = int(pot.parameters["periodicity"])
         phase = float(pot.parameters["phase"].m_as("degree"))
-        idivf = int(pot.parameters.get("idivf", 1))
+        idivf = (
+            int(pot.parameters["idivf"]) if "idivf" in pot.parameters else 1
+        )
 
         t1, t2, t3, t4 = atom_types[i], atom_types[j], atom_types[k], atom_types[l]
         d_key = min((t1, t2, t3, t4), (t4, t3, t2, t1))
-        dihe_params.setdefault(d_key, []).append((idivf, k_val, phase, period))
+        if d_key not in dihe_params:
+            dihe_params[d_key] = []
+        dihe_params[d_key].append((idivf, k_val, phase, period))
 
     # 9. Improper Dihedrals: Central trivalent hub aligned to position 3 with AMBER energy scaling
     impr_params = {}
@@ -384,8 +388,9 @@ def main():
         for b_idx, bond in enumerate(mol.bonds, 1):
             i = bond.atom1_index + 1
             j = bond.atom2_index + 1
+            raw_order = bond.bond_order if bond.bond_order else 1
             b_order = (
-                "ar" if bond.is_aromatic else str(int(round(bond.bond_order or 1)))
+                "ar" if bond.is_aromatic else str(int(round(raw_order)))
             )
             f.write(f"{b_idx:>6d} {i:>5d} {j:>5d} {b_order:>4s}\n")
 

@@ -7,16 +7,24 @@ Strict Fail-Fast error trapping.
 """
 
 import argparse
+import os
+from pathlib import Path
 import subprocess
 import sys
-from pathlib import Path
 from rdkit import Chem
 
 
-def run_cmd(cmd: list[str], desc: str = "Command"):
+def run_cmd(cmd: list[str], desc: str) -> None:
     """Executes an external command with strict Fail-Fast verification."""
     print(f"[{desc}] Exec: {' '.join(cmd)}", flush=True)
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        timeout=3600,
+        check=False,
+    )
     if res.returncode != 0:
         print(
             f"FATAL: {desc} failed with exit code {res.returncode}!\n"
@@ -28,7 +36,7 @@ def run_cmd(cmd: list[str], desc: str = "Command"):
         sys.exit(res.returncode)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Build GAFF2 topology from reference SDF and external atomic charges"
     )

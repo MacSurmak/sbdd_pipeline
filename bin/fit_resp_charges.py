@@ -6,7 +6,6 @@ across graph automorphisms via RDKit, and guarantees exact net charge conservati
 """
 
 import argparse
-import sys
 from pathlib import Path
 from rdkit import Chem
 
@@ -95,7 +94,7 @@ def symmetrize_charges(
     return final_charges
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Fit and symmetrize atomic ESP charges"
     )

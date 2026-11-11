@@ -7,18 +7,25 @@ Strict Fail-Fast on unconverged SCF or abnormal termination.
 """
 
 import argparse
+import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
-import sys
-from pathlib import Path
 from rdkit import Chem
 
 
-def setup_orca_environment(nprocs: int) -> dict:
+def setup_orca_environment(nprocs: int) -> dict[str, str]:
     """Prepares execution environment for OpenMPI/PRRTE under Slurm cgroups."""
     env = os.environ.copy()
-    cpus_per_task = env.get("SLURM_CPUS_PER_TASK", str(nprocs))
+    cpus_per_task = (
+        env["SLURM_CPUS_PER_TASK"]
+        if (
+            "SLURM_CPUS_PER_TASK" in env
+            and env["SLURM_CPUS_PER_TASK"].strip()
+        )
+        else str(nprocs)
+    )
     env["SLURM_TASKS_PER_NODE"] = str(cpus_per_task)
     env["SLURM_NTASKS"] = str(cpus_per_task)
     env["SLURM_NPROCS"] = str(cpus_per_task)
@@ -30,44 +37,40 @@ def setup_orca_environment(nprocs: int) -> dict:
     return env
 
 
-def run_orca(inp_file: Path, out_file: Path, nprocs: int):
-    """Executes ORCA binary with real-time stdout streaming and file logging."""
-    orca_bin = shutil.which("orca") or "/opt/containers/bin/orca"
+def run_orca(inp_file: Path, out_file: Path, nprocs: int) -> None:
+    """Executes ORCA binary with strict process isolation and normal termination verification."""
+    which_orca = shutil.which("orca")
+    orca_bin = which_orca if which_orca is not None else "/opt/containers/bin/orca"
     env = setup_orca_environment(nprocs)
 
     print(
-        f"Exec: {orca_bin} {inp_file.name} (live streaming to .command.log)",
+        f"Exec: {orca_bin} {inp_file.name}",
         flush=True,
     )
     with open(out_file, "w", encoding="utf-8") as out_f:
-        proc = subprocess.Popen(
+        res = subprocess.run(
             [orca_bin, inp_file.name],
-            stdout=subprocess.PIPE,
+            stdout=out_f,
             stderr=subprocess.STDOUT,
             text=True,
-            bufsize=1,
             env=env,
+            timeout=86400,
+            check=False,
         )
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            out_f.write(line)
-            out_f.flush()
-        proc.wait()
 
     if not out_file.exists() or out_file.stat().st_size == 0:
         raise RuntimeError(f"FATAL: ORCA failed to produce output log: {out_file}")
 
     log_content = out_file.read_text(encoding="utf-8", errors="ignore")
-    if proc.returncode != 0 or "ORCA TERMINATED NORMALLY" not in log_content:
+    if res.returncode != 0 or "ORCA TERMINATED NORMALLY" not in log_content:
         tail_lines = "\n".join(log_content.splitlines()[-40:])
         raise RuntimeError(
-            f"FATAL: ORCA terminated abnormally with exit code {proc.returncode}!\n"
+            f"FATAL: ORCA terminated abnormally with exit code {res.returncode}!\n"
             f"--- TAIL OF {out_file.name} ---\n{tail_lines}"
         )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="ORCA Atomic Geometry Optimizer via Archetype Template"
     )
@@ -104,8 +107,6 @@ def main():
         raise FileNotFoundError(
             f"FATAL: ORCA template file does not exist or is empty: {tmpl_path}"
         )
-
-    import json
 
     mult_val = args.mult
     if mult_val is None:

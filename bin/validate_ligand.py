@@ -8,12 +8,11 @@ Strict Fail-Fast: rejects degenerate coordinates, unphysical bonds, and missing 
 import argparse
 import json
 import math
-import sys
 from pathlib import Path
 from rdkit import Chem
 
 
-def validate_geometry(mol: Chem.Mol, mol_id: str, source_path: Path):
+def validate_geometry(mol: Chem.Mol, mol_id: str, source_path: Path) -> None:
     """Enforces physical sanity checks on 3D coordinates."""
     has_hydrogens = any(a.GetAtomicNum() == 1 for a in mol.GetAtoms())
     if not has_hydrogens:
@@ -56,7 +55,7 @@ def calculate_spin_multiplicity(mol: Chem.Mol, formal_charge: int) -> int:
     return 2 if (total_electrons % 2 != 0) else 1
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Validate molecular 3D geometry and determine spin multiplicity"
     )
