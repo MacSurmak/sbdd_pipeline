@@ -4,12 +4,13 @@ bin/convert_amber_to_gmx.py
 Converts Amber PRMTOP and INPCRD files to GROMACS topology and GRO file using ParmEd.
 """
 import argparse
-import sys
-import re
 from pathlib import Path
+import sys
+import parmed as pmd
+from parmed.tools import HMassRepartition
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description="Convert Amber Topology to GROMACS via ParmEd"
     )
@@ -31,15 +32,6 @@ def main():
         help="Target hydrogen mass in Da for HMR",
     )
     args = parser.parse_args()
-
-    try:
-        import parmed as pmd
-    except ImportError:
-        print(
-            "Error: ParmEd is not installed in the current environment.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
 
     if args.inpcrd:
         print(f"Loading {args.prmtop} and {args.inpcrd}...")
@@ -92,7 +84,6 @@ def main():
                     file=sys.stderr,
                 )
                 sys.exit(1)
-            from parmed.tools import HMassRepartition
 
             print(
                 f"Applying Hydrogen Mass Repartitioning (HMR = {args.hmr_mass:.3f} Da, dowater=False)..."

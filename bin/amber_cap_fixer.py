@@ -8,72 +8,61 @@ STRICTLY prevents chain fragmentation: NEVER writes TER cards between consecutiv
 
 import argparse
 import math
-import sys
 from pathlib import Path
+from typing import Final
+import parmed as pmd
 
 
-STANDARD_PROTEIN_RESIDUES = {
-    "ALA",
-    "ARG",
-    "ASN",
-    "ASP",
-    "CYS",
-    "CYX",
-    "GLN",
-    "GLU",
-    "GLY",
-    "HIS",
-    "HID",
-    "HIE",
-    "HIP",
-    "ILE",
-    "LEU",
-    "LYS",
-    "LYN",
-    "MET",
-    "PHE",
-    "PRO",
-    "SER",
-    "THR",
-    "TRP",
-    "TYR",
-    "VAL",
-    "ASH",
-    "GLH",
-    "ACE",
-    "NME",
-    "NMA",
-}
+STANDARD_PROTEIN_RESIDUES: Final[frozenset[str]] = frozenset(
+    {
+        "ALA",
+        "ARG",
+        "ASN",
+        "ASP",
+        "CYS",
+        "CYX",
+        "GLN",
+        "GLU",
+        "GLY",
+        "HIS",
+        "HID",
+        "HIE",
+        "HIP",
+        "ILE",
+        "LEU",
+        "LYS",
+        "LYN",
+        "MET",
+        "PHE",
+        "PRO",
+        "SER",
+        "THR",
+        "TRP",
+        "TYR",
+        "VAL",
+        "ASH",
+        "GLH",
+        "ACE",
+        "NME",
+        "NMA",
+    }
+)
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Standardize PDB for AMBER without chain fragmentation"
-    )
-    parser.add_argument("input_pdb", help="Input PDB file")
-    parser.add_argument("output_pdb", help="Output clean PDB file")
-    parser.add_argument(
-        "--bonds_out", default=None, help="Output tLEaP bond commands file"
-    )
-    parser.add_argument(
-        "--ss_cutoff", type=float, required=True, help="Distance cutoff for SS bonds"
-    )
-    parser.add_argument(
-        "--water_names",
-        required=True,
-        help="Comma-separated water residue names to strip",
-    )
-    args = parser.parse_args()
-
-    try:
-        import parmed as pmd
-    except ImportError:
-        print("FATAL: ParmEd is required in current environment.", file=sys.stderr)
-        sys.exit(1)
-
-    # Sanitize legacy/obsolete PDB segids (columns 73-76) that cause ParmEd to split residues
-    # when Maestro outputs heavy atoms with segid and added hydrogens with blank segid
-    input_path = Path(args.input_pdb)
+def standardize_pdb_for_amber(
+    input_pdb: Path,
+    output_pdb: Path,
+    bonds_out: Path | None,
+    ss_cutoff: float,
+    water_names: str,
+) -> None:
+    """
+    Standardizes a PDB structure for AMBER/tLEaP in-memory via ParmEd:
+    strips crystallographic water, assigns monotonic 1..N residue numbering,
+    detects disulfide bridges, translates protonation states and terminal caps,
+    and saves a clean PDB without chain fragmentation.
+    """
+    input_path = input_pdb.resolve()
     raw_lines = input_path.read_text(encoding="utf-8", errors="ignore").splitlines(
         keepends=True
     )
@@ -98,11 +87,11 @@ def main():
         finally:
             temp_pdb.unlink(missing_ok=True)
     else:
-        struct = pmd.load_file(args.input_pdb)
+        struct = pmd.load_file(str(input_path))
 
     # 1. Strip crystallographic solvent if requested via configuration SSOT
     water_residues = [
-        w.strip().upper() for w in args.water_names.split(",") if w.strip()
+        w.strip().upper() for w in water_names.split(",") if w.strip()
     ]
     if water_residues:
         present_water = {r.name.strip().upper() for r in struct.residues} & set(
@@ -119,7 +108,7 @@ def main():
 
     # 3. Detect Disulfide Bridges geometrically via ParmEd atom positions
     cys_residues = [r for r in struct.residues if r.name in ("CYS", "CYX")]
-    bonds = []
+    bonds: list[str] = []
     cyx_residues = set()
 
     for i, r1 in enumerate(cys_residues):
@@ -133,13 +122,13 @@ def main():
             dist = math.sqrt(
                 (sg1.xx - sg2.xx) ** 2 + (sg1.xy - sg2.xy) ** 2 + (sg1.xz - sg2.xz) ** 2
             )
-            if dist < args.ss_cutoff:
+            if dist < ss_cutoff:
                 cyx_residues.add(r1)
                 cyx_residues.add(r2)
                 bonds.append(f"bond complex.{r1.number}.SG complex.{r2.number}.SG")
 
-    if args.bonds_out:
-        with open(args.bonds_out, "w") as fb:
+    if bonds_out is not None:
+        with open(bonds_out, "w", encoding="utf-8") as fb:
             for b in bonds:
                 fb.write(f"{b}\n")
 
@@ -294,7 +283,36 @@ def main():
         struct.strip("@" + ",".join(strip_indices))
 
     # 5. Export clean PDB with strict chain and TER continuity via ParmEd C-engine
-    struct.save(args.output_pdb, overwrite=True)
+    struct.save(str(output_pdb), overwrite=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Standardize PDB for AMBER without chain fragmentation"
+    )
+    parser.add_argument("input_pdb", help="Input PDB file")
+    parser.add_argument("output_pdb", help="Output clean PDB file")
+    parser.add_argument(
+        "--bonds_out", default=None, help="Output tLEaP bond commands file"
+    )
+    parser.add_argument(
+        "--ss_cutoff", type=float, required=True, help="Distance cutoff for SS bonds"
+    )
+    parser.add_argument(
+        "--water_names",
+        required=True,
+        help="Comma-separated water residue names to strip",
+    )
+    args = parser.parse_args()
+
+    bonds_path = Path(args.bonds_out) if args.bonds_out else None
+    standardize_pdb_for_amber(
+        input_pdb=Path(args.input_pdb),
+        output_pdb=Path(args.output_pdb),
+        bonds_out=bonds_path,
+        ss_cutoff=float(args.ss_cutoff),
+        water_names=str(args.water_names),
+    )
 
 
 if __name__ == "__main__":

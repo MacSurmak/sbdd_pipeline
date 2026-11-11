@@ -1,13 +1,29 @@
 #!/usr/bin/env python3
 import argparse
-import sys
-import subprocess
+import os
 from pathlib import Path
+import subprocess
+import sys
+from typing import Final
+from rdkit import Chem
+
+SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from amber_cap_fixer import standardize_pdb_for_amber
+
+WATER_MOLARITY: Final[float] = 55.5084
 
 
-def run_cmd(cmd):
+def run_cmd(cmd: list[str]) -> None:
     print(f"Exec: {' '.join(cmd)}")
-    res = subprocess.run(cmd, check=False)
+    res = subprocess.run(
+        cmd,
+        env=os.environ.copy(),
+        timeout=7200,
+        check=False,
+    )
     if res.returncode != 0:
         print(f"FATAL: Command failed: {' '.join(cmd)}", file=sys.stderr)
         sys.exit(res.returncode)
@@ -96,9 +112,7 @@ def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
     return "addAtomTypes {\n" + "\n".join(entries) + "\n}\n"
 
 
-def cmd_antechamber(args):
-    from rdkit import Chem
-
+def cmd_antechamber(args: argparse.Namespace) -> None:
     res_name = args.res_name.strip().upper()[:4]
     if len(res_name) < 3:
         res_name = f"{res_name:<3s}"
@@ -116,8 +130,10 @@ def cmd_antechamber(args):
         writer.write(mol)
 
     out_mol2 = f"{args.mol_id}_gaff2.mol2"
-    scfconv = getattr(args, "scfconv", None) or "1.d-10"
-    grms_tol = getattr(args, "grms_tol", None) or "0.0005"
+    scfconv = str(args.scfconv).strip()
+    grms_tol = str(args.grms_tol).strip()
+    if not scfconv or not grms_tol:
+        raise ValueError("FATAL: --scfconv and --grms_tol must be non-empty!")
     run_cmd(
         [
             "antechamber",
@@ -156,22 +172,14 @@ def cmd_antechamber(args):
     )
 
 
-def cmd_tleap_dry(args):
+def cmd_tleap_dry(args: argparse.Namespace) -> None:
     """Generates pristine, un-solvated AMBER topology of the complex strictly for MM-PBSA."""
-    subprocess.run(
-        [
-            sys.executable,
-            f"{Path(__file__).parent}/amber_cap_fixer.py",
-            args.complex_pdb,
-            "complex_clean.pdb",
-            "--bonds_out",
-            "apply_bonds.in",
-            "--ss_cutoff",
-            str(args.ss_cutoff),
-            "--water_names",
-            "WAT,HOH,SOL,TIP3,OPC",
-        ],
-        check=True,
+    standardize_pdb_for_amber(
+        input_pdb=Path(args.complex_pdb).resolve(),
+        output_pdb=Path("complex_clean.pdb"),
+        bonds_out=Path("apply_bonds.in"),
+        ss_cutoff=float(args.ss_cutoff),
+        water_names="WAT,HOH,SOL,TIP3,OPC",
     )
 
     atom_types_block = build_tleap_atom_types_block(args.mol2s)
@@ -200,24 +208,16 @@ def cmd_tleap_dry(args):
     run_cmd(["tleap", "-f", "tleap_dry.in"])
 
 
-def cmd_tleap(args):
+def cmd_tleap(args: argparse.Namespace) -> None:
     # For membrane systems, packmol-memgen has already solvated the bilayer with explicit water;
-    # never strip packmol water in amber_cap_fixer!
-    effective_water_strip = "" if args.membrane else args.water_names
-    subprocess.run(
-        [
-            sys.executable,
-            f"{Path(__file__).parent}/amber_cap_fixer.py",
-            args.complex_pdb,
-            "complex_clean.pdb",
-            "--bonds_out",
-            "apply_bonds.in",
-            "--ss_cutoff",
-            str(args.ss_cutoff),
-            "--water_names",
-            effective_water_strip,
-        ],
-        check=True,
+    # never strip packmol water in standardize_pdb_for_amber!
+    effective_water_strip = "" if args.membrane else str(args.water_names)
+    standardize_pdb_for_amber(
+        input_pdb=Path(args.complex_pdb).resolve(),
+        output_pdb=Path("complex_clean.pdb"),
+        bonds_out=Path("apply_bonds.in"),
+        ss_cutoff=float(args.ss_cutoff),
+        water_names=effective_water_strip,
     )
 
     box = args.water_box
@@ -258,7 +258,7 @@ def cmd_tleap(args):
 
     # 2. Compute exact physiological salt ion pairs from real water count
     salt_pairs = 0
-    salt_conc = float(args.salt_conc) if getattr(args, "salt_conc", None) else 0.0
+    salt_conc = float(args.salt_conc) if args.salt_conc is not None else 0.0
     if not args.membrane and salt_conc > 0.0 and Path("complex_solv.pdb").exists():
         water_residues = {
             w.strip().upper() for w in args.water_names.split(",") if w.strip()
@@ -272,7 +272,6 @@ def cmd_tleap(args):
                 if r_name in water_residues and r_seq != current_res_key:
                     current_res_key = r_seq
                     wat_count += 1
-        WATER_MOLARITY = 55.5084  # Standard water molarity (mol/L) at 298.15 K
         if wat_count == 0:
             raise ValueError(
                 "FATAL: Solvation failed! Real water count in complex_solv.pdb is zero."
@@ -317,7 +316,7 @@ def cmd_tleap(args):
     run_cmd(["tleap", "-f", "tleap.in"])
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
