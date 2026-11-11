@@ -4,40 +4,48 @@ Description: Clean 3NF CLI handlers for importing targets, structural frames, li
 Enforces InChIKey deduplication, atomic poses, and multi-model frame transparent splitting.
 """
 
+import os
 from pathlib import Path
-import sys
 import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Final
+from Bio import Align
+from Bio.PDB import MMCIFParser, PDBIO, PDBParser, is_aa
+from Bio.PDB.Atom import Atom
+from Bio.PDB.Chain import Chain
+from Bio.PDB.Model import Model
+from Bio.PDB.Polypeptide import protein_letters_3to1
+from Bio.PDB.Residue import Residue
+from Bio.PDB.Structure import Structure
+from rdkit import Chem
 from rich.console import Console
-from cli.core.db import (
-    init_db,
-    Target,
-    ReceptorFrame,
-    Substance,
-    SubstanceState,
-    Pose,
-    System,
-    Trajectory,
-)
+from sqlalchemy.orm import Session
 from cli.core.chem import (
     _format_stereo_tag,
     get_microstate_identity,
-    get_mol_identity,
+)
+from cli.core.db import (
+    Pose,
+    ReceptorFrame,
+    Substance,
+    SubstanceState,
+    System,
+    Target,
+    Trajectory,
+    get_session,
 )
 
-console = Console()
-
-
-import math
+console: Final[Console] = Console()
 
 
 def _detect_gaps(struct_path: Path) -> bool:
     """Rigorous gap detection supporting both PDB and mmCIF via Bio.PDB. Strictly forbids silent fallbacks."""
-    from Bio.PDB import PDBParser, MMCIFParser, is_aa
-
     suffix = struct_path.suffix.lower()
     parser = (
         MMCIFParser(QUIET=True)
-        if suffix in [".cif", ".mmcif"]
+        if suffix in (".cif", ".mmcif")
         else PDBParser(QUIET=True)
     )
     st = parser.get_structure("struct", str(struct_path))
@@ -60,40 +68,42 @@ def _detect_gaps(struct_path: Path) -> bool:
     return False
 
 
-STANDARD_PROTEIN_RESIDUES = {
-    "ALA",
-    "ARG",
-    "ASN",
-    "ASP",
-    "CYS",
-    "CYX",
-    "GLN",
-    "GLU",
-    "GLY",
-    "HIS",
-    "HID",
-    "HIE",
-    "HIP",
-    "ILE",
-    "LEU",
-    "LYS",
-    "LYN",
-    "MET",
-    "PHE",
-    "PRO",
-    "SER",
-    "THR",
-    "TRP",
-    "TYR",
-    "VAL",
-    "ASH",
-    "GLH",
-    "ACE",
-    "NME",
-    "NMA",
-    "MSE",
-    "CSE",
-}
+STANDARD_PROTEIN_RESIDUES: Final[frozenset[str]] = frozenset(
+    {
+        "ALA",
+        "ARG",
+        "ASN",
+        "ASP",
+        "CYS",
+        "CYX",
+        "GLN",
+        "GLU",
+        "GLY",
+        "HIS",
+        "HID",
+        "HIE",
+        "HIP",
+        "ILE",
+        "LEU",
+        "LYS",
+        "LYN",
+        "MET",
+        "PHE",
+        "PRO",
+        "SER",
+        "THR",
+        "TRP",
+        "TYR",
+        "VAL",
+        "ASH",
+        "GLH",
+        "ACE",
+        "NME",
+        "NMA",
+        "MSE",
+        "CSE",
+    }
+)
 
 
 class CleanStructureSelect:
@@ -104,8 +114,8 @@ class CleanStructureSelect:
         allowed_ligand: str | None,
         allowed_cofactors: list[str],
         allowed_ions: list[str],
-    ):
-        self.allowed_resnames = set()
+    ) -> None:
+        self.allowed_resnames: set[str] = set()
         if allowed_ligand:
             self.allowed_resnames.add(allowed_ligand.strip().upper())
         for c in allowed_cofactors:
@@ -113,18 +123,16 @@ class CleanStructureSelect:
         for i in allowed_ions:
             self.allowed_resnames.add(i.strip().upper())
 
-    def accept_model(self, model):
+    def accept_model(self, _model: Model) -> int:
         return 1
 
-    def accept_chain(self, chain):
+    def accept_chain(self, _chain: Chain) -> int:
         return 1
 
-    def accept_atom(self, atom):
+    def accept_atom(self, _atom: Atom) -> int:
         return 1
 
-    def accept_residue(self, res):
-        from Bio.PDB import is_aa
-
+    def accept_residue(self, res: Residue) -> int:
         r_name = res.get_resname().strip().upper()
         if r_name in STANDARD_PROTEIN_RESIDUES or (
             is_aa(res) and res.get_id()[0] == " "
@@ -148,8 +156,6 @@ def _sanitize_and_split_models(
     requested ligand, cofactors, and ions, and produces sanitized complex frames in dedicated
     frame subdirectories: targets/<target>/frames/<frame>/<frame>_raw.pdb.
     """
-    from Bio.PDB import PDBParser, MMCIFParser, PDBIO
-
     suffix = struct_path.suffix.lower()
     if suffix in [".cif", ".mmcif"]:
         parser = MMCIFParser(QUIET=True)
@@ -225,14 +231,16 @@ def _sanitize_and_split_models(
 
 def _extract_ligand_atoms(rec_path: Path, lig_resname: str, out_sdf: Path) -> None:
     """
-    Extracts ligand residue from PDB, CIF, MMCIF or MAE into a standalone SDF.
-    Perceives bond orders and aromaticity chemically via Schrodinger assignbondorders
-    so that identical molecules produce the exact same topological InChIKey.
+    =====================================================================================
+    ARCHITECTURAL BOUNDARY: CROSS-RUNTIME ISOLATION CONTRACT
+    =====================================================================================
+    Raw PDB/mmCIF coordinate files lack explicit bond order and formal charge records
+    for heterogens. To guarantee topological InChIKey invariance via Chemical Component
+    Dictionary (CCD) perception (`assignbondorders`), this function crosses the boundary
+    from system Conda into the isolated Schrodinger Apptainer runtime by invoking the
+    single-action atomic worker `bin/utils/extract_ligand_bonds.py` via `/opt/containers/bin/schrodinger`.
+    =====================================================================================
     """
-    import os
-    import subprocess
-    import shutil
-
     lig_clean = lig_resname.strip().upper()
     out_sdf.parent.mkdir(parents=True, exist_ok=True)
 
@@ -268,7 +276,14 @@ def _extract_ligand_atoms(rec_path: Path, lig_resname: str, out_sdf: Path) -> No
         lig_clean,
         str(out_sdf.resolve()),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        timeout=600,
+        check=False,
+    )
 
     if res.returncode == 2:
         raise ValueError(
@@ -285,21 +300,20 @@ def _extract_ligand_atoms(rec_path: Path, lig_resname: str, out_sdf: Path) -> No
         )
 
 
-from Bio.PDB.Polypeptide import protein_letters_3to1
-
-
-def _extract_resolved_sequences_by_chain(st) -> dict[str, str]:
+def _extract_resolved_sequences_by_chain(st: Structure) -> dict[str, str]:
     """Extracts 1-letter amino acid sequences from resolved protein chains in structure."""
-    from Bio.PDB import is_aa
-
-    chain_seqs = {}
+    chain_seqs: dict[str, str] = {}
     for model in st:
         for chain in model:
-            letters = []
+            letters: list[str] = []
             for res in chain:
                 if is_aa(res) and "CA" in res:
                     rname = res.get_resname().strip().upper()
-                    letters.append(protein_letters_3to1.get(rname, "X"))
+                    letters.append(
+                        protein_letters_3to1[rname]
+                        if rname in protein_letters_3to1
+                        else "X"
+                    )
             if letters:
                 chain_seqs[chain.id] = "".join(letters)
         break  # Use first model for primary sequence definition
@@ -316,8 +330,6 @@ def _align_and_clamp_sequence(struct_seq: str, full_fasta_seq: str) -> str:
     Performs pairwise alignment to map an isolated construct (e.g. residues 600-800)
     against full-length gene FASTA and clamps target sequence to construct boundaries.
     """
-    from Bio import Align
-
     aligner = Align.PairwiseAligner()
     aligner.mode = "global"
     aligner.match_score = 2
@@ -341,7 +353,7 @@ def _align_and_clamp_sequence(struct_seq: str, full_fasta_seq: str) -> str:
 
 
 def _resolve_target_sequence(
-    target_name: str, struct_path: Path, fasta_arg: str | None, has_gaps: bool
+    _target_name: str, struct_path: Path, fasta_arg: str | None, has_gaps: bool
 ) -> str | None:
     """
     Deterministically resolves reference sequence without blocking interactive prompts.
@@ -349,8 +361,6 @@ def _resolve_target_sequence(
     - If gaps exist and FASTA provided: aligns and clamps reference construct sequence.
     - If gaps exist and NO FASTA: logs warning and sets sequence to None (awaiting sbdd heal).
     """
-    from Bio.PDB import PDBParser, MMCIFParser
-
     suffix = struct_path.suffix.lower()
     parser = (
         MMCIFParser(QUIET=True)
@@ -426,18 +436,18 @@ def _resolve_target_sequence(
 
 def add_receptor(
     paths: list[str],
-    target: str | None = None,
-    name: str | None = None,
-    cofactors: list[str] | None = None,
-    ions: list[str] | None = None,
-    ligand: str | None = None,
-    fasta: str | None = None,
+    target: str | None,
+    name: str | None,
+    cofactors: list[str] | None,
+    ions: list[str] | None,
+    ligand: str | None,
+    fasta: str | None,
 ) -> None:
     """
     Imports macromolecular structure(s) (PDB/CIF) into a Target with mandatory reference sequence.
     Enforces 100% APO protein frames and extracts explicit heterogens into atomic 3D poses.
     """
-    session = init_db()
+    session = get_session()
     cwd = Path.cwd()
     target_cli_name = target
 
@@ -455,8 +465,10 @@ def add_receptor(
         target_obj = session.query(Target).filter_by(name=target_name).first()
 
         base_name = name if (len(struct_paths) == 1 and name) else struct_path.stem
-        safe_cofactors = [c.strip().upper() for c in (cofactors or [])]
-        safe_ions = [i.strip().upper() for i in (ions or [])]
+        safe_cofactors = (
+            [c.strip().upper() for c in cofactors] if cofactors is not None else []
+        )
+        safe_ions = [i.strip().upper() for i in ions] if ions is not None else []
         lig_code = ligand.strip().upper() if ligand else None
         source_type = "crystal"
 
@@ -545,15 +557,11 @@ def add_receptor(
                 )
 
             # Enumerate all physical residue instances matching resname in complex_file
-            from Bio.PDB import PDBParser as _BioPDBParser
-
-            _st_parsed = _BioPDBParser(QUIET=True).get_structure(
+            _st_parsed = PDBParser(QUIET=True).get_structure(
                 "frame", str(complex_file)
             )
 
             def _process_heterogen_instances(resname: str, sub_type: str) -> list[Pose]:
-                import tempfile
-
                 clean_res_name = resname.strip().upper()
                 matching_instances = []
                 for _chain in _st_parsed[0]:
@@ -604,7 +612,7 @@ def add_receptor(
                         sub_entity = Substance(
                             inchikey=parent_inchikey,
                             smiles=parent_smiles,
-                            name=mol_name or clean_res_name,
+                            name=mol_name if mol_name else clean_res_name,
                             res_name=clean_res_name,
                             substance_type=sub_type,
                             state="raw",
@@ -724,9 +732,24 @@ def add_receptor(
     session.close()
 
 
+def _commit_fasta_record(
+    session: Session, target_name: str | None, seq_lines: list[str]
+) -> int:
+    if not target_name or not seq_lines:
+        return 0
+    t = session.query(Target).filter_by(name=target_name).first()
+    if t:
+        t.reference_sequence = "".join(seq_lines).replace(" ", "").upper()
+        return 1
+    console.print(
+        f"[yellow]Warning: Target '{target_name}' not found in DB, skipping sequence.[/yellow]"
+    )
+    return 0
+
+
 def add_fasta(path: str) -> None:
     """Imports FASTA reference sequences for Targets."""
-    session = init_db()
+    session = get_session()
     fasta_path = Path(path).resolve()
 
     if not fasta_path.exists():
@@ -735,33 +758,20 @@ def add_fasta(path: str) -> None:
 
     updated = 0
     with open(fasta_path, "r", encoding="utf-8", errors="ignore") as f:
-        current_target = None
-        seq_lines = []
-
-        def save_current():
-            nonlocal updated
-            if current_target and seq_lines:
-                t = session.query(Target).filter_by(name=current_target).first()
-                if t:
-                    t.reference_sequence = "".join(seq_lines).replace(" ", "").upper()
-                    updated += 1
-                else:
-                    console.print(
-                        f"[yellow]Warning: Target '{current_target}' not found in DB, skipping sequence.[/yellow]"
-                    )
+        current_target: str | None = None
+        seq_lines: list[str] = []
 
         for line in f:
             line = line.strip()
             if not line:
                 continue
             if line.startswith(">"):
-                save_current()
-                # Parse target name from fasta header (e.g. >EGFR_human)
+                updated += _commit_fasta_record(session, current_target, seq_lines)
                 current_target = line[1:].split()[0].strip()
                 seq_lines = []
             else:
                 seq_lines.append(line)
-        save_current()
+        updated += _commit_fasta_record(session, current_target, seq_lines)
 
     session.commit()
     session.close()
@@ -772,30 +782,21 @@ def add_fasta(path: str) -> None:
 
 def add_ligand(
     path: str,
-    name: str | None = None,
-    batch: str | None = None,
-    force: bool = False,
+    name: str | None,
+    batch: str | None,
+    force: bool,
 ) -> None:
     """
     Imports chemical substances (SDF/SMILES) into the Substance table.
     Performs topological deduplication via Standard InChIKey and records provenance batch_id.
     """
-    session = init_db()
+    session = get_session()
     target_path = Path(path).resolve()
     if not target_path.exists():
         console.print(f"[bold red]FATAL: File does not exist: {target_path}[/bold red]")
         sys.exit(1)
 
     effective_batch = batch.strip() if batch and batch.strip() else target_path.stem
-
-    try:
-        from rdkit import Chem
-        from rdkit.Chem.MolStandardize import rdMolStandardize
-    except ImportError:
-        console.print(
-            "[bold red]FATAL: RDKit is required for ligand import.[/bold red]"
-        )
-        sys.exit(1)
 
     suppl = Chem.SDMolSupplier(str(target_path), removeHs=False, sanitize=False)
     raw_mols = []
@@ -870,9 +871,8 @@ def add_ligand(
             # Canonical physical substance storage: substances/<inchikey>/<res>_base.sdf
             sub_dir = cwd / "substances" / parent_inchikey
             sub_dir.mkdir(parents=True, exist_ok=True)
-            clean_res = (
-                "".join(c for c in mol_title if c.isalnum())[:4].upper() or "LIG"
-            )
+            alnum_res = "".join(c for c in mol_title if c.isalnum())[:4].upper()
+            clean_res = alnum_res if alnum_res else "LIG"
             base_sdf = sub_dir / f"{clean_res}_base.sdf"
             if not base_sdf.exists() or force:
                 with Chem.SDWriter(str(base_sdf)) as w:
@@ -910,7 +910,7 @@ def add_ligand(
             imported += 1
             if imported % 500 == 0:
                 session.commit()
-        except Exception as e:
+        except (ValueError, RuntimeError, KeyError, OSError) as e:
             console.print(
                 f"[bold red]FATAL: Substance parsing failed at index {idx}: {e}[/bold red]"
             )
@@ -927,18 +927,18 @@ def add_ligand(
 def add_traj(
     system: str,
     tpr: str,
-    xtc: str | None = None,
-    raw_dir: str | None = None,
-    replicate: int = 1,
-    name: str | None = None,
-    length_ns: float = 0.0,
-    clean_xtc: str | None = None,
-    ref_pdb: str | None = None,
+    xtc: str | None,
+    raw_dir: str | None,
+    replicate: int,
+    name: str | None,
+    length_ns: float,
+    clean_xtc: str | None,
+    ref_pdb: str | None,
 ) -> None:
     """
     Registers an MD simulation replicate linked to a physical System.
     """
-    session = init_db()
+    session = get_session()
 
     sys_obj = session.query(System).filter_by(name=system).first()
     if not sys_obj:
@@ -963,8 +963,8 @@ def add_traj(
         console.print(f"[bold red]FATAL: TPR file not found: {tpr_path}[/bold red]")
         sys.exit(1)
 
-    rep_idx = replicate or 1
-    traj_name = name or f"{sys_obj.name}_rep{rep_idx}"
+    rep_idx = replicate if replicate > 0 else 1
+    traj_name = name if name else f"{sys_obj.name}_rep{rep_idx}"
 
     clean_xtc_path_resolved = str(Path(clean_xtc).resolve()) if clean_xtc else None
     ref_pdb_path_resolved = str(Path(ref_pdb).resolve()) if ref_pdb else None
@@ -985,7 +985,7 @@ def add_traj(
             system_id=sys_obj.id,
             name=traj_name,
             replicate=rep_idx,
-            length_ns=float(length_ns or 0.0),
+            length_ns=float(length_ns) if length_ns else 0.0,
             raw_dir=str(raw_dir_path),
             path_tpr=str(tpr_path),
             path_clean_xtc=clean_xtc_path_resolved,

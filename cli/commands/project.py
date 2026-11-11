@@ -3,23 +3,31 @@ File: cli/commands/project.py
 Description: Project initialization, monitoring, and cleaning utilities.
 """
 
-import sys
-import shutil
-import subprocess
+import os
 from pathlib import Path
+import random
+import shutil
+import string
+import subprocess
+import sys
+from typing import Final
 from rich.console import Console
-from cli.core.config_loader import load_project_configs
-from cli.core.runner import clean_shared_scratch, FRAMEWORK_DIR
+from cli.core.config_loader import EXPECTED_CONFIG_FILES, load_project_configs
+from cli.core.db import init_db
+from cli.core.runner import FRAMEWORK_DIR, clean_shared_scratch
 
-console = Console()
+BIN_DIR: Final[Path] = FRAMEWORK_DIR / "bin"
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+from generate_mdp import generate_mdp_protocol
+
+console: Final[Console] = Console()
 
 
 def run_init(
-    directory: str = ".", name: str | None = None, force: bool = False
+    directory: str, name: str | None, force: bool
 ) -> None:
-    import random
-    import string
-
     target_dir = Path(directory).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -33,7 +41,10 @@ def run_init(
 
     src_configs = FRAMEWORK_DIR / "assets" / "configs"
     if src_configs.exists():
-        for f in src_configs.glob("*.yaml"):
+        for cfg_name in EXPECTED_CONFIG_FILES:
+            f = src_configs / cfg_name
+            if not f.exists():
+                continue
             dest = config_dir / f.name
             if not dest.exists() or force:
                 if f.name == "project.yaml":
@@ -45,9 +56,7 @@ def run_init(
                 else:
                     shutil.copy(f, dest)
 
-    from cli.core.db import init_db
-
-    init_db(target_dir / "sbdd_state.db", create_if_missing=True)
+    init_db(db_path=target_dir / "sbdd_state.db", create_if_missing=True)
 
     console.print(
         f"[bold green]✓ Project '{project_name}' initialized at: {target_dir}[/bold green]"
@@ -66,21 +75,29 @@ def run_init(
 
 def run_status() -> None:
     console.rule("[bold cyan]Cluster & Slurm Status[/bold cyan]")
-    try:
-        res = subprocess.run(
-            ["squeue", "-o", "%.10i %.10P %.26j %.10u %.2t %.10M %.6D %R"],
-            capture_output=True,
-            text=True,
-        )
+    res = subprocess.run(
+        ["squeue", "-o", "%.10i %.10P %.26j %.10u %.2t %.10M %.6D %R"],
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        timeout=30,
+        check=False,
+    )
+    if res.returncode == 0:
         console.print(res.stdout)
-    except Exception as e:
-        console.print(f"[red]Could not query Slurm squeue: {e}[/red]")
+    else:
+        console.print(f"[red]Could not query Slurm squeue: {res.stderr}[/red]")
 
     log_f = Path.cwd() / ".nextflow.log"
     if log_f.exists():
         console.rule("[bold cyan]Recent Nextflow Activity[/bold cyan]")
         tail = subprocess.run(
-            ["tail", "-n", "15", str(log_f)], capture_output=True, text=True
+            ["tail", "-n", "15", str(log_f)],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+            timeout=30,
+            check=False,
         )
         console.print(tail.stdout)
 
@@ -91,82 +108,96 @@ def run_md_init() -> None:
     md_dir = cwd / "configs" / "md_protocol"
     md_dir.mkdir(parents=True, exist_ok=True)
 
-    is_mem = "true" if configs.get("membrane", {}).get("enabled", False) else "false"
+    mem_cfg = (
+        configs["membrane"]
+        if ("membrane" in configs and isinstance(configs["membrane"], dict))
+        else {}
+    )
+    is_mem = bool(mem_cfg["enabled"]) if "enabled" in mem_cfg else False
     tpl_dir = FRAMEWORK_DIR / "assets" / "mdp"
-    script = FRAMEWORK_DIR / "bin" / "generate_mdp.py"
 
-    temp = configs.get("md_simulation", {}).get("production", {}).get(
-        "temperature"
-    ) or configs.get("mmpbsa", {}).get("temperature")
-    if not temp:
+    md_cfg = (
+        configs["md_simulation"]
+        if ("md_simulation" in configs and isinstance(configs["md_simulation"], dict))
+        else {}
+    )
+    prod = (
+        md_cfg["production"]
+        if ("production" in md_cfg and isinstance(md_cfg["production"], dict))
+        else {}
+    )
+    mmpbsa_cfg = (
+        configs["mmpbsa"]
+        if ("mmpbsa" in configs and isinstance(configs["mmpbsa"], dict))
+        else {}
+    )
+
+    temp_val = (
+        prod["temperature"]
+        if ("temperature" in prod and prod["temperature"] is not None)
+        else (
+            mmpbsa_cfg["temperature"]
+            if ("temperature" in mmpbsa_cfg and mmpbsa_cfg["temperature"] is not None)
+            else None
+        )
+    )
+    if temp_val is None:
         console.print(
             "[bold red]FATAL: Missing simulation temperature in configs (md.yaml or mmpbsa.yaml)![/bold red]"
         )
         sys.exit(1)
 
-    sys_build = configs.get("md_simulation", {}).get("system_build", {})
-    for req_sys_key in ["hmr", "hmr_mass", "disp_corr"]:
+    sys_build = (
+        md_cfg["system_build"]
+        if ("system_build" in md_cfg and isinstance(md_cfg["system_build"], dict))
+        else {}
+    )
+    for req_sys_key in ("hmr", "hmr_mass", "disp_corr"):
         if req_sys_key not in sys_build or sys_build[req_sys_key] is None:
             console.print(
                 f"[bold red]FATAL: Missing 'md_simulation.system_build.{req_sys_key}' in configs/md.yaml![/bold red]"
             )
             sys.exit(1)
 
-    prod = configs.get("md_simulation", {}).get("production", {})
-    for req_prod_key in [
+    for req_prod_key in (
         "chunk_size_ns",
         "dt_ps",
         "lincs_order",
         "lincs_iter",
         "compressibility",
         "tau_p",
-    ]:
+    ):
         if req_prod_key not in prod or prod[req_prod_key] is None:
             console.print(
                 f"[bold red]FATAL: Missing 'md_simulation.production.{req_prod_key}' in configs/md.yaml![/bold red]"
             )
             sys.exit(1)
 
-    if float(prod["dt_ps"]) > 0.0025 and not bool(sys_build["hmr"]):
+    if float(str(prod["dt_ps"])) > 0.0025 and not bool(sys_build["hmr"]):
         console.print(
             "[bold red]FATAL: Timestep dt_ps > 0.0025 ps requires 'md_simulation.system_build.hmr: true' in configs/md.yaml![/bold red]"
         )
         sys.exit(1)
 
-    cmd = [
-        sys.executable,
-        str(script),
-        "--templates_dir",
-        str(tpl_dir),
-        "--outdir",
-        str(md_dir),
-        "--is_membrane",
-        is_mem,
-        "--temperature",
-        str(temp),
-        "--chunk_ns",
-        str(prod["chunk_size_ns"]),
-        "--dt_ps",
-        str(prod["dt_ps"]),
-        "--compressibility",
-        str(prod["compressibility"]),
-        "--tau_p",
-        str(prod["tau_p"]),
-        "--disp_corr",
-        str(sys_build["disp_corr"]),
-        "--lincs_order",
-        str(int(prod["lincs_order"])),
-        "--lincs_iter",
-        str(int(prod["lincs_iter"])),
-        "--prod_restraints_fc",
-        str(prod.get("restraints_fc", 0)),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        console.print(
-            f"[bold red]Failed to generate MD protocol: {res.stderr}[/bold red]"
-        )
-        sys.exit(1)
+    prod_fc_str = (
+        str(prod["restraints_fc"])
+        if ("restraints_fc" in prod and prod["restraints_fc"] is not None)
+        else "0"
+    )
+    generate_mdp_protocol(
+        templates_dir=tpl_dir,
+        outdir=md_dir,
+        is_membrane=is_mem,
+        temperature=float(str(temp_val)),
+        chunk_ns=float(str(prod["chunk_size_ns"])),
+        dt_ps=str(prod["dt_ps"]),
+        compressibility_val=str(prod["compressibility"]),
+        tau_p=str(prod["tau_p"]),
+        disp_corr_val=str(sys_build["disp_corr"]),
+        lincs_order=int(str(prod["lincs_order"])),
+        lincs_iter=int(str(prod["lincs_iter"])),
+        prod_restraints_fc=prod_fc_str,
+    )
 
     console.print(
         f"[bold green]✓ MD Protocol initialized from assets/mdp into {md_dir}[/bold green]"
@@ -179,6 +210,19 @@ def run_md_init() -> None:
 def run_clean() -> None:
     cwd = Path.cwd()
     configs = load_project_configs(cwd)
-    proj_name = configs.get("project", {}).get("name", cwd.name)
-    workdir = configs.get("project", {}).get("workdir", f"/shared/work/{proj_name}")
+    proj_cfg = (
+        configs["project"]
+        if ("project" in configs and isinstance(configs["project"], dict))
+        else {}
+    )
+    proj_name = (
+        str(proj_cfg["name"])
+        if ("name" in proj_cfg and proj_cfg["name"])
+        else cwd.name
+    )
+    workdir = (
+        str(proj_cfg["workdir"])
+        if ("workdir" in proj_cfg and proj_cfg["workdir"])
+        else f"/shared/work/{proj_name}"
+    )
     clean_shared_scratch(workdir, verbose=True)

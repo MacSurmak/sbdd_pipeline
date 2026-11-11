@@ -3,24 +3,25 @@ File: cli/commands/rm.py
 Description: CLI handler to remove items from the clean 3NF database with cascade deletion.
 """
 
+from pathlib import Path
+import shutil
+from typing import Final
 from rich.console import Console
 from cli.core.db import (
-    init_db,
-    Target,
+    ClusteringRun,
+    DockedPose,
+    DockingRun,
+    Pose,
     ReceptorFrame,
     Substance,
     SubstanceState,
-    Pose,
     System,
+    Target,
     Trajectory,
-    ClusteringRun,
-    TrajectoryCluster,
-    MmpbsaRun,
-    DockingRun,
-    DockedPose,
+    get_session,
 )
 
-console = Console()
+console: Final[Console] = Console()
 
 
 def remove_library_substances() -> None:
@@ -30,10 +31,7 @@ def remove_library_substances() -> None:
     and any unreferenced raw SubstanceStates on crystal ligands.
     Strictly preserves crystal/medoid receptors, native ligands (TGI), ready ORCA states, and MD Systems.
     """
-    import shutil
-    from pathlib import Path
-
-    session = init_db()
+    session = get_session()
     cwd = Path.cwd()
 
     matrix_runs = session.query(DockingRun).filter_by(mode="matrix").all()
@@ -75,7 +73,7 @@ def remove_library_substances() -> None:
 
 
 def remove_entity(name: str) -> None:
-    session = init_db()
+    session = get_session()
     deleted = False
 
     # Check across models in hierarchical order

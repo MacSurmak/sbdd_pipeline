@@ -6,33 +6,36 @@ Prepares raw ReceptorFrames and in-situ Poses into ready states without mutating
 
 import json
 from pathlib import Path
+import shutil
 import sys
+from typing import Final
 from rich.console import Console
+from cli.core.chem import get_microstate_identity
+from cli.core.config_loader import build_nextflow_args, load_project_configs
 from cli.core.db import (
-    init_db,
-    Target,
+    Pose,
     ReceptorFrame,
     Substance,
     SubstanceState,
-    Pose,
     System,
+    Target,
+    get_session,
 )
 from cli.core.runner import execute_nextflow
-from cli.core.config_loader import load_project_configs, build_nextflow_args
 
-console = Console()
+console: Final[Console] = Console()
 
 
 def run_prep(
-    target: str | None = None,
-    frames: list[str] | None = None,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    target: str | None,
+    frames: list[str] | None,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     """Orchestrates Tri-partite preparation: Receptors (PrepWizard), Substances (LigPrep), and Poses (Antechamber)."""
     cwd = Path.cwd()
-    session = init_db()
+    session = get_session()
 
     # 1. Fetch Receptors needing PrepWizard (Strictly exclude already equilibrated MD centroids)
     query = session.query(ReceptorFrame).filter(
@@ -102,6 +105,13 @@ def run_prep(
         native_lig_code = system.pose.res_name if (system and system.pose) else ""
         cofactor_names = [h["res_name"] for h in heterogens if not h["is_ligand"]]
 
+        frame_dir = cwd / "targets" / frame.target.name / "frames" / frame.name
+        frame_dir.mkdir(parents=True, exist_ok=True)
+        frame_spec_file = frame_dir / f"{frame.name}_poses_spec.json"
+        frame_spec_file.write_text(
+            json.dumps(heterogens, indent=2), encoding="utf-8"
+        )
+
         rec_plan.append(
             {
                 "name": frame.name,
@@ -111,6 +121,7 @@ def run_prep(
                 "cofactors": cofactor_names,
                 "native_ligand": native_lig_code,
                 "heterogens": heterogens,
+                "spec_json": str(frame_spec_file.resolve()),
             }
         )
 
@@ -142,22 +153,48 @@ def run_prep(
     configs = load_project_configs(cwd)
     nf_args = build_nextflow_args(configs, cwd, entrypoint="prepare")
 
-    if len(sub_plan) > 1:
-        lp_batch_size = int(configs["glide"]["ligprep"]["batch_size"])
-        num_lp_batches = max(1, (len(sub_plan) + lp_batch_size - 1) // lp_batch_size)
-        sub_plan = [
-            item
-            for idx in range(num_lp_batches)
-            for item in sub_plan[idx::num_lp_batches]
-        ]
+    ligprep_batches = []
+    if sub_plan:
+        glide_cfg = configs["glide"]
+        if not isinstance(glide_cfg, dict) or "ligprep" not in glide_cfg or not isinstance(glide_cfg["ligprep"], dict):
+            raise ValueError("FATAL: 'glide.ligprep' section missing in glide.yaml!")
+        lp_batch_size = int(str(glide_cfg["ligprep"]["batch_size"]))
+        if len(sub_plan) > 1:
+            num_lp_batches = max(
+                1, (len(sub_plan) + lp_batch_size - 1) // lp_batch_size
+            )
+            sub_plan = [
+                item
+                for idx in range(num_lp_batches)
+                for item in sub_plan[idx::num_lp_batches]
+            ]
+        specs_dir = cwd / "substances" / ".ligprep_specs"
+        specs_dir.mkdir(parents=True, exist_ok=True)
+        for b_idx, start_i in enumerate(range(0, len(sub_plan), lp_batch_size)):
+            b_items = sub_plan[start_i : start_i + lp_batch_size]
+            b_spec_file = specs_dir / f"ligprep_b{b_idx}_spec.json"
+            b_spec_file.write_text(
+                json.dumps(b_items, indent=2), encoding="utf-8"
+            )
+            ligprep_batches.append(
+                {
+                    "batch_idx": b_idx,
+                    "spec_json": str(b_spec_file.resolve()),
+                    "sdfs": [str(x["path"]) for x in b_items],
+                }
+            )
 
-    plan_data = {"receptors": rec_plan, "ligands": sub_plan}
+    plan_data = {
+        "receptors": rec_plan,
+        "ligands": sub_plan,
+        "ligprep_batches": ligprep_batches,
+    }
     plan_file = cwd / "prep_plan.json"
-    with open(plan_file, "w") as f:
+    with open(plan_file, "w", encoding="utf-8") as f:
         json.dump(plan_data, f, indent=2)
 
     console.print(
-        f"[bold cyan]Generated prep_plan.json ({len(rec_plan)} receptors, {len(sub_plan)} substances).[/bold cyan]"
+        f"[bold cyan]Generated prep_plan.json ({len(rec_plan)} receptors, {len(sub_plan)} substances across {len(ligprep_batches)} batch(es)).[/bold cyan]"
     )
 
     # Execute Nextflow (Purge stale receipts to prevent cross-run pollution)
@@ -175,6 +212,7 @@ def run_prep(
         cwd,
         profile="local" if local else "slurm",
         resume=resume,
+        auto_clean=False,
         configs=configs,
     )
     if ret_code != 0:
@@ -222,9 +260,6 @@ def run_prep(
     # Synchronize microstates and poses prepared by PrepWizard
     poses_receipt = cwd / "prep_poses_receipt.tsv"
     if rec_plan and poses_receipt.exists() and poses_receipt.stat().st_size > 0:
-        from cli.core.chem import get_microstate_identity
-        import shutil
-
         for line in poses_receipt.read_text().strip().splitlines():
             if not line.strip():
                 continue

@@ -4,56 +4,48 @@ Description: CLI handler to visualize the 3NF database lineage cleanly without s
 """
 
 from pathlib import Path
+from typing import Final
 from rich.console import Console
 from rich.tree import Tree
+from sqlalchemy import case, func
+from sqlalchemy.orm import Session
 from cli.core.db import (
-    init_db,
-    Target,
+    ClusteringRun,
+    DockedPose,
+    DockingRun,
+    MmpbsaRun,
+    Pose,
     ReceptorFrame,
     Substance,
     SubstanceState,
-    Pose,
     System,
+    Target,
     Trajectory,
-    ClusteringRun,
-    TrajectoryCluster,
-    MmpbsaRun,
-    DockingRun,
-    DockedPose,
+    get_session,
 )
 
-console = Console()
+console: Final[Console] = Console()
 
 
-def _format_param_status(st: SubstanceState, sub: Substance) -> str:
+def _format_param_status(st: SubstanceState) -> str:
     if not (st.path_mol2 and st.path_frcmod):
         return ""
-    mol2_p = Path(st.path_mol2)
-    frcmod_p = Path(st.path_frcmod)
-    frcmod_text = (
-        frcmod_p.read_text(encoding="utf-8", errors="ignore")
-        if frcmod_p.exists()
-        else ""
+    ff_str = (
+        st.forcefield.upper()
+        if (st.forcefield and st.forcefield.strip())
+        else "AMBER"
     )
-    is_openff = "OpenFF" in frcmod_text
-    opt_sdf = mol2_p.parent / f"{sub.res_name}_opt.sdf"
-
-    if is_openff:
-        ff_version = "OpenFF-2.3.0" if "2.3.0" in frcmod_text else "OpenFF"
-        if opt_sdf.exists():
-            return f" [bold green]+RESP({ff_version})[/bold green]"
-        elif "AshGC" in frcmod_text:
-            return f" [bold green]+AshGC({ff_version})[/bold green]"
-        else:
-            return f" [bold green]+BCC({ff_version})[/bold green]"
-    else:
-        if opt_sdf.exists():
-            return " [bold green]+RESP(GAFF2)[/bold green]"
-        else:
-            return " [bold green]+BCC(GAFF2)[/bold green]"
+    m_str = (
+        st.charge_method.upper()
+        if (st.charge_method and st.charge_method.strip())
+        else "PARAM"
+    )
+    return f" [bold green]+{m_str}({ff_str})[/bold green]"
 
 
-def _render_detailed_substance_node(parent_node, sub: Substance, session) -> None:
+def _render_detailed_substance_node(
+    parent_node: Tree, sub: Substance, session: Session
+) -> None:
     type_badge = f"[bold]{sub.substance_type.upper()}[/bold]"
     sub_color = "green" if sub.state == "ready" else "yellow"
     states = (
@@ -70,7 +62,7 @@ def _render_detailed_substance_node(parent_node, sub: Substance, session) -> Non
     for st in states:
         st_color = "green" if st.state == "ready" else "yellow"
         q_label = f"q={st.formal_charge:+d}" if st.formal_charge != 0 else "neutral"
-        param_status = _format_param_status(st, sub)
+        param_status = _format_param_status(st)
         state_node = sub_node.add(
             f"State: [magenta]{st.state_hash}[/magenta] [{st_color}]\\[{st.state}][/{st_color}] [cyan]({q_label})[/cyan]{param_status} [dim]SMILES: {st.isomeric_smiles}[/dim]"
         )
@@ -89,12 +81,10 @@ def _render_detailed_substance_node(parent_node, sub: Substance, session) -> Non
 
 
 def print_tree(
-    batch: str | None = None,
-    substance: str | None = None,
+    batch: str | None,
+    substance: str | None,
 ) -> None:
-    from sqlalchemy import case, func
-
-    session = init_db()
+    session = get_session()
 
     # Mode A: Targeted single-substance inspection
     if substance:
@@ -114,9 +104,8 @@ def print_tree(
         sub_root = Tree(
             f"[bold blue]Substance Lineage Inspection: {sub_obj.name}[/bold blue] [dim]({sub_obj.inchikey})[/dim]"
         )
-        sub_root.add(
-            f"Batch Provenance: [bold cyan]{sub_obj.batch_id or 'none'}[/bold cyan]"
-        )
+        batch_prov = sub_obj.batch_id if sub_obj.batch_id else "none"
+        sub_root.add(f"Batch Provenance: [bold cyan]{batch_prov}[/bold cyan]")
         _render_detailed_substance_node(sub_root, sub_obj, session)
 
         # Show evaluation across DockingRuns
@@ -130,11 +119,12 @@ def print_tree(
             dock_branch = sub_root.add(
                 "[bold magenta]Analytical Docking Evaluations[/bold magenta]"
             )
-            by_run = {}
+            by_run: dict[tuple[str, str], list[DockedPose]] = {}
             for dp in d_poses:
-                by_run.setdefault(
-                    (dp.docking_run.name, dp.receptor_frame.name), []
-                ).append(dp)
+                r_key = (dp.docking_run.name, dp.receptor_frame.name)
+                if r_key not in by_run:
+                    by_run[r_key] = []
+                by_run[r_key].append(dp)
             for (r_name, f_name), modes in by_run.items():
                 g_modes = [m for m in modes if m.engine == "glide"]
                 u_modes = [m for m in modes if m.engine in ("unidock", "gnina")]
@@ -364,10 +354,10 @@ def print_tree(
         )
 
         for b_name, total_subs, ready_subs, raw_subs in batch_stats:
-            total_cnt = int(total_subs or 0)
-            ready_cnt = int(ready_subs or 0)
-            raw_cnt = int(raw_subs or 0)
-            b_tag = b_name or "unspecified_batch"
+            total_cnt = int(total_subs) if total_subs is not None else 0
+            ready_cnt = int(ready_subs) if ready_subs is not None else 0
+            raw_cnt = int(raw_subs) if raw_subs is not None else 0
+            b_tag = b_name if b_name else "unspecified_batch"
             all_ready = ready_cnt == total_cnt and total_cnt > 0
             b_style = "green" if all_ready else "yellow"
             b_status_str = (

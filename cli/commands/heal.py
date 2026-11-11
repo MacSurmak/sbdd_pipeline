@@ -4,26 +4,26 @@ Description: Resolves broken crystal structures using physical AI inpainting.
 """
 
 import json
-import sys
 from pathlib import Path
+import sys
+from typing import Final
 from rich.console import Console
-from rich.prompt import Prompt
-from cli.core.db import init_db, Target, ReceptorFrame
+from cli.core.config_loader import build_nextflow_args, load_project_configs
+from cli.core.db import ReceptorFrame, Target, get_session
 from cli.core.runner import execute_nextflow
-from cli.core.config_loader import load_project_configs, build_nextflow_args
 
-console = Console()
+console: Final[Console] = Console()
 
 
 def run_heal(
-    target: str | None = None,
-    urgent: bool = False,
-    local: bool = False,
-    resume: bool = True,
+    target: str | None,
+    urgent: bool,
+    local: bool,
+    resume: bool,
 ) -> None:
     """Resolves broken crystal structures using physical AI inpainting."""
     cwd = Path.cwd()
-    session = init_db()
+    session = get_session()
 
     query = session.query(ReceptorFrame).filter_by(state="broken")
     if target:
@@ -52,10 +52,7 @@ def run_heal(
         console.print(
             "Paste the complete FASTA sequence below. Press [bold]Enter[/bold], then [bold]Ctrl+D[/bold] to submit:"
         )
-        try:
-            seq_input = sys.stdin.read()
-        except EOFError:
-            pass
+        seq_input = sys.stdin.read()
 
         clean_seq = "".join(
             [
@@ -103,7 +100,13 @@ def run_heal(
     profile_name = "local" if local else "slurm"
 
     ret_code = execute_nextflow(
-        "heal", nf_args, cwd, profile=profile_name, resume=resume, configs=configs
+        "heal",
+        nf_args,
+        cwd,
+        profile=profile_name,
+        resume=resume,
+        auto_clean=False,
+        configs=configs,
     )
 
     if ret_code != 0:
