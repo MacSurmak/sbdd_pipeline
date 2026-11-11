@@ -29,8 +29,8 @@ class HierarchicalProgress(Progress):
         *columns: TextColumn | BarColumn,
         console: Console,
     ) -> None:
-        super().__init__(*columns, console=console)
         self.ordered_bar_ids: list[TaskID] = []
+        super().__init__(*columns, console=console)
 
     def get_renderables(self) -> list[RenderableType]:
         task_by_id: dict[TaskID, Task] = {t.id: t for t in self.tasks}
