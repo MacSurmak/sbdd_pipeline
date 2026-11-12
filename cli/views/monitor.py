@@ -1,3 +1,20 @@
+"""
+=========================================================================================
+MODULE: cli.views.monitor
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Implements the real-time 20 FPS cluster telemetry monitor (`sbdd watch`) listening on
+  the local UDP fanout stream (`127.0.0.1:8088`).
+
+KEY INVARIANTS:
+  1. Non-blocking I/O via `select.select` (zero `socket.timeout` exception swallowing).
+  2. Public Rich `HierarchicalProgress(Progress)` subclass that nests child subtasks
+     (`└── ...`) directly beneath their parent task using `self.tasks` and
+     `self.make_tasks_table()`.
+  3. Strict Rich markup escaping (`rich.markup.escape`) on all dynamic node/task strings.
+=========================================================================================
+"""
+
 from datetime import datetime, timedelta
 import json
 import math
@@ -16,6 +33,17 @@ from rich.progress import (
     TaskID,
     TextColumn,
 )
+
+type TelemetryValue = (
+    str
+    | int
+    | float
+    | bool
+    | None
+    | dict[str, "TelemetryValue"]
+    | list["TelemetryValue"]
+)
+type TelemetryDict = dict[str, TelemetryValue]
 
 
 class HierarchicalProgress(Progress):
@@ -45,16 +73,6 @@ class HierarchicalProgress(Progress):
                 ordered_tasks.append(t)
         return [self.make_tasks_table(ordered_tasks)]
 
-type TelemetryValue = (
-    str
-    | int
-    | float
-    | bool
-    | None
-    | dict[str, "TelemetryValue"]
-    | list["TelemetryValue"]
-)
-type TelemetryDict = dict[str, TelemetryValue]
 
 console: Final[Console] = Console()
 
@@ -71,18 +89,18 @@ CPU_ONLY_TOOLS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _dict_str(d: TelemetryDict, key: str, fallback: str) -> str:
+def _dict_str(d: TelemetryDict, key: str, empty_val: str) -> str:
     if key in d and d[key] is not None and str(d[key]).strip() != "":
         return str(d[key]).strip()
-    return fallback
+    return empty_val
 
 
-def _dict_int(d: TelemetryDict, key: str, fallback: int) -> int:
+def _dict_int(d: TelemetryDict, key: str, empty_val: int) -> int:
     if key in d and isinstance(d[key], (int, float)) and not isinstance(d[key], bool):
         val = int(d[key])
         if val > 0:
             return val
-    return fallback
+    return empty_val
 
 
 def _dict_sub(d: TelemetryDict, key: str) -> TelemetryDict:
@@ -92,39 +110,37 @@ def _dict_sub(d: TelemetryDict, key: str) -> TelemetryDict:
 
 
 def format_steps(n: int | float | None) -> str:
-    """Format step counts into dynamic readable metric units (units, K, M, G)."""
+    """Formats step counts into readable metric units (units, K, M, G)."""
     if n is None or not math.isfinite(float(n)):
         return "?"
     val = float(n)
     abs_val = abs(val)
     if abs_val >= 1e9:
         return f"{val / 1e9:.2f}G"
-    elif abs_val >= 1e6:
+    if abs_val >= 1e6:
         return f"{val / 1e6:.2f}M"
-    elif abs_val >= 1e3:
+    if abs_val >= 1e3:
         if abs_val >= 100e3:
             return f"{val / 1e3:.0f}K"
         return f"{val / 1e3:.1f}K"
-    else:
-        return str(int(round(val)))
+    return str(int(round(val)))
 
 
 def format_time_ns(ps: float | None) -> str:
-    """Format picoseconds into physical simulation time (ps, ns, µs)."""
+    """Formats picoseconds into physical simulation time (ps, ns, us)."""
     if ps is None or not math.isfinite(float(ps)):
         return ""
     ns = ps / 1000.0
     abs_ns = abs(ns)
     if abs_ns >= 1000.0:
-        return f"{ns / 1000.0:.2f} µs"
-    elif abs_ns >= 1.0:
+        return f"{ns / 1000.0:.2f} us"
+    if abs_ns >= 1.0:
         return f"{ns:.1f} ns"
-    else:
-        return f"{ps:.1f} ps"
+    return f"{ps:.1f} ps"
 
 
 def format_eta(seconds_left: float | None) -> str:
-    """Format remaining seconds into human-readable duration and projected calendar completion date/time."""
+    """Formats remaining seconds into duration and projected completion timestamp."""
     if seconds_left is None or not math.isfinite(seconds_left) or seconds_left < 0:
         return "--:--"
 
@@ -157,11 +173,7 @@ def format_eta(seconds_left: float | None) -> str:
 
 
 def run_monitor(port: int) -> None:
-    """
-    Renders high-frequency (20 FPS) real-time cluster progress bars by listening to the local
-    UDP fanout stream on 127.0.0.1:8088 relayed by sbdd-telemetry.
-    Monitors all atomic cluster tasks: GROMACS MD, Glide, GNINA, Prime, MM-PBSA, Packmol, Declash, and ORCA.
-    """
+    """Renders real-time cluster progress bars from UDP telemetry."""
     console.rule(
         "[bold cyan]SBDD Cluster Live Monitor (MD / Docking / QM / Analysis)[/bold cyan]"
     )
@@ -345,9 +357,8 @@ def run_monitor(port: int) -> None:
                         else:
                             task_gpus[t_id] = gpu_short
 
-                        if (
-                            "power_watts" in hw_gpu
-                            and isinstance(hw_gpu["power_watts"], (int, float))
+                        if "power_watts" in hw_gpu and isinstance(
+                            hw_gpu["power_watts"], (int, float)
                         ):
                             p_watts = float(hw_gpu["power_watts"])
                             task_powers[t_id] = f"{p_watts:>5.1f} W"
@@ -357,13 +368,9 @@ def run_monitor(port: int) -> None:
                     sim_block = _dict_sub(payload, "simulation")
                     multisim = _dict_sub(sim_block, "multisim")
                     ms_enabled = (
-                        bool(multisim["enabled"])
-                        if "enabled" in multisim
-                        else False
+                        bool(multisim["enabled"]) if "enabled" in multisim else False
                     )
-                    n_reps = (
-                        _dict_int(multisim, "replicas", 1) if ms_enabled else 1
-                    )
+                    n_reps = _dict_int(multisim, "replicas", 1) if ms_enabled else 1
 
                     if n_reps > 1 and rep_speed > 0.0:
                         if "aggregate_instant_ns_day" in perf and isinstance(

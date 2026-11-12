@@ -27,8 +27,8 @@ from cli.commands.traj import (
     run_mmpbsa,
     run_stratify,
 )
-from cli.commands.tree import print_tree
-from cli.core.monitor import run_monitor
+from cli.views.monitor import run_monitor
+from cli.views.tree import print_tree
 
 console: Final[Console] = Console()
 

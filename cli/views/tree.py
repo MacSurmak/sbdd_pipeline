@@ -1,6 +1,16 @@
 """
-File: cli/commands/tree.py
-Description: CLI handler to visualize the 3NF database lineage cleanly without string naming hacks.
+=========================================================================================
+MODULE: cli.views.tree
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Renders the complete Third Normal Form (3NF) SQLite relational lineage tree (`sbdd tree`)
+  using Rich `Tree` components.
+
+DESIGN INVARIANT:
+  Every status badge (`[ready]`, `[raw]`, `+RESP(OPENFF-2.3.0)`) and parent-child link
+  is queried strictly from typed 3NF columns in `core.db` without inspecting filenames
+  or scanning directories on disk.
+=========================================================================================
 """
 
 from pathlib import Path
@@ -9,7 +19,7 @@ from rich.console import Console
 from rich.tree import Tree
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
-from cli.core.db import (
+from core.db import (
     ClusteringRun,
     DockedPose,
     DockingRun,
@@ -82,9 +92,9 @@ def print_tree(
     batch: str | None,
     substance: str | None,
 ) -> None:
+    """Renders the hierarchical 3NF project tree or targeted substance lineage."""
     session = get_session()
 
-    # Mode A: Targeted single-substance inspection
     if substance:
         query_val = substance.strip()
         sub_obj = (
@@ -106,7 +116,6 @@ def print_tree(
         sub_root.add(f"Batch Provenance: [bold cyan]{batch_prov}[/bold cyan]")
         _render_detailed_substance_node(sub_root, sub_obj, session)
 
-        # Show evaluation across DockingRuns
         d_poses = (
             session.query(DockedPose)
             .filter_by(substance_id=sub_obj.id)
@@ -136,7 +145,7 @@ def print_tree(
                     if u_modes and u_modes[0].vina_affinity is not None
                     else ""
                 )
-                stats_str = ", ".join(s for s in [g_best, u_best] if s)
+                stats_str = ", ".join(s for s in (g_best, u_best) if s)
                 stats_label = f" [dim]({stats_str})[/dim]" if stats_str else ""
                 dock_branch.add(
                     f"Run [cyan]{r_name}[/cyan] on Frame [cyan]{f_name}[/cyan]: {len(modes)} mode(s) (Glide: {len(g_modes)}, UniDock: {len(u_modes)}){stats_label}"
@@ -148,7 +157,6 @@ def print_tree(
 
     root_tree = Tree("[bold blue]SBDD Project Relational Database (3NF)[/bold blue]")
 
-    # 1. Biological Targets, Frames & Systems
     targets = session.query(Target).order_by(Target.name).all()
     if targets:
         t_branch = root_tree.add(
@@ -159,7 +167,6 @@ def print_tree(
                 f"[bold magenta]Target:[/bold magenta] {target.name}"
             )
 
-            # Frames
             frames = (
                 session.query(ReceptorFrame)
                 .filter_by(target_id=target.id)
@@ -181,7 +188,6 @@ def print_tree(
                         f"[{f_color}]{f.name}[/{f_color}] [dim]({f.source_type}, state={f.state})[/dim]{lineage}"
                     )
 
-            # Systems
             systems = (
                 session.query(System)
                 .filter_by(target_id=target.id)
@@ -205,7 +211,6 @@ def print_tree(
                         f"[{s_color}]{s.name}[/{s_color}] [dim](state={s.state})[/dim] on [cyan]{s.receptor_frame.name}[/cyan]{pose_label}{cofs_label}"
                     )
 
-                    # Trajectories under system
                     trajs = (
                         session.query(Trajectory)
                         .filter_by(system_id=s.id)
@@ -217,7 +222,7 @@ def print_tree(
                         for t in trajs:
                             if t.status == "cleaned":
                                 t_color = "green"
-                            elif t.status in ["drifted", "failed", "disabled"]:
+                            elif t.status in ("drifted", "failed", "disabled"):
                                 t_color = "bold red"
                             else:
                                 t_color = "yellow"
@@ -225,7 +230,6 @@ def print_tree(
                                 f"[magenta]{t.name}[/magenta] [{t_color}]({t.status})[/{t_color}] - {t.length_ns} ns"
                             )
 
-                    # MM-PBSA Runs under system
                     mmpbsa_runs = (
                         session.query(MmpbsaRun)
                         .filter_by(system_id=s.id)
@@ -238,16 +242,15 @@ def print_tree(
                         )
                         for m_run in mmpbsa_runs:
                             boltz_str = (
-                                f", Boltzmann ΔG={m_run.delta_g_boltzmann_total:.2f} kcal/mol"
+                                f", Boltzmann dG={m_run.delta_g_boltzmann_total:.2f} kcal/mol"
                                 if m_run.delta_g_boltzmann_total is not None
                                 else ""
                             )
                             mmpbsa_branch.add(
-                                f"[magenta]Run #{m_run.id}[/magenta]: [green]ΔG={m_run.delta_g_overall_mean:.2f} ± {m_run.delta_g_overall_sem:.2f} kcal/mol[/green]"
+                                f"[magenta]Run #{m_run.id}[/magenta]: [green]dG={m_run.delta_g_overall_mean:.2f} +- {m_run.delta_g_overall_sem:.2f} kcal/mol[/green]"
                                 f"{boltz_str} [dim](interval={m_run.sample_interval_ps} ps, T={m_run.temperature} K)[/dim]"
                             )
 
-                    # Clustering Runs under system
                     c_runs = (
                         session.query(ClusteringRun)
                         .filter_by(system_id=s.id)
@@ -264,7 +267,7 @@ def print_tree(
                             )
                             for cl in cr.clusters:
                                 dg_str = (
-                                    f" -> [bold green]ΔG={cl.delta_g_mean:.2f} ± {cl.delta_g_sem:.2f} kcal/mol[/bold green]"
+                                    f" -> [bold green]dG={cl.delta_g_mean:.2f} +- {cl.delta_g_sem:.2f} kcal/mol[/bold green]"
                                     if cl.delta_g_mean is not None
                                     else ""
                                 )
@@ -272,7 +275,6 @@ def print_tree(
                                     f"Basin #{cl.cluster_rank} ({cl.population_fraction * 100:.1f}%, {cl.frame_count} frames, medoid: {cl.medoid_replicate}@{cl.medoid_time_ns:.1f}ns){dg_str}"
                                 )
 
-    # 1.5 Analytical Docking Runs
     dock_runs = session.query(DockingRun).order_by(DockingRun.created_at).all()
     if dock_runs:
         d_branch = root_tree.add(
@@ -285,7 +287,7 @@ def print_tree(
             )
             subs_set = sorted(list({dp.substance.name for dp in dr.docked_poses}))
             dr_node = d_branch.add(
-                f"[bold cyan]{dr.name}[/bold cyan] [dim](mode={dr.mode}, {len(frames_set)} frame(s) × {len(subs_set)} substance(s), {total_poses} total modes)[/dim]"
+                f"[bold cyan]{dr.name}[/bold cyan] [dim](mode={dr.mode}, {len(frames_set)} frame(s) x {len(subs_set)} substance(s), {total_poses} total modes)[/dim]"
             )
             for f_name in frames_set:
                 f_poses = [
@@ -294,16 +296,13 @@ def print_tree(
                 g_count = sum(1 for dp in f_poses if dp.engine == "glide")
                 u_count = sum(1 for dp in f_poses if dp.engine in ("unidock", "gnina"))
                 dr_node.add(
-                    f"Frame [cyan]{f_name}[/cyan]: {len( {dp.substance_id for dp in f_poses} )} substance(s) [dim](Glide: {g_count} modes, UniDock: {u_count} modes)[/dim]"
+                    f"Frame [cyan]{f_name}[/cyan]: {len({dp.substance_id for dp in f_poses})} substance(s) [dim](Glide: {g_count} modes, UniDock: {u_count} modes)[/dim]"
                 )
 
-    # 2. Chemical Substances: Structural Focus Entities vs Screening Library Pools
     sub_branch = root_tree.add(
         "[bold yellow]Chemical Substances & Microstates (3NF)[/bold yellow]"
     )
 
-    # 2A. Structural and Active Substances (always rendered in full detail)
-    # Includes crystal/medoid extracts and any substance that has physical Poses
     structural_substances = (
         session.query(Substance)
         .filter(
@@ -326,11 +325,8 @@ def print_tree(
         for sub in structural_substances:
             _render_detailed_substance_node(struct_branch, sub, session)
 
-    # 2B. Screening Library Pools (batch_id != 'crystal_extract')
-    # Filter by --batch if requested
     batch_filter = batch.strip() if batch else None
 
-    # Fast SQL aggregation per batch: total substances, ready count, raw count
     stats_query = (
         session.query(
             Substance.batch_id,
@@ -362,7 +358,6 @@ def print_tree(
                 f"[{b_style}]\\[{'ready' if all_ready else 'raw'}][/{b_style}]"
             )
 
-            # Query docking evaluations for this batch
             docking_summary = (
                 session.query(
                     DockingRun.name,
@@ -376,8 +371,7 @@ def print_tree(
                 .all()
             )
 
-            # If user explicitly requested --batch <name> or batch is tiny (<= 5), expand substances
-            should_expand = bool(batch_filter) or (total_subs <= 5)
+            should_expand = bool(batch_filter) or (total_cnt <= 5)
 
             batch_node = pool_branch.add(
                 f"[bold cyan]Batch: {b_tag}[/bold cyan] {b_status_str} [dim]({total_cnt} substance(s): {ready_cnt} ready, {raw_cnt} raw)[/dim]"

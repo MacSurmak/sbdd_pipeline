@@ -498,3 +498,113 @@ def render_md_metrics_table(
             table.add_row(str(item["name"]), prot_str, lig_str, cof_display, rel_plot)
 
     console.print(table)
+
+
+def render_clustering_basin_table(
+    sys_name: str,
+    eff_align: str,
+    eff_cluster: str,
+    eff_min_pop: float,
+    basins: list[dict[str, int | float | str | list[float] | dict[str, int]]],
+    html_report_path: Path,
+    pml_session_path: Path,
+) -> list[int]:
+    """
+    Renders the conformational macro-basin summary table and links to interactive
+    Plotly HTML and portable PyMOL sessions. Returns the list of recommended basin ranks.
+    """
+    table = Table(
+        title=f"Conformational Macro-Basins: {sys_name} [Align: {eff_align}, Features: {eff_cluster}]",
+        show_header=True,
+    )
+    table.add_column("Selection", justify="center")
+    table.add_column("Rank", style="bold cyan", justify="center")
+    table.add_column("Population (%)", justify="right")
+    table.add_column("Frame / Time (ns)", justify="center")
+    table.add_column("Source Replicate", justify="center")
+    table.add_column("Compactness (A)", justify="right")
+    table.add_column("Recommendation Verdict", justify="left")
+
+    recommended_ranks: list[int] = []
+    for b in basins:
+        rank = int(str(b["rank"]))
+        pop = float(str(b["population_pct"]))
+        m_frame = int(str(b["medoid_frame"]))
+        m_time = float(str(b["medoid_time_ns"]))
+        m_rep = str(b["medoid_replicate"])
+        spread = float(str(b["compactness_spread"]))
+        is_rec = pop >= float(eff_min_pop)
+
+        if is_rec:
+            recommended_ranks.append(rank)
+            sel_box = "[bold green][✓][/bold green]"
+            verdict = (
+                "[bold green]Recommended (Major Basin)[/bold green]"
+                if rank == 1
+                else "[green]Recommended[/green]"
+            )
+        else:
+            sel_box = "[dim][ ][/dim]"
+            verdict = f"[dim]Low population (< {eff_min_pop}%)[/dim]"
+
+        table.add_row(
+            sel_box,
+            f"#{rank}",
+            f"{pop:.1f}%",
+            f"{m_frame} ({m_time:.1f} ns)",
+            m_rep,
+            f"{spread:.2f} A",
+            verdict,
+        )
+
+    if not recommended_ranks and basins:
+        recommended_ranks.append(1)
+
+    console.print(table)
+    console.print(
+        f"[bold cyan]Interactive Landscape (FES):[/bold cyan] {html_report_path}"
+    )
+    console.print(
+        f"[bold cyan]Portable PyMOL 3D Session:[/bold cyan] pymol {pml_session_path}\n"
+    )
+    return recommended_ranks
+
+
+def render_stratification_table(
+    sys_name: str,
+    clustering_name: str,
+    boltz_total: float,
+    clusters_list: list[dict[str, int | float]],
+    out_plot: Path,
+    out_ts: Path,
+) -> None:
+    """Renders the conformation-conditioned free energy stratification table."""
+    table = Table(
+        title=f"Conformation-Conditioned Free Energy Stratification: {clustering_name}",
+        show_header=True,
+    )
+    table.add_column("Basin", style="bold cyan", justify="center")
+    table.add_column("Plateau Pts", justify="right")
+    table.add_column("Total Pts", justify="right")
+    table.add_column("Population", justify="right")
+    table.add_column("dG Mean +- SEM (kcal/mol)", style="bold green", justify="center")
+    table.add_column("Std Dev (kcal/mol)", justify="right")
+
+    for c_info in clusters_list:
+        table.add_row(
+            f"Basin #{int(c_info['cluster_id'])}",
+            str(int(c_info["plateau_samples"])),
+            str(int(c_info["total_samples"])),
+            f"{float(c_info['population_fraction']) * 100.0:.1f}%",
+            f"{float(c_info['delta_g_mean']):.2f} +- {float(c_info['delta_g_sem']):.2f}",
+            f"{float(c_info['delta_g_std']):.2f}",
+        )
+
+    console.print(table)
+    console.print(
+        f"===========================================================================\n"
+        f" [bold magenta]{sys_name} (Boltzmann dG_total):[/bold magenta] [bold green]{boltz_total:.2f} kcal/mol[/bold green]\n"
+        f"==========================================================================="
+    )
+    console.print(f"[dim]Plot:[/dim] {out_plot}")
+    console.print(f"[dim]Timeseries:[/dim] {out_ts}\n")
