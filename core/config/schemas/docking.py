@@ -27,15 +27,27 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
     Validates all Glide, Uni-Dock, and GNINA parameters and returns a structured
     dictionary to be embedded directly in `dock_plan.json["config"]`.
     """
-    _ = build_screen_args(config, project_dir)
     glide_cfg = require_section(config, "glide", "glide.yaml")
     unidock_cfg = require_section(config, "unidock", "unidock.yaml")
     gnina_cfg = require_section(config, "gnina", "gnina.yaml")
     grid_cfg = require_section(glide_cfg, "grid", "glide.yaml")
 
+    if "enabled" not in glide_cfg or glide_cfg["enabled"] is None:
+        raise ValueError("FATAL: 'glide.enabled' boolean is required in glide.yaml!")
+    if "enabled" not in unidock_cfg or unidock_cfg["enabled"] is None:
+        raise ValueError(
+            "FATAL: 'unidock.enabled' boolean is required in unidock.yaml!"
+        )
+    if "enabled" not in gnina_cfg or gnina_cfg["enabled"] is None:
+        raise ValueError("FATAL: 'gnina.enabled' boolean is required in gnina.yaml!")
+
     g_en = bool(glide_cfg["enabled"])
     u_en = bool(unidock_cfg["enabled"])
     n_en = bool(gnina_cfg["enabled"])
+    if not (g_en or u_en):
+        raise ValueError(
+            "FATAL: At least one pose sampling engine (glide in glide.yaml or unidock in unidock.yaml) must be enabled!"
+        )
     dock_engine = "both" if (g_en and u_en) else ("glide" if g_en else "unidock")
 
     inner_val = grid_cfg["inner_box"]
