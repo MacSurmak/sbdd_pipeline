@@ -18,7 +18,7 @@ process EXTRACT_MEDOID_COMPLEXES {
 
     script:
     """
-    python3 ${projectDir}/bin/extract_medoids.py \\
+    python3 ${projectDir}/workers/analysis/medoids_extractor.py \\
         --spec ${spec_json} \\
         --outdir .
     """

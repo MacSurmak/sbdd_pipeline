@@ -35,13 +35,8 @@ from cli.core.db import (
     TrajectoryCluster,
     get_session,
 )
-from cli.core.runner import FRAMEWORK_DIR, execute_nextflow
-
-BIN_DIR: Final[Path] = FRAMEWORK_DIR / "bin"
-if str(BIN_DIR) not in sys.path:
-    sys.path.insert(0, str(BIN_DIR))
-
-from stratify_mmpbsa import stratify_system_mmpbsa
+from cli.core.runner import execute_nextflow
+from workers.analysis.stratify import stratify_system_mmpbsa
 
 console: Final[Console] = Console()
 

@@ -1,28 +1,25 @@
 #!/usr/bin/env python3
 """
-bin/extract_medoids.py
-Slurm Worker Script: Extracts physical medoid complexes (Protein, Ligand, Cofactors/Ions)
-from MD trajectories in $SLURM_TMPDIR without PDB element corruption.
-Produces PDB v3.3, converts to MAE via structconvert, and emits structured TSV receipt.
+=========================================================================================
+MODULE: workers.analysis.medoids_extractor
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Distributed Slurm worker that extracts physical 3D medoid complexes (Protein, Ligand,
+  Cofactors, and Ions) from cleaned MD trajectories in `$SLURM_TMPDIR` without PDB
+  element corruption, converts structures to Maestro `.mae` via `structconvert`, and
+  emits a structured TSV receipt for 3NF SQLite synchronization.
+=========================================================================================
 """
 
 import argparse
 import json
-import os
 from pathlib import Path
-import shutil
-import subprocess
-import sys
-from typing import Final
 import MDAnalysis as mda
 from rdkit import Chem
-
-# Inject framework root for canonical chem engine
-FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent
-if str(FRAMEWORK_DIR) not in sys.path:
-    sys.path.insert(0, str(FRAMEWORK_DIR))
-
-from cli.core.chem import transfer_array_to_template
+from core.chem.constants import deduce_atom_element
+from core.chem.formats.sdf import read_first_sdf_mol, write_v2000_sdf
+from core.chem.isomorphism import transfer_array_to_template
+from core.runtime.executor import resolve_container_binary, run_isolated_cmd
 
 
 def convert_to_mae(src_path: Path, dst_path: Path) -> None:
@@ -30,40 +27,24 @@ def convert_to_mae(src_path: Path, dst_path: Path) -> None:
     =====================================================================================
     ARCHITECTURAL BOUNDARY: CROSS-RUNTIME ISOLATION CONTRACT
     =====================================================================================
-    This worker runs in the system Conda environment (MDAnalysis + RDKit), whereas Maestro
-    .mae generation requires the proprietary Schrodinger `structconvert` utility inside
-    the Apptainer container (/opt/containers/bin/structconvert).
-    It invokes `structconvert` as an isolated external binary with strict timeout and
-    Fail-Fast output verification.
+    Converts PDB/SDF deliverables into Maestro `.mae` format by invoking the isolated
+    `/opt/containers/bin/structconvert` binary wrapper with strict timeout and output
+    verification.
     =====================================================================================
     """
-    which_sc = shutil.which("structconvert")
-    structconvert_bin = (
-        which_sc
-        if which_sc is not None
-        else "/opt/containers/bin/structconvert"
+    sc_bin = resolve_container_binary(
+        "structconvert", "/opt/containers/bin/structconvert"
     )
-    if Path(structconvert_bin).exists() or which_sc is not None:
-        cmd = [structconvert_bin, str(src_path), str(dst_path)]
-    elif shutil.which("schrodinger") is not None:
-        cmd = ["schrodinger", "run", "structconvert", str(src_path), str(dst_path)]
-    else:
-        raise RuntimeError(
-            "FATAL: Neither 'structconvert' nor 'schrodinger' binary found in PATH!"
-        )
-
-    res = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        env=os.environ.copy(),
-        timeout=600,
-        check=False,
+    run_isolated_cmd(
+        [sc_bin, str(src_path), str(dst_path)],
+        desc=f"structconvert {src_path.name} -> {dst_path.name}",
+        timeout_s=600,
+        env=None,
+        input_text=None,
     )
-    if res.returncode != 0 or not dst_path.exists() or dst_path.stat().st_size == 0:
+    if not dst_path.exists() or dst_path.stat().st_size == 0:
         raise RuntimeError(
-            f"FATAL: structconvert failed for {src_path} -> {dst_path} (exit {res.returncode}):\n"
-            f"{res.stderr}\n{res.stdout}"
+            f"FATAL: structconvert failed to produce non-empty MAE file: {dst_path}"
         )
 
 
@@ -82,14 +63,14 @@ def main() -> None:
     with open(spec_file, "r", encoding="utf-8") as f:
         spec = json.load(f)
 
-    target_name = spec["target_name"]
-    system_name = spec["system_name"]
-    clustering_name = spec["clustering_name"]
-    parent_frame_name = spec["parent_frame_name"]
+    target_name = str(spec["target_name"])
+    system_name = str(spec["system_name"])
+    clustering_name = str(spec["clustering_name"])
+    parent_frame_name = str(spec["parent_frame_name"])
     parent_frame_id = spec["parent_frame_id"]
-    feature_group = spec["feature_group"]
-    align_group = spec["align_group"]
-    dim_reduction = spec["dim_reduction"]
+    feature_group = str(spec["feature_group"])
+    align_group = str(spec["align_group"])
+    dim_reduction = str(spec["dim_reduction"])
 
     ref_pdb_path = Path(spec["ref_pdb"]).resolve()
     clean_xtcs = [str(Path(x).resolve()) for x in spec["clean_xtcs"]]
@@ -97,7 +78,6 @@ def main() -> None:
     if not ref_pdb_path.exists():
         raise FileNotFoundError(f"FATAL: Reference PDB missing: {ref_pdb_path}")
 
-    # Load trajectory and strictly guess missing topology elements to guarantee PDB v3.3 standard compliance
     u = mda.Universe(str(ref_pdb_path), clean_xtcs)
     u.guess_TopologyAttrs(to_guess=["elements", "masses"])
 
@@ -110,15 +90,14 @@ def main() -> None:
     clusters = spec["clusters"] if "clusters" in spec else []
 
     out_base = Path(args.outdir).resolve()
-    receipt_lines = []
+    receipt_lines: list[str] = []
 
     for cl in clusters:
-        rank = cl["rank"]
-        m_frame = cl["medoid_frame"]
-        pop = cl["population"]
-        spread = cl["spread"]
+        rank = int(cl["rank"])
+        m_frame = int(cl["medoid_frame"])
+        pop = float(cl["population"])
+        spread = float(cl["spread"])
 
-        # Monotonic trajectory seek
         u.trajectory[m_frame]
 
         new_frame_name = f"{parent_frame_name}_{clustering_name}_c{rank}"
@@ -156,15 +135,11 @@ def main() -> None:
                     f"FATAL: Molecule '{res_clean}' not found in frame {m_frame} of {system_name}!"
                 )
 
-            tmpl_path = Path(mol_spec["template_sdf"]).resolve()
-            suppl = Chem.SDMolSupplier(str(tmpl_path), removeHs=False, sanitize=False)
-            tmpl_mol = next((m for m in suppl if m is not None), None)
-            if tmpl_mol is None:
-                raise ValueError(
-                    f"FATAL: Failed to read reference SDF template from {tmpl_path}"
-                )
-
+            tmpl_mol = read_first_sdf_mol(
+                Path(str(mol_spec["template_sdf"])), sanitize=False
+            )
             raw_positions = mol_atoms.positions
+
             if is_ion:
                 restored_pose = Chem.Mol(tmpl_mol)
                 restored_pose.GetConformer().SetAtomPosition(
@@ -176,22 +151,13 @@ def main() -> None:
                     ],
                 )
             else:
-                mda_elements = []
-                for a in mol_atoms:
-                    if hasattr(a, "element") and a.element and a.element.strip():
-                        mda_elements.append(a.element.strip().capitalize())
-                    else:
-                        clean_n = "".join(
-                            [c for c in a.name if not c.isdigit()]
-                        ).strip()
-                        mda_elements.append(
-                            clean_n[:2].capitalize()
-                            if len(clean_n) >= 2
-                            and clean_n[:2].capitalize()
-                            in {"Cl", "Br", "Fe", "Mg", "Zn", "Ca", "Na"}
-                            else clean_n[:1].upper()
-                        )
-
+                mda_elements = [
+                    deduce_atom_element(
+                        str(a.name),
+                        str(a.element) if hasattr(a, "element") and a.element else "",
+                    )
+                    for a in mol_atoms
+                ]
                 restored_pose = transfer_array_to_template(
                     template_mol=tmpl_mol,
                     coords=raw_positions,
@@ -204,9 +170,7 @@ def main() -> None:
             pose_sdf = pose_dir / f"{res_clean}_pose.sdf"
             pose_mae = pose_dir / f"{res_clean}_pose.mae"
 
-            with Chem.SDWriter(str(pose_sdf)) as w:
-                w.SetForceV3000(False)
-                w.write(restored_pose)
+            write_v2000_sdf(pose_sdf, [restored_pose])
             convert_to_mae(pose_sdf, pose_mae)
 
             rel_sdf = f"substances/{inchikey}/poses/{pose_name}/{res_clean}_pose.sdf"
@@ -229,7 +193,7 @@ def main() -> None:
                 lig_spec, is_primary_ligand=True
             )
 
-        cof_pose_names = []
+        cof_pose_names: list[str] = []
         for cof in cofactors_spec:
             c_pname, _ = _extract_small_molecule(cof, is_primary_ligand=False)
             cof_pose_names.append(c_pname)
@@ -244,10 +208,6 @@ def main() -> None:
 
     out_receipt = out_base / "extract_medoids_receipt.tsv"
     out_receipt.write_text("\n".join(receipt_lines) + "\n", encoding="utf-8")
-    print(
-        f"[EXTRACT_MEDOIDS] Successfully extracted {len(clusters)} complexes for {system_name}.",
-        flush=True,
-    )
 
 
 if __name__ == "__main__":

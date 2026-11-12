@@ -21,7 +21,7 @@ process RENDER_REPORTS {
 
     script:
     """
-    python3 ${projectDir}/bin/render_cluster_reports.py \\
+    python3 ${projectDir}/workers/analysis/reports.py \\
         --system "${meta.system}" \\
         --struct ${ref_pdb} \\
         --umap ${umap_2d} \\

@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """
-bin/stratify_mmpbsa.py
-Conformation-conditioned MM-PBSA stratification engine.
-Performs Point-to-State projection between independent thermodynamic evaluations
-Delta_G(t_j) and conformational cluster states C(t_j) without synthetic interpolation.
-Computes Boltzmann ensemble aggregate and renders multi-replica color-coded RMSD trajectories.
+=========================================================================================
+MODULE: workers.analysis.stratify
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Conformation-conditioned MM-PBSA stratification engine.
+  Performs bijective Point-to-State projection between independent thermodynamic
+  evaluations `dG(t_j)` and conformational cluster states `C(t_j)` without synthetic
+  interpolation, gating non-equilibrium transition spikes via Exclusion-First plateau
+  detection and computing the Boltzmann ensemble aggregate free energy.
+=========================================================================================
 """
 
 import argparse
@@ -16,73 +21,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from core.chem.constants import BOLTZMANN_KCAL_MOL_K
 
 type StratifyClusterStat = dict[str, int | float]
 type StratifySummary = dict[
     str, str | int | float | list[StratifyClusterStat]
 ]
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Stratify MM-PBSA binding free energy across conformational macro-basins"
-    )
-    parser.add_argument("--system", required=True, help="Canonical system name")
-    parser.add_argument("--labels", required=True, help="Path to cluster_labels.npy")
-    parser.add_argument("--time_map", required=True, help="Path to frame_time_map.json")
-    parser.add_argument(
-        "--replicates_manifest",
-        required=True,
-        help="Path to deterministic JSON manifest mapping replicates to MM-PBSA and RMSD CSV paths",
-    )
-    parser.add_argument(
-        "--temp_k", type=float, required=True, help="Simulation temperature in Kelvin"
-    )
-    parser.add_argument("--paradigm", required=True, help="Plateau detection paradigm")
-    parser.add_argument(
-        "--smoothing_tau_ns",
-        type=float,
-        required=True,
-        help="Zero-phase EMA decay time (ns)",
-    )
-    parser.add_argument(
-        "--significance_z_crit",
-        type=float,
-        required=True,
-        help="Adaptive Z-score threshold",
-    )
-    parser.add_argument(
-        "--dilation_buffer_ns",
-        type=float,
-        required=True,
-        help="Dilation buffer (+/- delta in ns)",
-    )
-    parser.add_argument(
-        "--min_dwell_ns",
-        type=float,
-        required=True,
-        help="Minimum plateau duration (ns)",
-    )
-    parser.add_argument(
-        "--enforce_cluster_continuity",
-        action="store_true",
-        default=False,
-        help="Split plateau if manifold cluster changes",
-    )
-    parser.add_argument(
-        "--out_json", default="stratification_summary.json", help="Output summary JSON"
-    )
-    parser.add_argument(
-        "--out_plot",
-        default="stratified_rmsd_plot.png",
-        help="Output multi-replica plot PNG",
-    )
-    parser.add_argument(
-        "--out_timeseries",
-        default="stratified_timeseries.tsv",
-        help="Output stratified timeseries TSV",
-    )
-    return parser.parse_args()
 
 
 def zero_phase_ema(y: np.ndarray, times: np.ndarray, decay_ns: float) -> np.ndarray:
@@ -126,9 +70,9 @@ def detect_plateaus_exclusion(
     enforce_cluster: bool,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """
-    Exclusion-First plateau gating:
-    Identifies non-equilibrium transition jumps, applies morphological dilation buffer (+/- delta),
-    and validates remaining quiescent intervals with minimum dwell time and cluster continuity.
+    Exclusion-First plateau gating: identifies non-equilibrium transition jumps,
+    applies morphological dilation buffer (`+/- delta`), and validates remaining
+    quiescent intervals with minimum dwell time and cluster continuity.
     """
     n = len(times)
     dt = (times[-1] - times[0]) / float(max(1, n - 1))
@@ -137,15 +81,15 @@ def detect_plateaus_exclusion(
 
     trans_spikes = np.zeros(n, dtype=np.uint8)
 
-    if paradigm in ["adaptive_zscore", "macro_step"]:
+    if paradigm in ("adaptive_zscore", "macro_step"):
         effective_step_thresh = (
             (z_crit * sigma_thermal) if paradigm == "adaptive_zscore" else z_crit
         )
         stride = max(1, int(round(0.20 / dt)))
         sub_n = n // stride
         if sub_n > 4:
-            sub_means = []
-            sub_idxs = []
+            sub_means: list[float] = []
+            sub_idxs: list[int] = []
             for k in range(sub_n):
                 s = k * stride
                 e = min(n, (k + 1) * stride)
@@ -156,8 +100,7 @@ def detect_plateaus_exclusion(
             for k in range(lookahead, len(sub_means) - lookahead):
                 delta_mu = abs(sub_means[k + lookahead] - sub_means[k - lookahead])
                 if delta_mu >= effective_step_thresh:
-                    center_pt = sub_idxs[k]
-                    trans_spikes[center_pt] = 1
+                    trans_spikes[sub_idxs[k]] = 1
     elif paradigm == "running_range":
         w_pts = max(5, int(round(6.0 / dt)))
         half_w = w_pts // 2
@@ -168,31 +111,27 @@ def detect_plateaus_exclusion(
             if val_range >= z_crit:
                 trans_spikes[i] = 1
     else:
-        # Inverted velocity spike
         grad = np.gradient(smoothed, times)
         vel = np.abs(grad)
         trans_spikes[vel >= z_crit] = 1
 
-    # Morphological dilation buffer (+/- delta)
     buf_pts = int(round(buffer_ns / dt))
     excluded_mask = np.zeros(n, dtype=np.uint8)
     if buf_pts > 0:
-        spike_indices = np.where(trans_spikes == 1)[0]
-        for s_idx in spike_indices:
-            s = max(0, s_idx - buf_pts)
-            e = min(n, s_idx + buf_pts + 1)
+        for s_idx in np.where(trans_spikes == 1)[0]:
+            s = max(0, int(s_idx) - buf_pts)
+            e = min(n, int(s_idx) + buf_pts + 1)
             excluded_mask[s:e] = 1
     else:
         excluded_mask = trans_spikes.copy()
 
-    # Plateau candidate is complement
     candidate_plateau = np.where(excluded_mask == 0, 1, 0).astype(np.uint8)
     final_plateau_mask = np.zeros(n, dtype=np.uint8)
 
     in_run = False
     start_idx = 0
     for i in range(n + 1):
-        val = candidate_plateau[i] if i < n else 0
+        val = int(candidate_plateau[i]) if i < n else 0
         if not in_run and val == 1:
             in_run = True
             start_idx = i
@@ -219,8 +158,8 @@ def detect_plateaus_exclusion(
 def load_replicate_mmpbsa_from_manifest(
     manifest_records: list[dict[str, str]],
 ) -> dict[str, pd.DataFrame]:
-    """Loads per-replicate DELTA binding free energy time series strictly from deterministic manifest."""
-    rep_dfs = {}
+    """Loads per-replicate DELTA binding free energy time series from manifest."""
+    rep_dfs: dict[str, pd.DataFrame] = {}
     for rec in manifest_records:
         rep_key = rec["replicate"]
         csv_f = Path(rec["mmpbsa_csv"]).resolve()
@@ -252,7 +191,6 @@ def load_replicate_mmpbsa_from_manifest(
         raise ValueError(
             "FATAL: Zero valid MM-PBSA CSV deliverables parsed from manifest!"
         )
-
     return rep_dfs
 
 
@@ -276,8 +214,6 @@ def stratify_system_mmpbsa(
     Executes conformation-conditioned MM-PBSA stratification in-process, writing
     timeseries TSV, summary JSON, and multi-replica trajectory plot PNG.
     """
-    kb = 0.001987204  # Boltzmann constant in kcal/(mol * K)
-
     labels_p = labels_path.resolve()
     time_map_p = time_map_path.resolve()
 
@@ -295,28 +231,24 @@ def stratify_system_mmpbsa(
             f"FATAL: Inconsistent sample sizes! Labels array has {len(labels)}, time map has {len(time_map)}."
         )
 
-    # 1. Index coordinate frames by replicate and time
     df_coords = pd.DataFrame(time_map)
     df_coords["cluster_id"] = labels
     df_coords["rep_frame"] = df_coords.groupby("replicate").cumcount() + 1
 
-    # 2. Load MM-PBSA samples strictly from manifest
     rep_energies = load_replicate_mmpbsa_from_manifest(manifest_records)
     rmsd_by_rep = {
         rec["replicate"]: Path(rec["rmsd_csv"]).resolve() for rec in manifest_records
     }
 
-    # 3. Load full-resolution RMSD curves and compute Exclusion-First plateau masks
-    replicate_plateau_masks = {}
-    replicate_full_rmsd = {}
-    replicate_smoothed = {}
+    replicate_plateau_masks: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    replicate_full_rmsd: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    replicate_smoothed: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
-    for rep_key in rep_energies.keys():
-        rmsd_file = rmsd_by_rep.get(rep_key)
+    for rep_key in rep_energies:
+        rmsd_file = rmsd_by_rep[rep_key] if rep_key in rmsd_by_rep else None
         if not rmsd_file or not rmsd_file.exists() or rmsd_file.stat().st_size == 0:
             raise FileNotFoundError(
-                f"FATAL: Full-resolution RMSD table missing for {rep_key} at {rmsd_file}! "
-                "Exclusion-First plateau gating requires continuous RMSD trajectory data."
+                f"FATAL: Full-resolution RMSD table missing for {rep_key} at {rmsd_file}!"
             )
 
         df_rmsd_raw = pd.read_csv(rmsd_file)
@@ -342,7 +274,6 @@ def stratify_system_mmpbsa(
         r_times = df_r_clean["Time_ns"].values
         r_vals = df_r_clean["RMSD"].values
 
-        # Map cluster labels onto full-resolution time grid via nearest time lookup
         df_c_r = df_coords[df_coords["replicate"] == rep_key].sort_values("time_ns")
         c_times = df_c_r["time_ns"].values
         c_labels = df_c_r["cluster_id"].values
@@ -367,8 +298,7 @@ def stratify_system_mmpbsa(
         replicate_full_rmsd[rep_key] = (r_times, r_vals)
         replicate_smoothed[rep_key] = (r_times, sm_vals)
 
-    # 4. Exact Bijective Intersection with Plateau Gating
-    stratified_samples = []
+    stratified_samples: list[dict[str, str | float | int | bool]] = []
     for rep_key, df_e in rep_energies.items():
         df_c_rep = df_coords[df_coords["replicate"] == rep_key].copy()
         if df_c_rep.empty:
@@ -378,24 +308,20 @@ def stratify_system_mmpbsa(
             )
 
         df_e_rep = df_e.copy()
-        n_c = len(df_c_rep)
-        n_e = len(df_e_rep)
-
-        if n_c != n_e:
+        if len(df_c_rep) != len(df_e_rep):
             raise ValueError(
-                f"FATAL DATA INTEGRITY VIOLATION for {rep_key}: MM-PBSA evaluated {n_e} samples, "
-                f"but clustering evaluated {n_c} frames! Sampling strides have diverged."
+                f"FATAL DATA INTEGRITY VIOLATION for {rep_key}: MM-PBSA evaluated {len(df_e_rep)} samples, "
+                f"but clustering evaluated {len(df_c_rep)} frames!"
             )
 
         df_c_sorted = df_c_rep.sort_values("time_ns").reset_index(drop=True)
         r_times_full, p_mask_full = replicate_plateau_masks[rep_key]
 
-        for idx in range(n_e):
+        for idx in range(len(df_e_rep)):
             t_sample = float(df_c_sorted.at[idx, "time_ns"])
             c_id = int(df_c_sorted.at[idx, "cluster_id"])
             d_g = float(df_e_rep.iloc[idx]["delta_g"])
 
-            # Exact nearest lookup in full-resolution plateau mask
             n_pos = np.clip(
                 np.searchsorted(r_times_full, t_sample, side="left"),
                 0,
@@ -421,15 +347,10 @@ def stratify_system_mmpbsa(
     df_strat = pd.DataFrame(stratified_samples)
     total_energy_points = len(df_strat)
     df_strat.to_csv(out_timeseries, sep="\t", index=False)
-    print(
-        f"[STRATIFY] Saved complete timeseries with plateau mask -> {out_timeseries}",
-        flush=True,
-    )
 
-    # 5. Statistical Moments Calculation strictly over Quiescent Plateau Frames
-    unique_clusters = sorted(list(set(df_strat["cluster_id"])))
-    cluster_results = []
-    boltzmann_terms = []
+    unique_clusters = sorted(list(set(int(x) for x in df_strat["cluster_id"])))
+    cluster_results: list[StratifyClusterStat] = []
+    boltzmann_terms: list[float] = []
 
     total_plateau_points = int(df_strat["is_plateau"].sum())
     total_samples_all = len(df_strat)
@@ -446,7 +367,6 @@ def stratify_system_mmpbsa(
             else (n_all / total_samples_all)
         )
 
-        # Free energy is evaluated strictly on stationary plateau frames
         eval_data = sub_plat if n_plat > 0 else sub_all
         mean_dg = float(eval_data["delta_g"].mean())
         std_dg = float(eval_data["delta_g"].std(ddof=1)) if len(eval_data) > 1 else 0.0
@@ -460,8 +380,10 @@ def stratify_system_mmpbsa(
             )
 
         if pop_fraction > 0.0:
-            boltzmann_weight = pop_fraction * np.exp(-mean_dg / (kb * temp_k))
-            boltzmann_terms.append(boltzmann_weight)
+            boltzmann_weight = pop_fraction * np.exp(
+                -mean_dg / (BOLTZMANN_KCAL_MOL_K * temp_k)
+            )
+            boltzmann_terms.append(float(boltzmann_weight))
 
         cluster_results.append(
             {
@@ -475,12 +397,12 @@ def stratify_system_mmpbsa(
             }
         )
 
-    # 5. Master Boltzmann Ensemble Free Energy
     sum_weights = sum(boltzmann_terms)
-    if sum_weights > 0:
-        boltzmann_total_dg = float(-kb * temp_k * np.log(sum_weights))
-    else:
-        boltzmann_total_dg = float(df_strat["delta_g"].mean())
+    boltzmann_total_dg = (
+        float(-BOLTZMANN_KCAL_MOL_K * temp_k * np.log(sum_weights))
+        if sum_weights > 0
+        else float(df_strat["delta_g"].mean())
+    )
 
     summary_manifest: StratifySummary = {
         "system": system_name,
@@ -493,8 +415,7 @@ def stratify_system_mmpbsa(
     with open(out_json, "w", encoding="utf-8") as jf:
         json.dump(summary_manifest, jf, indent=2)
 
-    # 6. Render Publication Multi-Replica Color-Coded Trajectory Plot
-    palette = [
+    palette = (
         "#1f77b4",
         "#ff7f0e",
         "#2ca02c",
@@ -504,12 +425,12 @@ def stratify_system_mmpbsa(
         "#e377c2",
         "#7f7f7f",
         "#bcbd22",
-    ]
+    )
     color_map = {
         cid: palette[idx % len(palette)] for idx, cid in enumerate(unique_clusters)
     }
 
-    unique_reps = sorted(list(set(df_coords["replicate"])))
+    unique_reps = sorted(list(set(str(x) for x in df_coords["replicate"])))
     n_reps = len(unique_reps)
 
     n_cols = 2 if n_reps > 1 else 1
@@ -541,11 +462,10 @@ def stratify_system_mmpbsa(
         )
         cluster_assigned = c_labels[nearest_idx]
 
-        # 1. Shaded excluded transition regions (Red)
         in_t = False
         t_start = 0
         for i in range(len(r_times_f) + 1):
-            val = p_mask_f[i] if i < len(r_times_f) else 1
+            val = int(p_mask_f[i]) if i < len(r_times_f) else 1
             if not in_t and val == 0:
                 in_t = True
                 t_start = i
@@ -555,14 +475,12 @@ def stratify_system_mmpbsa(
                     r_times_f[t_start], r_times_f[i - 1], color="red", alpha=0.15, lw=0
                 )
 
-        # 2. Raw RMSD line in background (Muted Gray)
         ax.plot(r_times_f, r_vals_f, color="#666677", lw=0.6, alpha=0.5)
 
-        # 3. Active Plateau runs colored by cluster
         in_p = False
         p_start = 0
         for i in range(len(r_times_f) + 1):
-            val = p_mask_f[i] if i < len(r_times_f) else 0
+            val = int(p_mask_f[i]) if i < len(r_times_f) else 0
             if not in_p and val == 1:
                 in_p = True
                 p_start = i
@@ -570,7 +488,7 @@ def stratify_system_mmpbsa(
                 in_p = False
                 p_end = i
                 c_id = int(cluster_assigned[p_start])
-                col = color_map[c_id] if c_id in color_map else "#00e5ff"
+                col = color_map[c_id]
                 ax.plot(
                     r_times_f[p_start:p_end],
                     sm_vals_f[p_start:p_end],
@@ -578,7 +496,6 @@ def stratify_system_mmpbsa(
                     lw=2.4,
                 )
 
-        # 4. Excluded transition smooth line (Dashed)
         ax.plot(
             r_times_f[p_mask_f == 0],
             sm_vals_f[p_mask_f == 0],
@@ -593,22 +510,18 @@ def stratify_system_mmpbsa(
         ax.set_title(f"{r_key}", fontsize=10, fontweight="bold")
         ax.grid(True, linestyle=":", alpha=0.4)
 
-    y_label = "Ligand RMSD (Å)"
-
-    # Hide unused subplot panels
     for j in range(n_reps, len(axes_flat)):
         axes_flat[j].axis("off")
 
-    # Legend reflecting thermodynamics
     custom_lines = []
     legend_labels = []
     for c_stat in cluster_results:
-        cid = c_stat["cluster_id"]
+        cid = int(c_stat["cluster_id"])
         c_col = color_map[cid]
         line = plt.Line2D([0], [0], color=c_col, lw=2.8)
         lbl = (
-            f"Basin #{cid}: ΔG = {c_stat['delta_g_mean']:.2f} ± {c_stat['delta_g_sem']:.2f} kcal/mol "
-            f"({c_stat['population_fraction']*100:.1f}%, {c_stat['plateau_samples']}/{c_stat['total_samples']} pts)"
+            f"Basin #{cid}: dG = {c_stat['delta_g_mean']:.2f} +- {c_stat['delta_g_sem']:.2f} kcal/mol "
+            f"({c_stat['population_fraction'] * 100:.1f}%, {int(c_stat['plateau_samples'])}/{int(c_stat['total_samples'])} pts)"
         )
         custom_lines.append(line)
         legend_labels.append(lbl)
@@ -635,7 +548,7 @@ def stratify_system_mmpbsa(
     fig.text(
         0.02,
         0.5,
-        y_label,
+        "Ligand RMSD (A)",
         va="center",
         rotation="vertical",
         fontsize=11,
@@ -645,15 +558,31 @@ def stratify_system_mmpbsa(
     plt.savefig(out_plot)
     plt.close()
 
-    print(
-        f"✓ Stratification completed successfully -> {out_json} & {out_plot}",
-        flush=True,
-    )
     return summary_manifest
 
 
 def main() -> None:
-    args = parse_args()
+    parser = argparse.ArgumentParser(
+        description="Stratify MM-PBSA binding free energy across conformational macro-basins"
+    )
+    parser.add_argument("--system", required=True)
+    parser.add_argument("--labels", required=True)
+    parser.add_argument("--time_map", required=True)
+    parser.add_argument("--replicates_manifest", required=True)
+    parser.add_argument("--temp_k", type=float, required=True)
+    parser.add_argument("--paradigm", required=True)
+    parser.add_argument("--smoothing_tau_ns", type=float, required=True)
+    parser.add_argument("--significance_z_crit", type=float, required=True)
+    parser.add_argument("--dilation_buffer_ns", type=float, required=True)
+    parser.add_argument("--min_dwell_ns", type=float, required=True)
+    parser.add_argument(
+        "--enforce_cluster_continuity", action="store_true", default=False
+    )
+    parser.add_argument("--out_json", default="stratification_summary.json")
+    parser.add_argument("--out_plot", default="stratified_rmsd_plot.png")
+    parser.add_argument("--out_timeseries", default="stratified_timeseries.tsv")
+    args = parser.parse_args()
+
     manifest_p = Path(args.replicates_manifest).resolve()
     if not manifest_p.exists():
         raise FileNotFoundError(

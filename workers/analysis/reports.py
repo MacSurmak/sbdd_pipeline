@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """
-bin/render_cluster_reports.py
-Atomic Stage 4: Boltzmann Free Energy Surface (FES) calculation,
-Plotly HTML interactive dashboard, publication PNG, and portable relative PyMOL session.
+=========================================================================================
+MODULE: workers.analysis.reports
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Atomic Stage 3 of Conformational Clustering: computes 2D Boltzmann Free Energy Surfaces
+  `dG(x, y) = -k_B * T * ln(P(x, y) / P_max)` in kcal/mol, generates interactive Plotly
+  HTML dashboards, static publication PNGs, and portable relative-path PyMOL sessions.
+=========================================================================================
 """
 
 import argparse
@@ -17,17 +22,16 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from scipy.ndimage import gaussian_filter
+from core.chem.constants import BOLTZMANN_KCAL_MOL_K
 
 
 def compute_fes_2d(
     c1: np.ndarray, c2: np.ndarray, temp_k: float, bins: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Computes physical Delta G(x, y) = -kB * T * ln(P(x, y) / Pmax) in kcal/mol.
-    Strictly masks unvisited phase space as NaN to render empty background
-    without generating artificial energy plateaus.
+    Computes physical `dG(x, y) = -k_B * T * ln(P(x, y) / P_max)` in kcal/mol.
+    Strictly masks unvisited phase space as `NaN` to avoid artificial energy plateaus.
     """
-    kb = 0.001987204  # Boltzmann constant in kcal / (mol * K)
     hist, xedges, yedges = np.histogram2d(c1, c2, bins=bins, density=True)
     hist = hist.T
 
@@ -37,12 +41,11 @@ def compute_fes_2d(
         raise ValueError("FATAL: Maximum probability density for FES is zero!")
 
     prob = smoothed_hist / max_val
-    # Strictly mask empty phase space (prob < 1e-4) with NaN
     empty_mask = prob < 1e-4
     prob_clean = np.where(empty_mask, np.nan, prob)
 
     with np.errstate(invalid="ignore"):
-        dg = -kb * temp_k * np.log(prob_clean)
+        dg = -BOLTZMANN_KCAL_MOL_K * temp_k * np.log(prob_clean)
         dg -= np.nanmin(dg)
 
     xc = 0.5 * (xedges[:-1] + xedges[1:])
@@ -54,49 +57,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Render thermodynamic reports and portable PyMOL sessions"
     )
-    parser.add_argument("--struct", required=True, help="Clean reference structure PDB")
-    parser.add_argument("--umap", required=True, help="Input umap_2d.npy array")
-    parser.add_argument(
-        "--projections", required=True, help="Input projections.npy array"
-    )
-    parser.add_argument(
-        "--labels", required=True, help="Input cluster_labels.npy array"
-    )
-    parser.add_argument(
-        "--medoids_json", required=True, help="Input medoids_summary.json deliverable"
-    )
-    parser.add_argument(
-        "--time_map", required=True, help="Input frame_time_map.json mapping"
-    )
-    parser.add_argument(
-        "--feature_meta", required=True, help="Input feature_meta.json deliverable"
-    )
-    parser.add_argument(
-        "--align_group", required=True, help="Alignment basis group name"
-    )
-    parser.add_argument(
-        "--cluster_group", required=True, help="Clustering feature group name"
-    )
-    parser.add_argument(
-        "--dim_reduction",
-        required=True,
-        help="Dimensionality reduction method (pca or tica)",
-    )
-    parser.add_argument(
-        "--algorithm",
-        required=True,
-        help="Clustering algorithm name (e.g. auto_kmeans, hdbscan)",
-    )
-    parser.add_argument("--system", required=True, help="Canonical parent system name")
-    parser.add_argument(
-        "--extracted_json",
-        default="",
-        help="Optional extracted_manifest.json with structure deliverables",
-    )
-    parser.add_argument(
-        "--temp_k", type=float, required=True, help="Simulation temperature in Kelvin"
-    )
-    parser.add_argument("--outdir", required=True, help="Output directory for reports")
+    parser.add_argument("--struct", required=True)
+    parser.add_argument("--umap", required=True)
+    parser.add_argument("--projections", required=True)
+    parser.add_argument("--labels", required=True)
+    parser.add_argument("--medoids_json", required=True)
+    parser.add_argument("--time_map", required=True)
+    parser.add_argument("--feature_meta", required=True)
+    parser.add_argument("--align_group", required=True)
+    parser.add_argument("--cluster_group", required=True)
+    parser.add_argument("--dim_reduction", required=True)
+    parser.add_argument("--algorithm", required=True)
+    parser.add_argument("--system", required=True)
+    parser.add_argument("--extracted_json", default="")
+    parser.add_argument("--temp_k", type=float, required=True)
+    parser.add_argument("--outdir", required=True)
     args = parser.parse_args()
 
     outdir = Path(args.outdir).resolve()
@@ -115,7 +90,7 @@ def main() -> None:
         time_map = json.load(f)
 
     n_frames = umap_2d.shape[0]
-    palette = [
+    palette = (
         "#1f77b4",
         "#ff7f0e",
         "#2ca02c",
@@ -125,28 +100,25 @@ def main() -> None:
         "#e377c2",
         "#7f7f7f",
         "#bcbd22",
-    ]
+    )
 
-    # Copy reference PDB into outdir for 100% self-contained relative PyMOL sessions
     ref_pdb = outdir / "reference.pdb"
     shutil.copy2(Path(args.struct).resolve(), ref_pdb)
 
-    # 1. Compute Free Energy Surfaces
     u_xc, u_yc, u_dg = compute_fes_2d(umap_2d[:, 0], umap_2d[:, 1], args.temp_k, 80)
     p_xc, p_yc, p_dg = compute_fes_2d(proj[:, 0], proj[:, 1], args.temp_k, 80)
 
-    # 2. Static Publication Figure
     fig, axes = plt.subplots(2, 2, figsize=(14, 11), dpi=250)
 
     ax1 = axes[0, 0]
     cp1 = ax1.contourf(u_xc, u_yc, u_dg, levels=18, cmap="viridis")
     cbar1 = fig.colorbar(cp1, ax=ax1)
-    cbar1.set_label("ΔG (kcal/mol)")
+    cbar1.set_label("dG (kcal/mol)")
     for m in medoids:
-        f = m["medoid_frame"]
+        f_idx = m["medoid_frame"]
         ax1.scatter(
-            umap_2d[f, 0],
-            umap_2d[f, 1],
+            umap_2d[f_idx, 0],
+            umap_2d[f_idx, 1],
             marker="*",
             s=180,
             color="red",
@@ -154,14 +126,14 @@ def main() -> None:
             zorder=5,
         )
         ax1.text(
-            umap_2d[f, 0] + 0.2,
-            umap_2d[f, 1] + 0.2,
+            umap_2d[f_idx, 0] + 0.2,
+            umap_2d[f_idx, 1] + 0.2,
             f"#{m['rank']} ({m['population_pct']}%)",
             color="white",
             fontweight="bold",
             fontsize=9,
         )
-    ax1.set_title("1. Free Energy Surface ΔG on UMAP (kcal/mol)", fontweight="bold")
+    ax1.set_title("1. Free Energy Surface dG on UMAP (kcal/mol)", fontweight="bold")
     ax1.set_xlabel("UMAP 1")
     ax1.set_ylabel("UMAP 2")
 
@@ -186,12 +158,12 @@ def main() -> None:
     ax3 = axes[1, 0]
     cp3 = ax3.contourf(p_xc, p_yc, p_dg, levels=18, cmap="viridis")
     cbar3 = fig.colorbar(cp3, ax=ax3)
-    cbar3.set_label("ΔG (kcal/mol)")
+    cbar3.set_label("dG (kcal/mol)")
     for m in medoids:
-        f = m["medoid_frame"]
+        f_idx = m["medoid_frame"]
         ax3.scatter(
-            proj[f, 0],
-            proj[f, 1],
+            proj[f_idx, 0],
+            proj[f_idx, 1],
             marker="*",
             s=180,
             color="red",
@@ -199,14 +171,14 @@ def main() -> None:
             zorder=5,
         )
         ax3.text(
-            proj[f, 0] + 0.8,
-            proj[f, 1] + 0.8,
+            proj[f_idx, 0] + 0.8,
+            proj[f_idx, 1] + 0.8,
             f"#{m['rank']}",
             color="white",
             fontweight="bold",
             fontsize=9,
         )
-    ax3.set_title("3. Free Energy Surface ΔG on Component Space", fontweight="bold")
+    ax3.set_title("3. Free Energy Surface dG on Component Space", fontweight="bold")
     ax3.set_xlabel("Component 1")
     ax3.set_ylabel("Component 2")
 
@@ -216,11 +188,7 @@ def main() -> None:
     bottom_vals = np.zeros(len(medoids))
     for r in unique_reps:
         counts = [
-            (
-                int(m["replicate_breakdown"][r])
-                if r in m["replicate_breakdown"]
-                else 0
-            )
+            int(m["replicate_breakdown"][r]) if r in m["replicate_breakdown"] else 0
             for m in medoids
         ]
         ax4.bar(
@@ -240,7 +208,6 @@ def main() -> None:
     plt.savefig(png_path)
     plt.close()
 
-    # 3. Interactive Plotly Dashboard
     step = max(1, n_frames // 10000)
     sub = slice(0, n_frames, step)
 
@@ -263,7 +230,7 @@ def main() -> None:
                 y=umap_2d[sub][sub_mask, 1],
                 mode="markers",
                 name=f"Basin #{m['rank']} ({m['population_pct']}%)",
-                marker=dict(size=3, color=col, opacity=0.6),
+                marker={"size": 3, "color": col, "opacity": 0.6},
             ),
             row=1,
             col=1,
@@ -274,7 +241,7 @@ def main() -> None:
                 y=proj[sub][sub_mask, 1],
                 mode="markers",
                 name=f"Basin #{m['rank']} ({m['population_pct']}%)",
-                marker=dict(size=3, color=col, opacity=0.6),
+                marker={"size": 3, "color": col, "opacity": 0.6},
                 showlegend=False,
             ),
             row=1,
@@ -282,20 +249,20 @@ def main() -> None:
         )
 
     for m in medoids:
-        f = m["medoid_frame"]
+        f_idx = m["medoid_frame"]
         fig_html.add_trace(
             go.Scatter(
-                x=[umap_2d[f, 0]],
-                y=[umap_2d[f, 1]],
+                x=[umap_2d[f_idx, 0]],
+                y=[umap_2d[f_idx, 1]],
                 mode="markers+text",
                 text=[f"#{m['rank']}"],
                 textposition="top center",
-                marker=dict(
-                    size=14,
-                    color="red",
-                    symbol="star",
-                    line=dict(color="black", width=1.5),
-                ),
+                marker={
+                    "size": 14,
+                    "color": "red",
+                    "symbol": "star",
+                    "line": {"color": "black", "width": 1.5},
+                },
                 name=f"Medoid #{m['rank']}",
             ),
             row=1,
@@ -303,17 +270,17 @@ def main() -> None:
         )
         fig_html.add_trace(
             go.Scatter(
-                x=[proj[f, 0]],
-                y=[proj[f, 1]],
+                x=[proj[f_idx, 0]],
+                y=[proj[f_idx, 1]],
                 mode="markers+text",
                 text=[f"#{m['rank']}"],
                 textposition="top center",
-                marker=dict(
-                    size=14,
-                    color="red",
-                    symbol="star",
-                    line=dict(color="black", width=1.5),
-                ),
+                marker={
+                    "size": 14,
+                    "color": "red",
+                    "symbol": "star",
+                    "line": {"color": "black", "width": 1.5},
+                },
                 showlegend=False,
             ),
             row=1,
@@ -329,7 +296,6 @@ def main() -> None:
     html_path = outdir / "macro_clustering_interactive.html"
     fig_html.write_html(str(html_path))
 
-    # 4. Portable PyMOL Session Script (STRICTLY RELATIVE PATHS)
     pml_lines = [
         "# PyMOL Centroid Inspection Session (Fully Portable)",
         "reinitialize",
@@ -339,7 +305,7 @@ def main() -> None:
         "set cartoon_transparency, 0.4, reference_pdb",
         "",
     ]
-    pymol_colors = [
+    pymol_colors = (
         "cyan",
         "orange",
         "palegreen",
@@ -349,13 +315,12 @@ def main() -> None:
         "lightblue",
         "lightpink",
         "wheat",
-    ]
+    )
     for m in medoids:
         rank = m["rank"]
         pop = m["population_pct"]
         col = pymol_colors[(rank - 1) % len(pymol_colors)]
         obj_name = f"centroid_{rank}_{pop:.1f}pct"
-
         pml_lines.extend(
             [
                 f"load centroid_{rank}_complex.pdb, {obj_name}",
@@ -369,7 +334,7 @@ def main() -> None:
     pml_lines.extend(["zoom reference_pdb, buffer=5.0", "util.cnc"])
 
     pml_path = outdir / "inspect_clusters.pml"
-    pml_path.write_text("\n".join(pml_lines) + "\n")
+    pml_path.write_text("\n".join(pml_lines) + "\n", encoding="utf-8")
 
     extracted_structures = []
     if (
@@ -397,8 +362,6 @@ def main() -> None:
     }
     with open(outdir / "clusters_manifest.json", "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
-
-    print(f"✓ Generated reports and portable PyMOL session in {outdir}", flush=True)
 
 
 if __name__ == "__main__":
