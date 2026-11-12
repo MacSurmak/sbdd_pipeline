@@ -16,6 +16,7 @@ KEY ARCHITECTURAL INVARIANTS:
 =========================================================================================
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,20 @@ type ConfigValue = (
 type ConfigDict = dict[str, ConfigValue]
 
 console: Final[Console] = Console()
+
+PLAN_FLAG_KEYS: Final[tuple[str, ...]] = (
+    "plan",
+    "heal_plan",
+    "dock_plan",
+    "rescore_plan",
+    "param_plan",
+    "md_plan",
+    "clean_plan",
+    "metrics_plan",
+    "cluster_plan",
+    "extract_medoids_plan",
+    "mmpbsa_plan",
+)
 
 
 def clean_shared_scratch(workdir: str, verbose: bool) -> None:
@@ -48,11 +63,85 @@ def clean_shared_scratch(workdir: str, verbose: bool) -> None:
         console.print(f"[dim]No scratch directory found at {scratch_dir}[/dim]")
 
 
+def _coerce_param_scalar(raw_val: str) -> str | int | float | bool:
+    """Deterministically coerces CLI string tokens into typed JSON scalars for `-params-file`."""
+    s = raw_val.strip()
+    if s.lower() == "true":
+        return True
+    if s.lower() == "false":
+        return False
+    if s.lstrip("-").isdigit():
+        return int(s)
+    parts = s.lstrip("-").split(".")
+    if (
+        len(parts) == 2
+        and parts[0].isdigit()
+        and parts[1].isdigit()
+    ):
+        return float(s)
+    return s
+
+
+def _materialize_params_file(
+    entrypoint: str, extra_args: list[str], project_dir: Path
+) -> Path:
+    """
+    Consolidates all orchestration routing (`entry`, `project_name`, `outdir`, `queue`)
+    and Slurm hardware resource limits directly into the JSON plan file so Nextflow is
+    invoked with `-params-file <plan.json>` and zero `--flag` CLI arguments.
+    """
+    parsed_params: ConfigDict = {"entry": entrypoint}
+    i = 0
+    while i < len(extra_args):
+        token = extra_args[i]
+        if token.startswith("--") and (i + 1) < len(extra_args):
+            key = token[2:]
+            parsed_params[key] = _coerce_param_scalar(extra_args[i + 1])
+            i += 2
+        else:
+            i += 1
+
+    target_plan_path: Path | None = None
+    for pk in PLAN_FLAG_KEYS:
+        if pk in parsed_params and isinstance(parsed_params[pk], str):
+            cand = Path(str(parsed_params[pk])).resolve()
+            if cand.exists():
+                target_plan_path = cand
+                break
+
+    if target_plan_path is None:
+        target_plan_path = (project_dir / f"{entrypoint}_params.json").resolve()
+        target_plan_path.write_text(
+            json.dumps(parsed_params, indent=2), encoding="utf-8"
+        )
+        return target_plan_path
+
+    existing_raw = json.loads(target_plan_path.read_text(encoding="utf-8"))
+    if isinstance(existing_raw, dict):
+        merged_payload: ConfigDict = {}
+        for k, v in parsed_params.items():
+            merged_payload[k] = v
+        for k, v in existing_raw.items():
+            merged_payload[k] = v
+    elif isinstance(existing_raw, list):
+        merged_payload = dict(parsed_params)
+        merged_payload["items"] = existing_raw
+    else:
+        raise ValueError(
+            f"FATAL: Plan JSON {target_plan_path} must be a JSON object or array!"
+        )
+
+    target_plan_path.write_text(
+        json.dumps(merged_payload, indent=2), encoding="utf-8"
+    )
+    return target_plan_path
+
+
 def _resolve_entrypoint_session_id(
-    scratch_base: Path, entrypoint: str
+    scratch_base: Path, entrypoint: str, plan_name: str
 ) -> str | None:
     """
-    Finds the most recent Nextflow session UUID for a specific `--entry <workflow>`
+    Finds the most recent Nextflow session UUID for a specific plan or entrypoint
     in `.nextflow/history` so independent subcommands never clobber each other's `-resume` state.
     """
     history_file = scratch_base / ".nextflow" / "history"
@@ -62,7 +151,9 @@ def _resolve_entrypoint_session_id(
     lines = history_file.read_text(encoding="utf-8", errors="ignore").splitlines()
     for line in reversed(lines):
         parts = line.split("\t")
-        if len(parts) >= 7 and target_token in parts[6]:
+        if len(parts) >= 7 and (
+            plan_name in parts[6] or target_token in parts[6]
+        ):
             session_id = parts[5].strip()
             if (
                 session_id
@@ -83,7 +174,7 @@ def execute_nextflow(
 ) -> int:
     """
     Invokes the Nextflow DSL2 orchestrator from the immutable `FRAMEWORK_DIR` source tree
-    with isolated `NXF_HOME` and `NXF_WORK` environment variables.
+    using `-params-file <plan.json>` with zero `--flag` CLI arguments.
     """
     target_main = FRAMEWORK_DIR / "main.nf"
 
@@ -118,6 +209,8 @@ def execute_nextflow(
     reports_dir.mkdir(parents=True, exist_ok=True)
     log_file = reports_dir / f"nextflow_{entrypoint}.log"
 
+    params_file = _materialize_params_file(entrypoint, extra_args, project_dir)
+
     env = os.environ.copy()
     env["NXF_HOME"] = str(scratch_nxf_home.resolve())
     env["NXF_WORK"] = str(scratch_work.resolve())
@@ -132,18 +225,18 @@ def execute_nextflow(
         str(scratch_work.resolve()),
         "-profile",
         profile,
-        "--entry",
-        entrypoint,
+        "-params-file",
+        str(params_file.resolve()),
     ]
 
     if resume:
-        session_uuid = _resolve_entrypoint_session_id(scratch_base, entrypoint)
+        session_uuid = _resolve_entrypoint_session_id(
+            scratch_base, entrypoint, params_file.name
+        )
         if session_uuid:
             cmd.extend(["-resume", session_uuid])
         else:
             cmd.append("-resume")
-
-    cmd.extend(extra_args)
 
     console.rule(
         f"[bold cyan]Nextflow Orchestrator: {entrypoint.upper()} ({profile.upper()})[/bold cyan]"

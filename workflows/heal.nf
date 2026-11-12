@@ -10,8 +10,9 @@ workflow HEAL_WF {
     
     def planFile = file(params.heal_plan)
     def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+    def itemsList = planData instanceof Map ? planData.items : planData
 
-    ch_tasks = Channel.fromList(planData).map { task ->
+    ch_tasks = Channel.fromList(itemsList).map { task ->
         def raw_pdb = file(task.path_raw)
         if (!raw_pdb.exists()) error "FATAL: Raw PDB not found: ${task.path_raw}"
 

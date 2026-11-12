@@ -49,7 +49,8 @@ workflow ANALYZE_WF {
     } else if (params.extract_medoids_plan) {
         // MODE 1.5: Distributed Slurm Extraction of Medoid Complexes
         def planFile = file(params.extract_medoids_plan)
-        def planList = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def planList = planData instanceof Map ? planData.items : planData
 
         ch_medoids_in = Channel.fromList(planList).map { item ->
             def meta = [

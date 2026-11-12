@@ -281,7 +281,9 @@ def run_extract_medoids(
         return
 
     plan_file = cwd / "extract_medoids_plan.json"
-    plan_file.write_text(json.dumps(plan_tasks, indent=2), encoding="utf-8")
+    plan_file.write_text(
+        json.dumps({"items": plan_tasks}, indent=2), encoding="utf-8"
+    )
 
     receipt_file = cwd / "extract_medoids_receipt.tsv"
     receipt_file.unlink(missing_ok=True)
