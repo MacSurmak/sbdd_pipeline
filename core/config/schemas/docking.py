@@ -107,12 +107,76 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
 
 
 def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
-    """Validates and constructs the embedded `config` dictionary for `rescore_plan.json`."""
+    """
+    Validates the `rescore` section from `project.yaml` and constructs the embedded
+    configuration dictionary for `rescore_plan.json`.
+    """
+    rescore_cfg = require_section(config, "rescore", "project.yaml")
+
+    for req_k in (
+        "top_n",
+        "poses_per_substance",
+        "ranking_metric",
+        "batch_size",
+        "job_type",
+    ):
+        if req_k not in rescore_cfg or rescore_cfg[req_k] is None:
+            raise ValueError(
+                f"FATAL: Required parameter 'rescore.{req_k}' is missing in project.yaml!"
+            )
+
+    top_n_raw = str(rescore_cfg["top_n"]).strip().lower()
+    if top_n_raw != "all":
+        if not top_n_raw.isdigit() or int(top_n_raw) <= 0:
+            raise ValueError(
+                f"FATAL: 'rescore.top_n' must be a positive integer or 'all', got: '{rescore_cfg['top_n']}'!"
+            )
+
+    pps = str(rescore_cfg["poses_per_substance"]).strip().lower()
+    if pps not in ("best", "all"):
+        raise ValueError(
+            f"FATAL: 'rescore.poses_per_substance' must be 'best' or 'all', got: '{pps}'!"
+        )
+
+    metric = str(rescore_cfg["ranking_metric"]).strip().lower()
+    valid_metrics = (
+        "ultimate_score",
+        "unidock_vina",
+        "glide",
+        "cnn_affinity",
+        "cnn_score",
+    )
+    if metric not in valid_metrics:
+        raise ValueError(
+            f"FATAL: 'rescore.ranking_metric' must be one of {valid_metrics}, got: '{metric}'!"
+        )
+
+    b_size = int(str(rescore_cfg["batch_size"]))
+    if b_size <= 0:
+        raise ValueError(
+            f"FATAL: 'rescore.batch_size' must be a positive integer, got: {b_size}!"
+        )
+
+    j_type = str(rescore_cfg["job_type"]).strip().upper()
+    if j_type not in ("ENERGY", "REAL_MIN"):
+        raise ValueError(
+            f"FATAL: 'rescore.job_type' must be 'ENERGY' or 'REAL_MIN', got: '{j_type}'!"
+        )
+
     mem_cfg = optional_section(config, "membrane")
+    is_mem = (
+        bool(mem_cfg["enabled"])
+        if ("enabled" in mem_cfg and mem_cfg["enabled"] is not None)
+        else False
+    )
+
     return {
-        "membrane": bool(mem_cfg["enabled"]) if "enabled" in mem_cfg else False,
-        "prime_job_type": "ENERGY",
-        "mmgbsa_batch_size": 10,
+        "top_n": top_n_raw,
+        "poses_per_substance": pps,
+        "ranking_metric": metric,
+        "batch_size": b_size,
+        "job_type": j_type,
+        "membrane": is_mem,
     }
 
 
