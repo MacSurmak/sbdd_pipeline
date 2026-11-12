@@ -345,159 +345,24 @@ def build_mmpbsa_config_dict(config: ConfigDict) -> ConfigDict:
 
 
 def build_analyze_args(config: ConfigDict) -> list[str]:
-    """Validates and builds Nextflow CLI arguments for the `md-analyze` workflow."""
+    """
+    Validates analysis configuration and returns strictly Slurm hardware resource
+    limits for MM-PBSA. All scientific parameters travel inside plan JSON files.
+    """
+    _ = build_clean_config_dict(config)
+    _ = build_metrics_config_dict(config)
+    _ = build_cluster_config_dict(config)
     args: list[str] = []
-    md_cfg = require_section(config, "md_simulation", "md.yaml")
-    metrics = require_section(md_cfg, "metrics", "md.yaml")
-    for k, flag in (
-        ("heavy_cutoff", "--metric_heavy"),
-        ("hyd_cutoff", "--metric_hyd"),
-        ("pol_cutoff", "--metric_pol"),
-    ):
-        if k not in metrics or metrics[k] is None:
-            raise ValueError(
-                f"FATAL: 'md_simulation.metrics.{k}' is required in md.yaml!"
-            )
-        args.extend([flag, str(metrics[k])])
-
-    for pbc_k in ("pbc_center", "pbc_extract"):
-        if pbc_k not in md_cfg or not md_cfg[pbc_k]:
-            raise ValueError(
-                f"FATAL: 'md_simulation.{pbc_k}' is required in md.yaml!"
-            )
-        args.extend([f"--{pbc_k}", str(md_cfg[pbc_k])])
-
-    sys_build = require_section(md_cfg, "system_build", "md.yaml")
-    if (
-        "water_names" not in sys_build
-        or not isinstance(sys_build["water_names"], list)
-        or not sys_build["water_names"]
-    ):
-        raise ValueError(
-            "FATAL: 'md_simulation.system_build.water_names' must be a non-empty list in md.yaml!"
-        )
-    if (
-        "ion_names" not in sys_build
-        or not isinstance(sys_build["ion_names"], list)
-        or not sys_build["ion_names"]
-    ):
-        raise ValueError(
-            "FATAL: 'md_simulation.system_build.ion_names' must be a non-empty list in md.yaml!"
-        )
-    water_list = [str(x) for x in sys_build["water_names"]]
-    ion_list = [str(x) for x in sys_build["ion_names"]]
-    args.extend(["--water_names", ",".join(water_list)])
-    args.extend(["--ion_names", ",".join(ion_list)])
-
-    mem_cfg = require_section(config, "membrane", "membrane.yaml")
-    if "enabled" not in mem_cfg or mem_cfg["enabled"] is None:
-        raise ValueError("FATAL: 'membrane.enabled' is required in membrane.yaml!")
-    if bool(mem_cfg["enabled"]):
-        args.extend(["--membrane", "true"])
-        if (
-            "lipid_names" not in mem_cfg
-            or not isinstance(mem_cfg["lipid_names"], list)
-            or not mem_cfg["lipid_names"]
-        ):
-            raise ValueError(
-                "FATAL: 'membrane.lipid_names' must be a non-empty list in membrane.yaml!"
-            )
-        lipid_list = [str(x) for x in mem_cfg["lipid_names"]]
-        args.extend(["--lipid_names", ",".join(lipid_list)])
-        if "thickness" in mem_cfg and mem_cfg["thickness"] is not None:
-            args.extend(["--membrane_thickness", str(mem_cfg["thickness"])])
-    else:
-        args.extend(["--membrane", "false"])
-        args.extend(["--lipid_names", ""])
-
-    val_sampling = validate_analysis_sampling_config(config)
-    args.extend(
-        [
-            "--analysis_start_ns",
-            str(val_sampling["start_ns"]),
-            "--analysis_sample_interval_ps",
-            str(val_sampling["sample_interval_ps"]),
-        ]
-    )
 
     mmpbsa_cfg = optional_section(config, "mmpbsa")
     if "enabled" in mmpbsa_cfg and bool(mmpbsa_cfg["enabled"]):
-        val_mmpbsa = validate_mmpbsa_config(config)
+        val_m = validate_mmpbsa_config(config)
         args.extend(
             [
-                "--per_residue_decomp",
-                "true" if bool(val_mmpbsa["per_residue_decomp"]) else "false",
-                "--mmpbsa_method",
-                str(val_mmpbsa["method"]),
-                "--mmpbsa_gb_model",
-                str(val_mmpbsa["gb_model"]),
-                "--mmpbsa_emem",
-                str(val_mmpbsa["emem"]),
-                "--mmpbsa_indi",
-                str(val_mmpbsa["indi"]),
-                "--mmpbsa_fillratio",
-                str(val_mmpbsa["pb_fillratio"]),
                 "--mmpbsa_cpus",
-                str(val_mmpbsa["cpus"]),
+                str(val_m["cpus"]),
                 "--mmpbsa_mem_gb",
-                str(val_mmpbsa["memory_gb"]),
+                str(val_m["memory_gb"]),
             ]
         )
-
-    prod = optional_section(md_cfg, "production")
-    temp = (
-        prod["temperature"]
-        if ("temperature" in prod and prod["temperature"] is not None)
-        else (
-            mmpbsa_cfg["temperature"]
-            if ("temperature" in mmpbsa_cfg and mmpbsa_cfg["temperature"] is not None)
-            else None
-        )
-    )
-    salt = (
-        sys_build["salt_conc"]
-        if ("salt_conc" in sys_build and sys_build["salt_conc"] is not None)
-        else (
-            mmpbsa_cfg["salt_conc"]
-            if ("salt_conc" in mmpbsa_cfg and mmpbsa_cfg["salt_conc"] is not None)
-            else None
-        )
-    )
-    if temp is not None:
-        args.extend(["--md_temperature", str(temp)])
-    if salt is not None:
-        args.extend(["--md_salt_conc", str(salt)])
-
-    cluster_cfg = optional_section(md_cfg, "clustering")
-    if cluster_cfg:
-        val_cluster = validate_clustering_config(config)
-        args.extend(
-            [
-                "--cluster_align_group",
-                str(val_cluster["align_group"]),
-                "--cluster_feature_group",
-                str(val_cluster["cluster_group"]),
-                "--cluster_dim_reduction",
-                str(val_cluster["dim_reduction"]),
-                "--cluster_algorithm",
-                str(val_cluster["algorithm"]),
-                "--cluster_rmsd_cutoff",
-                str(val_cluster["rmsd_cutoff"]),
-                "--cluster_tica_lag_ns",
-                str(val_cluster["tica_lag_ns"]),
-                "--cluster_variance_cutoff",
-                str(val_cluster["variance_cutoff"]),
-                "--cluster_n_clusters",
-                str(val_cluster["n_clusters"]),
-                "--cluster_pocket_radius",
-                str(val_cluster["pocket_radius"]),
-                "--cluster_min_pop",
-                str(val_cluster["min_cluster_population"]),
-                "--cluster_temp_k",
-                str(val_cluster["temp_k"]),
-                "--cluster_auto_promote",
-                "true" if bool(val_cluster["auto_promote"]) else "false",
-            ]
-        )
-
     return args
