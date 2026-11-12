@@ -84,10 +84,16 @@ def render_screening_tables(
         show_header=True,
     )
     overview_table.add_column("Frame", style="bold cyan")
+    has_mmgbsa = any(
+        ("g_mmgbsa" in r and r["g_mmgbsa"] is not None)
+        or ("u_mmgbsa" in r and r["u_mmgbsa"] is not None)
+        for r in summary_rows
+    )
+
     if dual_engine:
         overview_table.add_column("Docked (Glide / UniDock)", justify="center")
         overview_table.add_column(
-            "Consensus Poses (dRMSD <= 2.0 A)", justify="center", style="bold green"
+            "dRMSD <= 2.0 A (Info)", justify="center", style="bold green"
         )
         overview_table.add_column("GlideScore (Best / Median)", justify="right")
         overview_table.add_column("UniDock Vina (Best / Median)", justify="right")
@@ -96,9 +102,6 @@ def render_screening_tables(
         )
     elif has_unidock:
         overview_table.add_column("Substances Docked", justify="center")
-        overview_table.add_column(
-            "Converged Basins (>= 4 poses)", justify="center", style="bold green"
-        )
         overview_table.add_column("UniDock Vina (Best / Median)", justify="right")
         overview_table.add_column(
             "CNNscore (Best / Median)", justify="right", style="magenta"
@@ -106,9 +109,6 @@ def render_screening_tables(
         overview_table.add_column("CNNaffinity (Best / Median)", justify="right")
     else:
         overview_table.add_column("Substances Docked", justify="center")
-        overview_table.add_column(
-            "Converged Basins (>= 4 poses)", justify="center", style="bold green"
-        )
         overview_table.add_column("GlideScore (Best / Median)", justify="right")
         overview_table.add_column(
             "CNNscore (Best / Median)", justify="right", style="magenta"
@@ -171,27 +171,17 @@ def render_screening_tables(
                 cnn_stat_str,
             )
         elif has_unidock:
-            dense_cnt = sum(
-                1 for r in f_rows if r["c_size"] is not None and int(r["c_size"]) >= 4
-            )
-            dense_pct = (100.0 * dense_cnt / len(f_rows)) if f_rows else 0.0
             overview_table.add_row(
                 f_name,
                 str(len(u_vals)),
-                f"{dense_cnt}/{len(f_rows)} ({dense_pct:.1f}%)",
                 u_stat_str,
                 cnn_stat_str,
                 aff_stat_str,
             )
         else:
-            dense_cnt = sum(
-                1 for r in f_rows if r["c_size"] is not None and int(r["c_size"]) >= 4
-            )
-            dense_pct = (100.0 * dense_cnt / len(f_rows)) if f_rows else 0.0
             overview_table.add_row(
                 f_name,
                 str(len(g_vals)),
-                f"{dense_cnt}/{len(f_rows)} ({dense_pct:.1f}%)",
                 g_stat_str,
                 cnn_stat_str,
             )
@@ -219,7 +209,7 @@ def render_screening_tables(
 
     top_k = min(25, len(dedup_rows))
     table = Table(
-        title=f"Top-{top_k} Unique Substances in Best Frame (Ensemble Clustered | Total DB Records: {total_modes_saved})",
+        title=f"Top-{top_k} Unique Substances in Best Frame (Total DB Modes: {total_modes_saved})",
         show_header=True,
     )
     table.add_column("Rank", justify="right", style="bold")
@@ -227,12 +217,16 @@ def render_screening_tables(
     table.add_column("Substance", style="bold")
 
     if dual_engine:
-        table.add_column("Basin Modes (G/U)", justify="center", style="dim")
+        table.add_column("Best Mode (G/U)", justify="center", style="dim")
         table.add_column("Glide Score", justify="right")
         table.add_column("Glide CNNscore (aff)", justify="right")
+        if has_mmgbsa:
+            table.add_column("Glide MM-GBSA", justify="right", style="bold yellow")
         table.add_column("UniDock Vina", justify="right")
         table.add_column("UniDock CNNscore (aff)", justify="right")
-        table.add_column("Basin dRMSD (A)", justify="center")
+        if has_mmgbsa:
+            table.add_column("UniDock MM-GBSA", justify="right", style="bold yellow")
+        table.add_column("dRMSD (A)", justify="center")
         table.add_column("Ultimate Score", justify="right", style="bold magenta")
 
         for rank_idx, r in enumerate(dedup_rows[:top_k], start=1):
@@ -249,31 +243,42 @@ def render_screening_tables(
             pair_rmsd_val = (
                 float(r["pair_rmsd"]) if r["pair_rmsd"] is not None else None
             )
-            modes_str = (
-                f"#{r['g_mode']}/#{r['u_mode']} ({r['c_size']}p/{r['n_clust']}c)"
-            )
-            table.add_row(
+            modes_str = f"#{r['g_mode']} / #{r['u_mode']}"
+            row_cells = [
                 str(rank_idx),
                 str(r["frame"]),
                 str(r["title"]),
                 modes_str,
                 format_metric(r["g_score"]),
                 g_cnn_str,
-                format_metric(r["u_vina"]),
-                u_cnn_str,
-                color_rmsd(pair_rmsd_val),
-                format_metric(r["ult_score"]),
+            ]
+            if has_mmgbsa:
+                row_cells.append(
+                    format_metric(r["g_mmgbsa"] if "g_mmgbsa" in r else None)
+                )
+            row_cells.extend([format_metric(r["u_vina"]), u_cnn_str])
+            if has_mmgbsa:
+                row_cells.append(
+                    format_metric(r["u_mmgbsa"] if "u_mmgbsa" in r else None)
+                )
+            row_cells.extend(
+                [color_rmsd(pair_rmsd_val), format_metric(r["ult_score"])]
             )
+            table.add_row(*row_cells)
     elif has_unidock:
-        table.add_column("Basin Mode", justify="center", style="dim")
+        table.add_column("Best Mode", justify="center", style="dim")
         table.add_column("UniDock Vina (kcal/mol)", justify="right")
         table.add_column("CNNscore (Validity)", justify="right", style="green")
         table.add_column("CNNaffinity (pKd)", justify="right")
+        if has_mmgbsa:
+            table.add_column(
+                "MM-GBSA (kcal/mol)", justify="right", style="bold yellow"
+            )
         table.add_column("Ultimate Score", justify="right", style="bold magenta")
 
         for rank_idx, r in enumerate(dedup_rows[:top_k], start=1):
-            modes_str = f"#{r['u_mode']} ({r['c_size']}p/{r['n_clust']}c)"
-            table.add_row(
+            modes_str = f"#{r['u_mode']}"
+            row_cells = [
                 str(rank_idx),
                 str(r["frame"]),
                 str(r["title"]),
@@ -281,18 +286,27 @@ def render_screening_tables(
                 format_metric(r["u_vina"]),
                 format_metric(r["u_cnn_sc"]),
                 format_metric(r["u_cnn_aff"]),
-                format_metric(r["ult_score"]),
-            )
+            ]
+            if has_mmgbsa:
+                row_cells.append(
+                    format_metric(r["u_mmgbsa"] if "u_mmgbsa" in r else None)
+                )
+            row_cells.append(format_metric(r["ult_score"]))
+            table.add_row(*row_cells)
     else:
-        table.add_column("Basin Mode", justify="center", style="dim")
+        table.add_column("Best Mode", justify="center", style="dim")
         table.add_column("Glide Score (kcal/mol)", justify="right")
         table.add_column("CNNscore (Validity)", justify="right", style="green")
         table.add_column("CNNaffinity (pKd)", justify="right")
+        if has_mmgbsa:
+            table.add_column(
+                "MM-GBSA (kcal/mol)", justify="right", style="bold yellow"
+            )
         table.add_column("Ultimate Score", justify="right", style="bold magenta")
 
         for rank_idx, r in enumerate(dedup_rows[:top_k], start=1):
-            modes_str = f"#{r['g_mode']} ({r['c_size']}p/{r['n_clust']}c)"
-            table.add_row(
+            modes_str = f"#{r['g_mode']}"
+            row_cells = [
                 str(rank_idx),
                 str(r["frame"]),
                 str(r["title"]),
@@ -300,8 +314,13 @@ def render_screening_tables(
                 format_metric(r["g_score"]),
                 format_metric(r["g_cnn_sc"]),
                 format_metric(r["g_cnn_aff"]),
-                format_metric(r["ult_score"]),
-            )
+            ]
+            if has_mmgbsa:
+                row_cells.append(
+                    format_metric(r["g_mmgbsa"] if "g_mmgbsa" in r else None)
+                )
+            row_cells.append(format_metric(r["ult_score"]))
+            table.add_row(*row_cells)
 
     console.print(
         f"\n[bold green]✓ Virtual Screening Run '{run_name}' saved to 3NF DB ({total_modes_saved} records across {len(summary_rows)} pair(s), 0 Systems spammed).[/bold green]\n"
@@ -319,7 +338,12 @@ def render_redocking_table(
     summary_rows: list[dict[str, float | int | str | None]],
     total_modes_saved: int,
 ) -> None:
-    """Renders the 1-to-1 redocking validation table with In-Situ RMSD verdicts."""
+    """Renders the 1-to-1 redocking validation table with In-Situ RMSD verdicts and optional MM-GBSA."""
+    has_mmgbsa = any(
+        ("g_mmgbsa" in r and r["g_mmgbsa"] is not None)
+        or ("u_mmgbsa" in r and r["u_mmgbsa"] is not None)
+        for r in summary_rows
+    )
     table = Table(
         title=f"Redocking Validation Run '{run_name}' Summary (Best In-Situ RMSD Poses | Total Modes in DB: {total_modes_saved})",
         show_header=True,
@@ -329,10 +353,14 @@ def render_redocking_table(
     table.add_column("Glide Best Mode", justify="center")
     table.add_column("Glide Score", justify="right")
     table.add_column("Glide CNNaff (p)", justify="right")
+    if has_mmgbsa:
+        table.add_column("Glide MM-GBSA", justify="right", style="bold yellow")
     table.add_column("Glide Ref RMSD (A)", justify="center")
     table.add_column("UniDock Best Mode", justify="center")
     table.add_column("UniDock Vina", justify="right")
     table.add_column("UniDock CNNaff (p)", justify="right")
+    if has_mmgbsa:
+        table.add_column("UniDock MM-GBSA", justify="right", style="bold yellow")
     table.add_column("UniDock Ref RMSD (A)", justify="center")
     table.add_column("G<->U dRMSD (A)", justify="center")
     table.add_column("Verdict", justify="center")
@@ -367,20 +395,37 @@ def render_redocking_table(
         pair_rmsd_val = (
             float(r["pair_rmsd"]) if r["pair_rmsd"] is not None else None
         )
-        table.add_row(
+        row_cells = [
             str(r["frame"]),
             str(r["title"]),
             g_mode_str,
             format_metric(r["g_score"]),
             g_cnn_str,
-            color_rmsd(vg),
-            u_mode_str,
-            format_metric(r["u_vina"]),
-            u_cnn_str,
-            color_rmsd(vu),
-            color_rmsd(pair_rmsd_val),
-            verdict,
+        ]
+        if has_mmgbsa:
+            row_cells.append(
+                format_metric(r["g_mmgbsa"] if "g_mmgbsa" in r else None)
+            )
+        row_cells.extend(
+            [
+                color_rmsd(vg),
+                u_mode_str,
+                format_metric(r["u_vina"]),
+                u_cnn_str,
+            ]
         )
+        if has_mmgbsa:
+            row_cells.append(
+                format_metric(r["u_mmgbsa"] if "u_mmgbsa" in r else None)
+            )
+        row_cells.extend(
+            [
+                color_rmsd(vu),
+                color_rmsd(pair_rmsd_val),
+                verdict,
+            ]
+        )
+        table.add_row(*row_cells)
 
     console.print(
         f"\n[bold green]✓ Redocking Run '{run_name}' saved to 3NF DB ({total_modes_saved} modes across {len(summary_rows)} frame(s), 0 Systems spammed).[/bold green]\n"

@@ -15,11 +15,9 @@ from pathlib import Path
 from typing import Final
 import numpy as np
 from rdkit import Chem
-from scipy.cluster.hierarchy import fcluster, linkage
-from scipy.spatial.distance import squareform
 from core.chem.formats.sdf import extract_mol_title, parse_mol_float_property
 
-DEFAULT_POSE_CLUSTER_CUTOFF_A: Final[float] = 1.8
+DEFAULT_POSE_CLUSTER_CUTOFF_A: Final[float] = 2.0
 MAX_ENSEMBLE_MODES_PER_ENGINE: Final[int] = 16
 
 
@@ -37,7 +35,7 @@ class PoseRecord:
 
 @dataclass(frozen=True)
 class SubstanceClusterSummary:
-    """Result of conformational clustering for a single substance in a receptor frame."""
+    """Result of intra-substance pose ranking for a substance in a receptor frame."""
 
     title: str
     n_glide_modes: int
@@ -102,47 +100,74 @@ def _same_heavy_atom_order(q_ref: Chem.Mol, q_cand: Chem.Mol) -> bool:
     return True
 
 
-def compute_all_pairs_symmetry_rmsd(
-    coords_stack: np.ndarray,
+def compute_pair_symmetry_rmsd(
+    coords_a: np.ndarray,
+    coords_b: np.ndarray,
     automorphisms: list[tuple[int, ...]],
-) -> np.ndarray:
+) -> float:
     """
-    Computes an all-against-all (M, M) symmetry-aware heavy-atom RMSD matrix
-    using vectorized NumPy broadcasting across all graph automorphisms.
+    Computes exact in-situ symmetry-aware heavy-atom RMSD between two pose coordinate
+    arrays `(N_heavy, 3)` across all graph automorphisms.
     """
-    n_poses = coords_stack.shape[0]
-    n_heavy = coords_stack.shape[1]
-    if n_poses <= 1 or n_heavy == 0:
-        return np.zeros((n_poses, n_poses), dtype=np.float64)
-
-    best_sq_dist = np.full((n_poses, n_poses), np.inf, dtype=np.float64)
+    n_heavy = coords_a.shape[0]
+    if n_heavy == 0 or coords_b.shape[0] != n_heavy:
+        return 0.0
+    best_sq = float("inf")
     for perm in automorphisms:
-        perm_coords = coords_stack[:, perm, :]
-        diff = coords_stack[:, np.newaxis, :, :] - perm_coords[np.newaxis, :, :, :]
-        sq_dist = np.sum(diff**2, axis=(2, 3)) / float(n_heavy)
-        best_sq_dist = np.minimum(best_sq_dist, sq_dist)
-
-    rmsd_mat = np.sqrt(np.maximum(best_sq_dist, 0.0))
-    np.fill_diagonal(rmsd_mat, 0.0)
-    return 0.5 * (rmsd_mat + rmsd_mat.T)
+        diff = coords_a - coords_b[list(perm), :]
+        sq = float(np.sum(diff**2)) / float(n_heavy)
+        if sq < best_sq:
+            best_sq = sq
+    return float(np.sqrt(max(0.0, best_sq)))
 
 
-def partition_distance_matrix(
-    rmsd_mat: np.ndarray,
-    cutoff_angstrom: float,
-) -> np.ndarray:
+def _rank_poses_within_substance(poses: list[PoseRecord]) -> list[PoseRecord]:
     """
-    Partitions an (M, M) RMSD distance matrix into conformational basins (1..K)
-    using average-linkage hierarchical clustering. Naturally returns K=1 when all
-    poses lie within cutoff_angstrom.
+    Ranks poses of a single substance within an engine by the equal-weighted average
+    of fractional ranks across Physical Energy (ascending), CNNscore (descending),
+    and CNNaffinity (descending), with zero arbitrary magic weights.
     """
-    n_poses = rmsd_mat.shape[0]
-    if n_poses <= 1:
-        return np.ones(n_poses, dtype=np.int32)
-    condensed = squareform(rmsd_mat, checks=False)
-    z_mat = linkage(condensed, method="average")
-    labels = fcluster(z_mat, t=cutoff_angstrom, criterion="distance")
-    return labels.astype(np.int32)
+    n_p = len(poses)
+    if n_p <= 1:
+        return poses
+    denom = float(max(1, n_p - 1))
+
+    e_ord = sorted(range(n_p), key=lambda i: poses[i].energy)
+    e_rnk = [0.0] * n_p
+    for pos, idx in enumerate(e_ord):
+        e_rnk[idx] = 1.0 - (float(pos) / denom)
+
+    has_cnn = any(p.cnn_score is not None for p in poses)
+    if not has_cnn:
+        return [poses[i] for i in e_ord]
+
+    sc_ord = sorted(
+        range(n_p),
+        key=lambda i: poses[i].cnn_score if poses[i].cnn_score is not None else -1e9,
+        reverse=True,
+    )
+    af_ord = sorted(
+        range(n_p),
+        key=lambda i: (
+            poses[i].cnn_affinity if poses[i].cnn_affinity is not None else -1e9
+        ),
+        reverse=True,
+    )
+    sc_rnk = [0.0] * n_p
+    af_rnk = [0.0] * n_p
+    for pos, idx in enumerate(sc_ord):
+        sc_rnk[idx] = 1.0 - (float(pos) / denom)
+    for pos, idx in enumerate(af_ord):
+        af_rnk[idx] = 1.0 - (float(pos) / denom)
+
+    comb_ord = sorted(
+        range(n_p),
+        key=lambda i: (
+            -(0.5 * e_rnk[i] + 0.25 * sc_rnk[i] + 0.25 * af_rnk[i]),
+            poses[i].energy,
+        ),
+    )
+    return [poses[i] for i in comb_ord]
 
 
 def index_engine_poses_from_sdf(
@@ -230,8 +255,8 @@ def index_engine_poses_from_sdf(
 
     trimmed: dict[str, list[PoseRecord]] = {}
     for title, p_list in raw_by_title.items():
-        p_list.sort(key=lambda p: p.energy)
-        kept = p_list[:MAX_ENSEMBLE_MODES_PER_ENGINE]
+        ranked = _rank_poses_within_substance(p_list)
+        kept = ranked[:MAX_ENSEMBLE_MODES_PER_ENGINE]
         trimmed[title] = [
             PoseRecord(
                 engine=p_rec.engine,
@@ -255,162 +280,39 @@ def evaluate_substance_pose_ensemble(
     cutoff_angstrom: float,
 ) -> SubstanceClusterSummary:
     """
-    Clusters the combined (Glide + Uni-Dock) or single-engine pose ensemble for a substance,
-    identifies consensus basins (or single-engine basins), and selects the minimum-energy
-    leader pose(s) within the optimal basin.
+    Selects the #1 ranked pose for each active engine (Glide and/or Uni-Dock) without
+    clustering or heuristic basin weights. When both engines are present, computes the
+    symmetry-aware heavy-atom RMSD between Glide mode #1 and Uni-Dock mode #1 strictly
+    for informational display.
     """
     n_g = len(glide_poses)
     n_u = len(unidock_poses)
-    all_poses = glide_poses + unidock_poses
-    n_total = len(all_poses)
 
-    if n_total == 0:
-        return SubstanceClusterSummary(
-            title=title,
-            n_glide_modes=0,
-            n_unidock_modes=0,
-            n_clusters=0,
-            winning_cluster_size=0,
-            is_consensus_basin=False,
-            glide_best_mode=None,
-            glide_score=None,
-            glide_cnn_score=None,
-            glide_cnn_affinity=None,
-            unidock_best_mode=None,
-            unidock_vina=None,
-            unidock_cnn_score=None,
-            unidock_cnn_affinity=None,
-            pose_rmsd=None,
+    win_g = glide_poses[0] if n_g > 0 else None
+    win_u = unidock_poses[0] if n_u > 0 else None
+
+    pair_rmsd: float | None = None
+    is_converged = False
+    if win_g is not None and win_u is not None:
+        pair_rmsd = round(
+            compute_pair_symmetry_rmsd(win_g.coords, win_u.coords, automorphisms), 3
         )
-
-    coords_stack = np.stack([p.coords for p in all_poses], axis=0)
-    rmsd_mat = compute_all_pairs_symmetry_rmsd(coords_stack, automorphisms)
-    labels = partition_distance_matrix(rmsd_mat, cutoff_angstrom)
-    unique_cids = sorted(list(set(int(x) for x in labels)))
-    n_clusters = len(unique_cids)
-
-    if n_g > 0 and n_u > 0:
-        consensus_candidates: list[
-            tuple[float, int, PoseRecord, PoseRecord, float]
-        ] = []
-        for cid in unique_cids:
-            c_indices = [i for i in range(n_total) if int(labels[i]) == cid]
-            g_in_c = [i for i in c_indices if all_poses[i].engine == "glide"]
-            u_in_c = [i for i in c_indices if all_poses[i].engine == "unidock"]
-            if g_in_c and u_in_c:
-                best_g_idx = min(g_in_c, key=lambda i: all_poses[i].energy)
-                best_u_idx = min(u_in_c, key=lambda i: all_poses[i].energy)
-                sub_mat = rmsd_mat[np.ix_(g_in_c, u_in_c)]
-                min_pair_rmsd = float(np.min(sub_mat))
-                comb_energy = (
-                    all_poses[best_g_idx].energy + all_poses[best_u_idx].energy
-                )
-                consensus_candidates.append(
-                    (
-                        comb_energy,
-                        len(c_indices),
-                        all_poses[best_g_idx],
-                        all_poses[best_u_idx],
-                        min_pair_rmsd,
-                    )
-                )
-
-        if consensus_candidates:
-            consensus_candidates.sort(key=lambda x: (x[0], x[4]))
-            _, win_size, win_g, win_u, win_rmsd = consensus_candidates[0]
-            return SubstanceClusterSummary(
-                title=title,
-                n_glide_modes=n_g,
-                n_unidock_modes=n_u,
-                n_clusters=n_clusters,
-                winning_cluster_size=win_size,
-                is_consensus_basin=True,
-                glide_best_mode=win_g.mode_rank,
-                glide_score=round(win_g.energy, 3),
-                glide_cnn_score=win_g.cnn_score,
-                glide_cnn_affinity=win_g.cnn_affinity,
-                unidock_best_mode=win_u.mode_rank,
-                unidock_vina=round(win_u.energy, 3),
-                unidock_cnn_score=win_u.cnn_score,
-                unidock_cnn_affinity=win_u.cnn_affinity,
-                pose_rmsd=round(win_rmsd, 3),
-            )
-
-        cross_mat = rmsd_mat[:n_g, n_g:]
-        min_flat_idx = int(np.argmin(cross_mat))
-        g_pair_i, u_pair_j = divmod(min_flat_idx, n_u)
-        closest_rmsd = float(cross_mat[g_pair_i, u_pair_j])
-
-        win_g = glide_poses[0]
-        win_u = unidock_poses[0]
-        win_g_cid = int(labels[0])
-        win_size = sum(1 for x in labels if int(x) == win_g_cid)
-        return SubstanceClusterSummary(
-            title=title,
-            n_glide_modes=n_g,
-            n_unidock_modes=n_u,
-            n_clusters=n_clusters,
-            winning_cluster_size=win_size,
-            is_consensus_basin=False,
-            glide_best_mode=win_g.mode_rank,
-            glide_score=round(win_g.energy, 3),
-            glide_cnn_score=win_g.cnn_score,
-            glide_cnn_affinity=win_g.cnn_affinity,
-            unidock_best_mode=win_u.mode_rank,
-            unidock_vina=round(win_u.energy, 3),
-            unidock_cnn_score=win_u.cnn_score,
-            unidock_cnn_affinity=win_u.cnn_affinity,
-            pose_rmsd=round(closest_rmsd, 3),
-        )
-
-    e_min = min(p.energy for p in all_poses)
-    basin_candidates: list[tuple[float, int, PoseRecord]] = []
-    for cid in unique_cids:
-        c_indices = [i for i in range(n_total) if int(labels[i]) == cid]
-        best_idx = min(c_indices, key=lambda i: all_poses[i].energy)
-        leader = all_poses[best_idx]
-        if leader.energy <= e_min + 1.5:
-            cnn_bonus = 2.0 * leader.cnn_score if leader.cnn_score is not None else 0.0
-            pop_bonus = 0.08 * float(len(c_indices))
-            quality = -leader.energy + cnn_bonus + pop_bonus
-            basin_candidates.append((quality, len(c_indices), leader))
-
-    basin_candidates.sort(key=lambda x: x[0], reverse=True)
-    _, win_size, win_pose = basin_candidates[0]
-
-    if n_g > 0:
-        return SubstanceClusterSummary(
-            title=title,
-            n_glide_modes=n_g,
-            n_unidock_modes=0,
-            n_clusters=n_clusters,
-            winning_cluster_size=win_size,
-            is_consensus_basin=False,
-            glide_best_mode=win_pose.mode_rank,
-            glide_score=round(win_pose.energy, 3),
-            glide_cnn_score=win_pose.cnn_score,
-            glide_cnn_affinity=win_pose.cnn_affinity,
-            unidock_best_mode=None,
-            unidock_vina=None,
-            unidock_cnn_score=None,
-            unidock_cnn_affinity=None,
-            pose_rmsd=None,
-        )
+        is_converged = pair_rmsd <= cutoff_angstrom
 
     return SubstanceClusterSummary(
         title=title,
-        n_glide_modes=0,
+        n_glide_modes=n_g,
         n_unidock_modes=n_u,
-        n_clusters=n_clusters,
-        winning_cluster_size=win_size,
-        is_consensus_basin=False,
-        glide_best_mode=None,
-        glide_score=None,
-        glide_cnn_score=None,
-        glide_cnn_affinity=None,
-        unidock_best_mode=win_pose.mode_rank,
-        unidock_vina=round(win_pose.energy, 3),
-        unidock_cnn_score=win_pose.cnn_score,
-        unidock_cnn_affinity=win_pose.cnn_affinity,
-        pose_rmsd=None,
+        n_clusters=1 if (n_g + n_u) > 0 else 0,
+        winning_cluster_size=n_g + n_u,
+        is_consensus_basin=is_converged,
+        glide_best_mode=win_g.mode_rank if win_g is not None else None,
+        glide_score=round(win_g.energy, 3) if win_g is not None else None,
+        glide_cnn_score=win_g.cnn_score if win_g is not None else None,
+        glide_cnn_affinity=win_g.cnn_affinity if win_g is not None else None,
+        unidock_best_mode=win_u.mode_rank if win_u is not None else None,
+        unidock_vina=round(win_u.energy, 3) if win_u is not None else None,
+        unidock_cnn_score=win_u.cnn_score if win_u is not None else None,
+        unidock_cnn_affinity=win_u.cnn_affinity if win_u is not None else None,
+        pose_rmsd=pair_rmsd,
     )

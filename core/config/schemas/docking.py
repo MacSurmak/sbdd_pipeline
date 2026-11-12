@@ -132,10 +132,16 @@ def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
                 f"FATAL: 'rescore.top_n' must be a positive integer or 'all', got: '{rescore_cfg['top_n']}'!"
             )
 
-    pps = str(rescore_cfg["poses_per_substance"]).strip().lower()
-    if pps not in ("best", "all"):
+    pps_raw = str(rescore_cfg["poses_per_substance"]).strip().lower()
+    if pps_raw == "best":
+        pps_int = 1
+    elif pps_raw == "all":
+        pps_int = 9999
+    elif pps_raw.isdigit() and int(pps_raw) > 0:
+        pps_int = int(pps_raw)
+    else:
         raise ValueError(
-            f"FATAL: 'rescore.poses_per_substance' must be 'best' or 'all', got: '{pps}'!"
+            f"FATAL: 'rescore.poses_per_substance' must be a positive integer (e.g. 1, 3, 16), 'best', or 'all', got: '{rescore_cfg['poses_per_substance']}'!"
         )
 
     metric = str(rescore_cfg["ranking_metric"]).strip().lower()
@@ -172,7 +178,7 @@ def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
 
     return {
         "top_n": top_n_raw,
-        "poses_per_substance": pps,
+        "poses_per_substance": pps_int,
         "ranking_metric": metric,
         "batch_size": b_size,
         "job_type": j_type,

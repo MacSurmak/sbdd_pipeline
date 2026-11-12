@@ -180,13 +180,11 @@ def main() -> None:
             out_pdbqt = out_dir / f"lig_{idx:05d}_out.pdbqt"
             out_sdf = out_dir / f"lig_{idx:05d}_out.sdf"
 
+            protomer_pairs: list[tuple[float, Chem.Mol]] = []
             if out_pdbqt.exists() and out_pdbqt.stat().st_size > 0:
-                restored_pairs = restore_unidock_pdbqt_poses(
+                protomer_pairs = restore_unidock_pdbqt_poses(
                     exact_tmpl, in_pdbqt, out_pdbqt, orig_title, apply_epik
                 )
-                if orig_title not in poses_by_title:
-                    poses_by_title[orig_title] = []
-                poses_by_title[orig_title].extend(restored_pairs)
             elif out_sdf.exists() and out_sdf.stat().st_size > 0:
                 epik_pen = 0.0
                 if apply_epik:
@@ -214,23 +212,26 @@ def main() -> None:
                         "unidock_vina_score", f"{total_vina_score:.3f}"
                     )
                     restored_mol.SetProp("minimizedAffinity", f"{total_vina_score:.3f}")
-                    if orig_title not in poses_by_title:
-                        poses_by_title[orig_title] = []
-                    poses_by_title[orig_title].append((total_vina_score, restored_mol))
+                    protomer_pairs.append((total_vina_score, restored_mol))
             else:
                 raise FileNotFoundError(
                     f"FATAL: Uni-Dock produced neither output PDBQT nor SDF for record {idx} ('{orig_title}')!"
                 )
 
+            protomer_pairs.sort(key=lambda x: x[0])
+            if orig_title not in poses_by_title:
+                poses_by_title[orig_title] = []
+            poses_by_title[orig_title].extend(protomer_pairs[: args.num_modes])
+
+        # Write all per-protomer poses (e.g. 3 protomers x 16 modes = 48 poses) sorted by Vina
+        # so GNINA can evaluate all protomer poses and select the top `num_modes` per substance.
         tmp_out_sdf = f"{args.out_sdf}.tmp"
         total_written = 0
         with Chem.SDWriter(tmp_out_sdf) as writer:
             writer.SetForceV3000(False)
             for pose_list in poses_by_title.values():
                 pose_list.sort(key=lambda x: x[0])
-                for rank_idx, (_, r_mol) in enumerate(
-                    pose_list[: args.num_modes], start=1
-                ):
+                for rank_idx, (_, r_mol) in enumerate(pose_list, start=1):
                     r_mol.SetProp("unidock_mode_rank", str(rank_idx))
                     writer.write(r_mol)
                     total_written += 1

@@ -267,6 +267,17 @@ def calculate_consensus_score(df: pd.DataFrame) -> pd.DataFrame:
         )
         val_cols.append("PR_UniDock_CNNscore")
 
+    if "Glide_CNNaffinity" in df.columns and df["Glide_CNNaffinity"].notna().any():
+        df["PR_Glide_CNNaff"] = (
+            df["Glide_CNNaffinity"].rank(ascending=True, pct=True).fillna(0.0)
+        )
+        val_cols.append("PR_Glide_CNNaff")
+    if "UniDock_CNNaffinity" in df.columns and df["UniDock_CNNaffinity"].notna().any():
+        df["PR_UniDock_CNNaff"] = (
+            df["UniDock_CNNaffinity"].rank(ascending=True, pct=True).fillna(0.0)
+        )
+        val_cols.append("PR_UniDock_CNNaff")
+
     axis_cols: list[str] = []
     if phys_cols:
         df["PR_Physics"] = df[phys_cols].sum(axis=1) / float(len(phys_cols))
@@ -279,16 +290,10 @@ def calculate_consensus_score(df: pd.DataFrame) -> pd.DataFrame:
         df["Ultimate_Score"] = 0.0
         return df
 
-    base_score = (df[axis_cols].sum(axis=1) / float(len(axis_cols))) * 100.0
-
-    if "Pose_RMSD" in df.columns and df["Pose_RMSD"].notna().any():
-        rmsd_vals = df["Pose_RMSD"].fillna(10.0).astype(float)
-        excess = np.maximum(0.0, rmsd_vals - DEFAULT_POSE_CLUSTER_CUTOFF_A)
-        conv_weight = np.exp(-0.5 * (excess**2))
-        df["PR_Pose_RMSD"] = conv_weight
-        df["Ultimate_Score"] = base_score * (0.75 + 0.25 * conv_weight)
-    else:
-        df["Ultimate_Score"] = base_score
+    # Pure percentile consensus score on [0, 100]. Cross-engine Pose_RMSD is never multiplied in.
+    df["Ultimate_Score"] = (
+        df[axis_cols].sum(axis=1) / float(len(axis_cols))
+    ) * 100.0
     return df
 
 

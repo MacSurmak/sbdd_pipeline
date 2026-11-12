@@ -73,6 +73,28 @@ def cmd_filter_pv(args: argparse.Namespace) -> None:
         )
 
     receptor = structure.StructureReader.read(str(rec_mae_path))
+    is_membrane = bool(spec_data["membrane"]) if "membrane" in spec_data else False
+    if is_membrane:
+        for req_prop in (
+            "r_psp_Prime_Membrane_Thickness",
+            "r_psp_Memb1_z",
+            "r_psp_Memb2_z",
+        ):
+            if (
+                req_prop not in receptor.property
+                or receptor.property[req_prop] is None
+            ):
+                raise ValueError(
+                    f"FATAL MEMBRANE INTEGRITY VIOLATION: Membrane is enabled in configuration, "
+                    f"but receptor '{rec_mae_path.name}' (frame '{frame_name}') is missing required "
+                    f"PPM 3.0 header property '{req_prop}'! Run 'sbdd prep' with membrane.enabled=true."
+                )
+        mem_thick = float(receptor.property["r_psp_Prime_Membrane_Thickness"])
+        if mem_thick <= 0.0:
+            raise ValueError(
+                f"FATAL: Non-positive membrane thickness ({mem_thick} A) in {rec_mae_path}!"
+            )
+
     for cof_mae_str in spec_data["cofactor_maes"]:
         cof_p = Path(str(cof_mae_str)).resolve()
         if not cof_p.exists() or cof_p.stat().st_size == 0:

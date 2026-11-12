@@ -13,7 +13,7 @@ preparation:
 
 rescore:
   top_n: 1000                        # Number of top substances to rescore (positive integer or "all")
-  poses_per_substance: "best"        # "best" (top-1 pose per substance) or "all" (all docked modes)
+  poses_per_substance: 3             # Number of top poses per substance/engine to rescore (positive integer, "best"=1, or "all")
   ranking_metric: "ultimate_score"   # Metric: ultimate_score, unidock_vina, glide, cnn_affinity, cnn_score
   batch_size: 25                     # Poses per distributed Prime MM-GBSA Slurm task
   job_type: "ENERGY"                 # "ENERGY" (rigid receptor) or "REAL_MIN" (local pocket relaxation)

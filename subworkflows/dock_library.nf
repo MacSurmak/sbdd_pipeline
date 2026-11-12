@@ -147,11 +147,12 @@ workflow DOCK_LIBRARY {
                     [ frame_meta, rec_pdb, ref_sdf, poses_sdf ]
                 }
             GNINA_RESCORE_GLIDE(
-                ch_rescore_glide_in,
+                ch_gnina_glide_in,
                 "glide",
                 gnina_rescore_mode,
                 autobox_add,
-                cnn_model
+                cnn_model,
+                poses_per_lig
             )
             ch_summary_files = ch_summary_files.mix(GNINA_RESCORE_GLIDE.out.rescored_sdf.map { meta, sdf -> sdf })
             ch_glide_final_poses = GNINA_RESCORE_GLIDE.out.rescored_sdf
@@ -227,11 +228,12 @@ workflow DOCK_LIBRARY {
                     [ frame_meta, rec_pdb, ref_sdf, poses_sdf ]
                 }
             GNINA_RESCORE_UNIDOCK(
-                ch_rescore_unidock_in,
+                ch_gnina_uni_in,
                 "unidock",
                 gnina_rescore_mode,
                 autobox_add,
-                cnn_model
+                cnn_model,
+                unidock_num_modes
             )
             ch_summary_files = ch_summary_files.mix(GNINA_RESCORE_UNIDOCK.out.rescored_sdf.map { meta, sdf -> sdf })
             ch_unidock_final_poses = GNINA_RESCORE_UNIDOCK.out.rescored_sdf

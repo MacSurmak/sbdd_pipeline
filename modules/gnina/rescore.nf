@@ -12,6 +12,7 @@ process GNINA_RESCORE {
     val(rescore_mode)
     val(autobox_add)
     val(cnn_model)
+    val(max_poses)
 
     output:
     tuple val(meta), path("${meta.id}_${engine_tag}_rescored.sdf"), emit: rescored_sdf
@@ -27,6 +28,7 @@ process GNINA_RESCORE {
         --rescore_mode ${rescore_mode} \\
         --autobox_add ${autobox_add} \\
         --cnn_model "${cnn_model}" \\
+        --max_poses ${max_poses} \\
         --out_sdf "${meta.id}_${engine_tag}_rescored.sdf" \\
         --out_log "${meta.id}_${engine_tag}_rescored.log"
     """
