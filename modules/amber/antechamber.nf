@@ -5,7 +5,6 @@
 
 process PARAMETRIZE_SUBSTANCE_BCC {
     tag "${meta.name}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(base_sdf, stageAs: 'input_base.sdf')

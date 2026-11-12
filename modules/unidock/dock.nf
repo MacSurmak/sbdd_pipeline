@@ -5,7 +5,6 @@
 
 process UNIDOCK_DOCK {
     tag "${meta.id}"
-    label 'process_unidock'
 
     input:
     tuple val(meta), path(receptor_pdbqt, stageAs: 'rec_dir/*'), path(ref_lig_sdf, stageAs: 'ref_dir/*'), path(chunk_sdf, stageAs: 'chunk_dir/*'), val(chunk_idx)

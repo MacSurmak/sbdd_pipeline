@@ -5,7 +5,6 @@
 
 process GMX_EQUILIBRATION {
     tag "${meta.id}"
-    label 'process_gpu'
 
     input:
     tuple val(meta), path(input_gro), path(topol_top), path(index_ndx), path(posre_files)

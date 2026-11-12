@@ -6,7 +6,6 @@
 
 process GMX_MMPBSA {
     tag "${meta.id}_rep${meta.rep}"
-    label 'process_high'
 
     input:
     tuple val(meta), path(clean_xtc), path(ref_pdb), path(topol_top), path(index_ndx)

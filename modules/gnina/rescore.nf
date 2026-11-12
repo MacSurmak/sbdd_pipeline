@@ -5,7 +5,6 @@
 
 process GNINA_RESCORE {
     tag "${meta.id}_${engine_tag}"
-    label 'process_gpu_shard'
 
     input:
     tuple val(meta), path(receptor_pdb, stageAs: 'rec_dir/*'), path(ref_lig_sdf, stageAs: 'ref_dir/*'), path(poses_sdf, stageAs: 'poses_dir/*')

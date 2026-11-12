@@ -6,7 +6,6 @@
 
 process MD_METRICS {
     tag "${meta.id}"
-    label "process_medium"
 
     input:
     tuple val(meta), path(clean_xtc), path(ref_pdb)

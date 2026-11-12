@@ -5,7 +5,6 @@
 
 process PREPWIZARD {
     tag "${meta.id}"
-    label 'process_medium'
 
     input:
     tuple val(meta), path(complex_mae)

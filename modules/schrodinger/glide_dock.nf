@@ -5,7 +5,6 @@
 
 process GLIDE_DOCK {
     tag "${meta.id}"
-    label 'process_medium'
 
     input:
     tuple val(meta), path(grid_zip), path(ligands_mae)

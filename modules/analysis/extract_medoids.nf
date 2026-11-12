@@ -6,7 +6,6 @@
 
 process EXTRACT_MEDOID_COMPLEXES {
     tag "${meta.id}"
-    label 'process_medium'
 
     input:
     tuple val(meta), path(ref_pdb), path(xtc_files, stageAs: 'trajs_*/*'), path(spec_json)

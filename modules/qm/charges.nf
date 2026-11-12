@@ -5,7 +5,6 @@
 
 process FIT_RESP_CHARGES {
     tag "${meta.name}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(refined_sdf), path(orca_esp_out)

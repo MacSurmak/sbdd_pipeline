@@ -5,7 +5,6 @@
 
 process MERGE_PDB {
     tag "${meta.id}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(rec_pdb), path(lig_sdf), path(ion_sdfs), path(cofactor_sdfs)

@@ -5,7 +5,6 @@
 
 process TRJCONV {
     tag "${meta.id}"
-    label 'process_medium'
 
     input:
     tuple val(meta), path(xtc_inputs, stageAs: 'inputs/*'), path(tpr), path(dry_top)

@@ -5,7 +5,6 @@
 
 process PUBLISH_MD_SYSTEM {
     tag "${meta.id}"
-    label 'process_single'
     publishDir path: { "${params.outdir}/systems/${meta.id}/md_topology" }, mode: 'copy'
 
     input:

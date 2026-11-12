@@ -6,7 +6,6 @@
 
 process TRAJ_DIM_REDUCTION {
     tag "${meta.id}"
-    label 'process_medium'
 
     input:
     tuple val(meta), path(ref_pdb), path(xtc_files, stageAs: 'trajs_*/*'), path(ndx_file)

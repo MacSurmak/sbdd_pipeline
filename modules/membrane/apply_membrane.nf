@@ -6,7 +6,6 @@
 
 process APPLY_MEMBRANE {
     tag "${meta.id}"
-    label "process_single"
 
     input:
     tuple val(meta), path(prepared_mae), path(membrane_info)

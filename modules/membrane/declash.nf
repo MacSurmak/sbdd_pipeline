@@ -6,7 +6,6 @@
 
 process DECLASH {
     tag "${meta.id}"
-    label 'process_medium'
 
     input:
     tuple val(meta), path(input_gro), path(topol_top), path(dry_prmtop)

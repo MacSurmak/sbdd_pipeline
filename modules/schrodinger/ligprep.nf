@@ -5,7 +5,6 @@
 
 process LIGPREP {
     tag "${meta.id}"
-    label 'process_medium'
 
     input:
     tuple val(meta), path(spec_json), path(input_sdfs, stageAs: 'in_sdfs_*/*')

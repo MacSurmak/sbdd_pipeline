@@ -6,7 +6,6 @@
 
 process IMMERS {
     tag "${meta.id}"
-    label "process_medium"
 
     input:
     tuple val(meta), path(pure_protein_pdb)

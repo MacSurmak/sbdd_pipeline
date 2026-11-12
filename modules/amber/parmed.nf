@@ -5,7 +5,6 @@
 
 process PARMED {
     tag "${meta.id}"
-    label 'process_low'
 
     input:
     tuple val(meta), path(prmtop), path(inpcrd)

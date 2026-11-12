@@ -5,9 +5,6 @@
 
 process BUILD_FUNNEL_WHITELIST {
     tag "${project_name}"
-    executor 'local'
-    scratch false
-    label 'process_single'
 
     input:
     val(project_name)

@@ -5,7 +5,6 @@
  */
 process ORIENT_COMPLEX {
     tag "${meta.id}"
-    label "process_single"
 
     input:
     tuple val(meta), path(raw_protein), path(oriented_protein), path(complex_mae)

@@ -5,7 +5,6 @@
 
 process BUILD_TOPOLOGY_GAFF2 {
     tag "${meta.name}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(base_sdf), path(charges_crg)

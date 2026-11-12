@@ -1,6 +1,5 @@
 process ASSEMBLE_DOCKING_RECEPTOR {
     tag "${meta.id}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(rec_pdb), path(rec_mae), path(ion_sdfs), path(ion_maes), path(cof_sdfs), path(cof_maes)
@@ -40,9 +39,6 @@ process ASSEMBLE_DOCKING_RECEPTOR {
 
 process GENERATE_DOCKING_BOX {
     tag "${meta.id}"
-    executor 'local'
-    scratch false
-    label 'process_single'
 
     input:
     tuple val(meta), path(ref_sdf)
@@ -67,7 +63,6 @@ process GENERATE_DOCKING_BOX {
 
 process CALC_RMSD {
     tag "${meta.id}_${engine}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(docked_sdf), path(ref_sdf)
@@ -91,9 +86,6 @@ process CALC_RMSD {
 
 process MERGE_UNIDOCK_DOCK {
     tag "${meta.id}"
-    executor 'local'
-    scratch false
-    label 'process_single'
 
     input:
     tuple val(meta), path(chunk_sdfs, stageAs: 'sdfs_?/*')
@@ -111,9 +103,6 @@ process MERGE_UNIDOCK_DOCK {
 
 process MERGE_GLIDE {
     tag "${meta.id}"
-    executor 'local'
-    scratch false
-    label 'process_single'
 
     input:
     tuple val(meta), path(pv_files, stageAs: 'pvs_?/*'), path(csv_files, stageAs: 'csvs_?/*'), path(sdf_files, stageAs: 'sdfs_?/*')

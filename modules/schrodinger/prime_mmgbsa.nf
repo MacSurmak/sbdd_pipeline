@@ -4,7 +4,6 @@
  */
 process PRIME_MMGBSA {
     tag "${meta.id}"
-    label 'process_low'
 
     input:
     tuple val(meta), path(pv_maegz)

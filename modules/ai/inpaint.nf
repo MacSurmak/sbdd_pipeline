@@ -6,7 +6,6 @@
 
 process HEAL_STRUCTURE {
     tag "${meta.id}"
-    label 'process_gpu'
 
     input:
     tuple val(meta), path(raw_pdb)

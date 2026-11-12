@@ -5,7 +5,6 @@
 
 process SPLIT_PREPARED {
     tag "${meta.id}"
-    label "process_single"
 
     input:
     tuple val(meta), path(complex_prepared_mae), path(poses_spec_json)

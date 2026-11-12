@@ -5,7 +5,6 @@
 
 process SUMMARIZE_DOCKING {
     tag "${project_name}"
-    label 'process_medium'
 
     input:
     val(project_name)

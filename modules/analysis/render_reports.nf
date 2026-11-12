@@ -6,7 +6,6 @@
 
 process RENDER_REPORTS {
     tag "${meta.id}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(ref_pdb), path(umap_2d), path(projections), path(cluster_labels), path(medoids_summary), path(frame_time_map), path(feature_meta)

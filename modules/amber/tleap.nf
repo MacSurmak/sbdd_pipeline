@@ -5,7 +5,6 @@
 
 process TLEAP {
     tag "${meta.id}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(complex_pdb), path(mol2s), path(frcmods)
@@ -50,7 +49,6 @@ process TLEAP {
 
 process TLEAP_DRY {
     tag "${meta.id}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(complex_dry_pdb), path(mol2s), path(frcmods)

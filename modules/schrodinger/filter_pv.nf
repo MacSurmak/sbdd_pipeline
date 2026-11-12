@@ -7,7 +7,6 @@
 
 process FILTER_PV {
     tag "${meta.id}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(pv_maegz)

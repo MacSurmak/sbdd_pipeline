@@ -5,7 +5,6 @@
 
 process NDX_POSRE {
     tag "${meta.id}"
-    label 'process_low'
 
     input:
     tuple val(meta), path(input_gro), path(topol_top)

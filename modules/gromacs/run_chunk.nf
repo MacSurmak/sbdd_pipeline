@@ -6,7 +6,6 @@
 
 process RUN_MD_CHUNK {
     tag "${meta.id}_R${meta.rep}_C${chunk_idx}"
-    label 'process_gpu'
 
     input:
     tuple val(meta), path(prev_gro), path(prev_cpt), path(prev_tpr), path(topol_top), path(index_ndx), path(posre_files)

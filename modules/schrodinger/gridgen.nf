@@ -5,7 +5,6 @@
 
 process GLIDE_GRIDGEN {
     tag "${meta.id}"
-    label 'process_single'
 
     input:
     tuple val(meta), path(receptor_mae), path(ref_lig_mae)

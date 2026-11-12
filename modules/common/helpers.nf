@@ -1,8 +1,5 @@
 process SPLIT_SDF {
     tag "${meta.id}"
-    executor 'local'
-    scratch false
-    label 'process_single'
 
     input:
     tuple val(meta), path(library_sdf)
@@ -22,9 +19,6 @@ process SPLIT_SDF {
 
 process BATCH_UNIDOCK_LIGANDS {
     tag "${project_name}"
-    executor 'local'
-    scratch false
-    label 'process_single'
 
     input:
     val(project_name)
@@ -47,9 +41,6 @@ process BATCH_UNIDOCK_LIGANDS {
 
 process BATCH_GLIDE_LIGANDS {
     tag "${project_name}"
-    executor 'local'
-    scratch false
-    label 'process_single'
 
     input:
     val(project_name)
@@ -72,9 +63,6 @@ process BATCH_GLIDE_LIGANDS {
 
 process MERGE_CSV {
     tag "${meta.id}"
-    executor 'local'
-    scratch false
-    label 'process_single'
 
     input:
     tuple val(meta), path(csv_files, stageAs: 'csvs_?/*')
