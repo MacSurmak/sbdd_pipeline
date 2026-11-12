@@ -147,7 +147,7 @@ workflow DOCK_LIBRARY {
                     [ frame_meta, rec_pdb, ref_sdf, poses_sdf ]
                 }
             GNINA_RESCORE_GLIDE(
-                ch_gnina_glide_in,
+                ch_rescore_glide_in,
                 "glide",
                 gnina_rescore_mode,
                 autobox_add,
@@ -228,7 +228,7 @@ workflow DOCK_LIBRARY {
                     [ frame_meta, rec_pdb, ref_sdf, poses_sdf ]
                 }
             GNINA_RESCORE_UNIDOCK(
-                ch_gnina_uni_in,
+                ch_rescore_unidock_in,
                 "unidock",
                 gnina_rescore_mode,
                 autobox_add,

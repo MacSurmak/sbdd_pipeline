@@ -244,56 +244,44 @@ def calculate_consensus_score(df: pd.DataFrame) -> pd.DataFrame:
     """Computes 3-axis Orthogonal Percentile Consensus Score (0-100)."""
     phys_cols: list[str] = []
     if "GlideScore" in df.columns and df["GlideScore"].notna().any():
-        df["PR_Glide"] = df["GlideScore"].rank(ascending=False, pct=True).fillna(0.0)
+        df["PR_Glide"] = df["GlideScore"].rank(ascending=False, pct=True)
         phys_cols.append("PR_Glide")
     if "UniDock_Vina" in df.columns and df["UniDock_Vina"].notna().any():
-        df["PR_UniDock"] = (
-            df["UniDock_Vina"].rank(ascending=False, pct=True).fillna(0.0)
-        )
+        df["PR_UniDock"] = df["UniDock_Vina"].rank(ascending=False, pct=True)
         phys_cols.append("PR_UniDock")
     if "MMGBSA" in df.columns and df["MMGBSA"].notna().any():
-        df["PR_MMGBSA"] = df["MMGBSA"].rank(ascending=False, pct=True).fillna(0.0)
+        df["PR_MMGBSA"] = df["MMGBSA"].rank(ascending=False, pct=True)
         phys_cols.append("PR_MMGBSA")
 
     val_cols: list[str] = []
     if "Glide_CNNscore" in df.columns and df["Glide_CNNscore"].notna().any():
-        df["PR_Glide_CNNscore"] = (
-            df["Glide_CNNscore"].rank(ascending=True, pct=True).fillna(0.0)
-        )
+        df["PR_Glide_CNNscore"] = df["Glide_CNNscore"].rank(ascending=True, pct=True)
         val_cols.append("PR_Glide_CNNscore")
     if "UniDock_CNNscore" in df.columns and df["UniDock_CNNscore"].notna().any():
-        df["PR_UniDock_CNNscore"] = (
-            df["UniDock_CNNscore"].rank(ascending=True, pct=True).fillna(0.0)
-        )
+        df["PR_UniDock_CNNscore"] = df["UniDock_CNNscore"].rank(ascending=True, pct=True)
         val_cols.append("PR_UniDock_CNNscore")
 
     if "Glide_CNNaffinity" in df.columns and df["Glide_CNNaffinity"].notna().any():
-        df["PR_Glide_CNNaff"] = (
-            df["Glide_CNNaffinity"].rank(ascending=True, pct=True).fillna(0.0)
-        )
+        df["PR_Glide_CNNaff"] = df["Glide_CNNaffinity"].rank(ascending=True, pct=True)
         val_cols.append("PR_Glide_CNNaff")
     if "UniDock_CNNaffinity" in df.columns and df["UniDock_CNNaffinity"].notna().any():
-        df["PR_UniDock_CNNaff"] = (
-            df["UniDock_CNNaffinity"].rank(ascending=True, pct=True).fillna(0.0)
-        )
+        df["PR_UniDock_CNNaff"] = df["UniDock_CNNaffinity"].rank(ascending=True, pct=True)
         val_cols.append("PR_UniDock_CNNaff")
 
     axis_cols: list[str] = []
     if phys_cols:
-        df["PR_Physics"] = df[phys_cols].sum(axis=1) / float(len(phys_cols))
+        df["PR_Physics"] = df[phys_cols].mean(axis=1, skipna=True)
         axis_cols.append("PR_Physics")
     if val_cols:
-        df["PR_Validity"] = df[val_cols].sum(axis=1) / float(len(val_cols))
+        df["PR_Validity"] = df[val_cols].mean(axis=1, skipna=True)
         axis_cols.append("PR_Validity")
 
     if not axis_cols:
         df["Ultimate_Score"] = 0.0
         return df
 
-    # Pure percentile consensus score on [0, 100]. Cross-engine Pose_RMSD is never multiplied in.
-    df["Ultimate_Score"] = (
-        df[axis_cols].sum(axis=1) / float(len(axis_cols))
-    ) * 100.0
+    # Pure percentile consensus score on [0, 100] using mean over available evidence.
+    df["Ultimate_Score"] = df[axis_cols].mean(axis=1, skipna=True) * 100.0
     return df
 
 

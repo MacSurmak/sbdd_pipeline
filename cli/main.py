@@ -303,11 +303,6 @@ def main() -> None:
         default=None,
         help="Specific DockingRun identifier to rescore (defaults to latest)",
     )
-    p_rescore.add_argument(
-        "--use-whitelist",
-        action="store_true",
-        help="Filter poses using funnel_whitelist.csv before Prime MM-GBSA",
-    )
     add_common_wf_args(p_rescore)
 
     # 5. md-init
@@ -692,7 +687,6 @@ def main() -> None:
     elif subcmd == "rescore":
         run_rescore(
             run_name=args.run,
-            use_whitelist=args.use_whitelist,
             urgent=args.urgent,
             local=args.local,
             resume=not args.no_resume,

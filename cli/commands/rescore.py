@@ -42,6 +42,7 @@ from core.db import (
 )
 from core.runtime.executor import assert_permanent_path
 from core.runtime.orchestrator import execute_nextflow
+from workers.docking.summarize import calculate_consensus_score
 
 console: Final[Console] = Console()
 
@@ -293,56 +294,7 @@ def _recompute_and_render_docking_run(
         )
 
     df = pd.DataFrame(raw_records)
-    phys_cols: list[str] = []
-    if "GlideScore" in df.columns and df["GlideScore"].notna().any():
-        df["PR_Glide"] = df["GlideScore"].rank(ascending=False, pct=True).fillna(0.0)
-        phys_cols.append("PR_Glide")
-    if "UniDock_Vina" in df.columns and df["UniDock_Vina"].notna().any():
-        df["PR_UniDock"] = (
-            df["UniDock_Vina"].rank(ascending=False, pct=True).fillna(0.0)
-        )
-        phys_cols.append("PR_UniDock")
-
-    val_cols: list[str] = []
-    for c_col in (
-        "Glide_CNNscore",
-        "UniDock_CNNscore",
-        "Glide_CNNaffinity",
-        "UniDock_CNNaffinity",
-    ):
-        if c_col in df.columns and df[c_col].notna().any():
-            pr_col = f"PR_{c_col}"
-            df[pr_col] = df[c_col].rank(ascending=True, pct=True).fillna(0.0)
-            val_cols.append(pr_col)
-
-    base_axes: list[str] = []
-    if phys_cols:
-        df["PR_Physics"] = df[phys_cols].sum(axis=1) / float(len(phys_cols))
-        base_axes.append("PR_Physics")
-    if val_cols:
-        df["PR_Validity"] = df[val_cols].sum(axis=1) / float(len(val_cols))
-        base_axes.append("PR_Validity")
-
-    df["Base_Score"] = (
-        (df[base_axes].sum(axis=1) / float(len(base_axes))) * 100.0
-        if base_axes
-        else 0.0
-    )
-
-    if "MMGBSA" in df.columns and df["MMGBSA"].notna().any():
-        has_mm = df["MMGBSA"].notna()
-        n_total = float(len(df))
-        n_resc = float(has_mm.sum())
-        tier_floor = max(0.0, (n_total - n_resc) / max(1.0, n_total))
-        mm_pct = df.loc[has_mm, "MMGBSA"].rank(ascending=False, pct=True)
-        scaled_mm_pr = tier_floor + (1.0 - tier_floor) * mm_pct
-        df["Ultimate_Score"] = df["Base_Score"]
-        df.loc[has_mm, "Ultimate_Score"] = (
-            0.5 * df.loc[has_mm, "Base_Score"] + 50.0 * scaled_mm_pr
-        )
-    else:
-        df["Ultimate_Score"] = df["Base_Score"]
-
+    df = calculate_consensus_score(df)
     df_sorted = df.sort_values("Ultimate_Score", ascending=False).copy()
     reports_dir = cwd / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -454,7 +406,6 @@ def _parse_prime_row_float(row: dict[str, str], keys: tuple[str, ...]) -> float 
 
 def run_rescore(
     run_name: str | None,
-    use_whitelist: bool,
     urgent: bool,
     local: bool,
     resume: bool,
@@ -486,13 +437,6 @@ def run_rescore(
 
     top_n_str = str(rescore_cfg["top_n"]).lower()
     pps_int = int(str(rescore_cfg["poses_per_substance"]))
-
-    external_wl = cwd / "funnel_whitelist.csv"
-    if use_whitelist and external_wl.exists():
-        console.print(
-            f"[dim]Applying external funnel whitelist filter: {external_wl.name}[/dim]"
-        )
-        
     metric_str = str(rescore_cfg["ranking_metric"]).lower()
     batch_sz = int(str(rescore_cfg["batch_size"]))
     is_membrane = bool(rescore_cfg["membrane"])
