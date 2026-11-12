@@ -24,7 +24,7 @@ process GLIDE_DOCK {
 
     script:
     """
-    schrodinger run python3 ${projectDir}/bin/wrap_schrodinger.py glide_dock \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/glide.py glide_dock \\
         --grid_zip ${grid_zip} \\
         --ligands_mae ${ligands_mae} \\
         --precision ${precision} \\

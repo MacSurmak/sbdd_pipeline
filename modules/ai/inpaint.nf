@@ -17,7 +17,7 @@ process HEAL_STRUCTURE {
 
     script:
     """
-    colabfold_python ${projectDir}/bin/wrap_heal.py \\
+    colabfold_python ${projectDir}/workers/heal/loop_inpaint.py \\
         --crystal ${raw_pdb} \\
         --fasta_seq "${meta.fasta_seq}" \\
         --out_pdb final_complex.pdb \\

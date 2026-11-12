@@ -18,7 +18,7 @@ process PRIME_MMGBSA {
     script:
     def mem_arg = (membrane_enabled.toString() == 'true') ? "--membrane" : ""
     """
-    schrodinger run python3 ${projectDir}/bin/wrap_schrodinger.py prime_mmgbsa \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/prime_mmgbsa.py prime_mmgbsa \\
         --pv_maegz ${pv_maegz} \\
         --job_type ${job_type} \\
         --job_id ${meta.id} \\

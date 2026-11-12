@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """
-bin/wrap_heal.py
-Atomic GPU worker driver for surgical protein loop healing (ColabFold + OpenMM).
-Replaces multi-step bash scripting and wildcard globbing in modules/ai/inpaint.nf.
+=========================================================================================
+MODULE: workers.heal.loop_inpaint
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Atomic GPU worker driver for surgical protein loop healing (ColabFold + OpenMM) inside
+  the `colabfold_python` Apptainer container. Executes gap detection, template clamping,
+  loop grafting, OpenMM seam relaxation, and HETATM restoration in-process while invoking
+  `colabfold_batch` as an isolated binary subprocess.
+=========================================================================================
 """
 
 import argparse
@@ -419,14 +425,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Execute atomic protein loop healing pipeline in-process"
     )
-    parser.add_argument("--crystal", required=True, help="Input raw PDB/CIF path")
-    parser.add_argument("--fasta_seq", required=True, help="Target FASTA sequence")
-    parser.add_argument(
-        "--out_pdb", default="final_complex.pdb", help="Output healed complex PDB"
-    )
-    parser.add_argument(
-        "--out_report", default="healing_report.txt", help="Output healing report"
-    )
+    parser.add_argument("--crystal", required=True)
+    parser.add_argument("--fasta_seq", required=True)
+    parser.add_argument("--out_pdb", default="final_complex.pdb")
+    parser.add_argument("--out_report", default="healing_report.txt")
     args = parser.parse_args()
 
     gaps_json = Path("gaps.json")
@@ -434,7 +436,6 @@ def main() -> None:
     hetatm_pdb = Path("hetatm_only.pdb")
     clamped_fasta = Path("clamped_sequence.fasta")
 
-    # 1. Detect gaps and clamp sequence in-process
     detect_gaps_and_clamp(
         fasta_seq=str(args.fasta_seq),
         crystal_path=Path(args.crystal).resolve(),
@@ -444,10 +445,8 @@ def main() -> None:
         out_clamped_fasta=clamped_fasta,
     )
 
-    # 2. Prepare ColabFold custom template in-process
     prep_colabfold_template(protein_pdb=protein_pdb, fasta_path=clamped_fasta)
 
-    # 3. Predict loops via external ColabFold binary
     cmd_cf = [
         "colabfold_batch",
         "--templates",
@@ -480,7 +479,6 @@ def main() -> None:
 
     af2_model_pdb = _locate_rank001_pdb(Path("af2_output"))
 
-    # 4. Graft internal loops onto crystal core in-process
     stitched_pdb = Path("stitched.pdb")
     graft_report = graft_loops_onto_crystal(
         crystal_pdb=protein_pdb,
@@ -489,7 +487,6 @@ def main() -> None:
         out_pdb=stitched_pdb,
     )
 
-    # 5. OpenMM physical seam relaxation in-process
     healed_pdb = Path("healed_protein.pdb")
     seam_report = heal_seams_openmm(
         stitched_pdb=stitched_pdb,
@@ -499,7 +496,6 @@ def main() -> None:
 
     Path(args.out_report).write_text(graft_report + seam_report, encoding="utf-8")
 
-    # 6. Restore HETATM complex in-process
     restore_complex_hetatm(
         healed_pdb=healed_pdb,
         hetatm_pdb=hetatm_pdb,

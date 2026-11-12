@@ -20,7 +20,7 @@ process GLIDE_GRIDGEN {
 
     script:
     """
-    schrodinger run python3 ${projectDir}/bin/wrap_schrodinger.py gridgen \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/glide.py gridgen \\
         --receptor_mae ${receptor_mae} \\
         --ref_lig_mae ${ref_lig_mae} \\
         --inner_box "${inner_box}" \\

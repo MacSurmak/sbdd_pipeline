@@ -31,7 +31,7 @@ process ASSEMBLE_DOCKING_RECEPTOR {
         ${cof_res_arg}
 
     # MAE Assembly (for Glide and PrepWizard state preservation)
-    schrodinger run python3 ${projectDir}/bin/assemble_mae.py \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/glide.py assemble_mae \\
         --rec_mae ${rec_mae} \\
         --out_mae ${meta.id}_dock_receptor.mae \\
         ${hetero_maes_arg}
@@ -125,7 +125,7 @@ process MERGE_GLIDE {
 
     script:
     """
-    schrodinger run ${projectDir}/bin/merge_pv.py \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/glide.py merge_pv \\
         --pv_files ${pv_files} \\
         --csv_files ${csv_files} \\
         --sdf_files ${sdf_files} \\

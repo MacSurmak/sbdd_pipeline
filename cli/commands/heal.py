@@ -8,9 +8,9 @@ from pathlib import Path
 import sys
 from typing import Final
 from rich.console import Console
-from cli.core.config_loader import build_nextflow_args, load_project_configs
-from cli.core.db import ReceptorFrame, Target, get_session
-from cli.core.runner import execute_nextflow
+from core.config import build_nextflow_args, load_project_configs
+from core.db import ReceptorFrame, Target, get_session
+from core.runtime.orchestrator import execute_nextflow
 
 console: Final[Console] = Console()
 

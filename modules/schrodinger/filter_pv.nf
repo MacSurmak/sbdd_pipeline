@@ -21,7 +21,7 @@ process FILTER_PV {
     script:
     def frame_id = meta.frame
     """
-    schrodinger run ${projectDir}/bin/filter_pv.py \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/prime_mmgbsa.py filter_pv \\
         --input ${pv_maegz} \\
         --output ${meta.id}_filtered_pv.maegz \\
         --out_prefix ${meta.id}_filtered \\
