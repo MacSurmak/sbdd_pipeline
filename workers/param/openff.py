@@ -1,96 +1,27 @@
 #!/usr/bin/env python3
 """
-bin/build_openff_topology.py
-Translates OpenFF Sage SMIRNOFF potentials into AMBER mol2 and frcmod formats.
-Guarantees mathematical potential equivalence, topological improper central hub alignment,
-PDB-lexical atom naming, and strict immunity against standard AMBER force field atom types.
+=========================================================================================
+MODULE: workers.param.openff
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Translates OpenFF Sage SMIRNOFF potentials into AMBER `mol2` and `frcmod` formats.
+  Guarantees mathematical potential equivalence, topological improper central-hub
+  alignment, PDB-lexical atom naming, and strict immunity against standard AMBER
+  force-field atom types via `core.chem.constants.AMBER_RESERVED_TYPES`.
+=========================================================================================
 """
 
 import argparse
 import math
 from pathlib import Path
-from typing import Final, List
+from typing import List
 from openff.toolkit import ForceField, Molecule
 from openff.toolkit.utils.nagl_wrapper import NAGLToolkitWrapper
 from openff.toolkit.utils.toolkits import GLOBAL_TOOLKIT_REGISTRY
 from openff.units import unit
 from rdkit import Chem
-
-AMBER_RESERVED_TYPES: Final[frozenset[str]] = frozenset(
-    {
-        # ff19SB & standard protein / nucleic
-        "C",
-        "CA",
-        "CB",
-        "CC",
-        "CD",
-        "CK",
-        "CM",
-        "CN",
-        "CQ",
-        "CR",
-        "CT",
-        "CV",
-        "CW",
-        "CX",
-        "CY",
-        "CZ",
-        "C*",
-        "1C",
-        "2C",
-        "3C",
-        "H",
-        "H1",
-        "H2",
-        "H3",
-        "H4",
-        "H5",
-        "HA",
-        "HC",
-        "HN",
-        "HO",
-        "HP",
-        "HS",
-        "HW",
-        "HX",
-        "HY",
-        "N",
-        "NA",
-        "NB",
-        "NC",
-        "NT",
-        "NY",
-        "N2",
-        "N3",
-        "N*",
-        "O",
-        "O2",
-        "OH",
-        "OS",
-        "OW",
-        "S",
-        "SH",
-        "P",
-        # Standard Ions & Water
-        "K",
-        "K+",
-        "Na",
-        "NA",
-        "Cl",
-        "CL",
-        "Cl-",
-        "MG",
-        "ZN",
-        "CA",
-        "C0",
-        "MW",
-        "EP",
-        "LP",
-    }
-)
-
-SAFE_PREFIXES: Final[str] = "1234567890JQXUWYG"
-ALPHANUMERIC: Final[str] = "0123456789abcdefghijklmnopqrstuvwxyz"
+from core.chem.constants import ALPHANUMERIC, AMBER_RESERVED_TYPES, SAFE_PREFIXES
+from core.chem.formats.sdf import read_first_sdf_mol
 
 
 def allocate_atom_types(n_atoms: int, start_prefix: str) -> List[str]:
@@ -104,14 +35,11 @@ def allocate_atom_types(n_atoms: int, start_prefix: str) -> List[str]:
     prefixes_needed = math.ceil(n_atoms / base_len)
     start_idx = SAFE_PREFIXES.index(start_prefix)
 
-    # Slot capacity check: primary ligand (prefix '1') allows up to 5 blocks (310 atoms),
-    # secondary components allow up to 2 blocks (124 atoms).
     max_allowed = 5 if start_prefix == "1" else 2
     if prefixes_needed > max_allowed:
         raise OverflowError(
             f"FATAL: Molecule ({n_atoms} atoms) requires {prefixes_needed} prefix block(s), "
-            f"exceeding allocated slot capacity of {max_allowed} block(s) ({max_allowed * base_len} types)! "
-            f"Execution halted by Fail-Fast law."
+            f"exceeding allocated slot capacity of {max_allowed} block(s) ({max_allowed * base_len} types)!"
         )
 
     if start_idx + prefixes_needed > len(SAFE_PREFIXES):
@@ -120,7 +48,7 @@ def allocate_atom_types(n_atoms: int, start_prefix: str) -> List[str]:
             f"to allocate {prefixes_needed} block(s) for molecule ({n_atoms} atoms)."
         )
 
-    assigned = []
+    assigned: list[str] = []
     for i in range(n_atoms):
         p_offset = i // base_len
         s_idx = i % base_len
@@ -144,7 +72,7 @@ def load_external_crg_charges(charges_path: Path, expected_atoms: int) -> List[f
             f"FATAL: Charges file not found or empty: {charges_path}"
         )
 
-    charges = []
+    charges: list[float] = []
     for line in charges_path.read_text(encoding="utf-8").splitlines():
         line_str = line.strip()
         if line_str:
@@ -165,17 +93,17 @@ def main() -> None:
     parser.add_argument("--charge", required=True, type=int, help="Net formal charge")
     parser.add_argument("--res_name", required=True, help="Residue name (3-4 chars)")
     parser.add_argument(
-        "--forcefield", default="openff-2.3.0.offxml", help="OpenFF force field file"
+        "--forcefield", required=True, help="OpenFF force field file (.offxml)"
     )
     parser.add_argument(
         "--charge_method", required=True, choices=["ashgc", "resp", "bcc"]
     )
     parser.add_argument(
-        "--charges", default=None, help="External charges vector file (.crg)"
+        "--charges", default="", help="External charges vector file (.crg)"
     )
     parser.add_argument(
         "--prefix",
-        default="1",
+        required=True,
         help="Safe namespace starting prefix (from SAFE_PREFIXES)",
     )
     parser.add_argument("--out_mol2", required=True, help="Output mol2 path")
@@ -183,17 +111,8 @@ def main() -> None:
     args = parser.parse_args()
 
     sdf_path = Path(args.sdf).resolve()
-    if not sdf_path.exists() or sdf_path.stat().st_size == 0:
-        raise FileNotFoundError(f"FATAL: Input SDF deliverable not found: {sdf_path}")
+    rdmol = read_first_sdf_mol(sdf_path, sanitize=True)
 
-    suppl = Chem.SDMolSupplier(str(sdf_path), removeHs=False, sanitize=False)
-    rdmol = next((m for m in suppl if m is not None), None)
-    if rdmol is None:
-        raise ValueError(f"FATAL: Could not read molecular structure from {sdf_path}")
-
-    Chem.SanitizeMol(rdmol)
-
-    # Strict Fail-Fast stereochemistry resolution: perceive 3D coordinates and forbid unassigned centers
     Chem.AssignStereochemistryFrom3D(rdmol)
     unassigned = Chem.FindMolChiralCenters(rdmol, includeUnassigned=True)
     undefined_centers = [idx for idx, tag in unassigned if tag == "?"]
@@ -203,12 +122,12 @@ def main() -> None:
             f"Stereochemistry must be fully resolved before parameter assignment."
         )
 
-    # 1. PDB-Lexical atom naming to guarantee 100% identity with merge_complex.py
     pdb_block = Chem.MolToPDBBlock(rdmol)
-    canonical_pdb_names = []
-    for line in pdb_block.splitlines():
-        if line.startswith(("ATOM", "HETATM")):
-            canonical_pdb_names.append(line[12:16].strip())
+    canonical_pdb_names = [
+        line[12:16].strip()
+        for line in pdb_block.splitlines()
+        if line.startswith(("ATOM", "HETATM"))
+    ]
 
     mol = Molecule.from_rdkit(rdmol, allow_undefined_stereo=False)
     if len(canonical_pdb_names) != mol.n_atoms:
@@ -216,10 +135,8 @@ def main() -> None:
             f"FATAL: Atom count mismatch between PDB block ({len(canonical_pdb_names)}) and molecule ({mol.n_atoms})!"
         )
 
-    # 2. Allocate disjoint ahead-of-time atom types
     atom_types = allocate_atom_types(mol.n_atoms, args.prefix)
 
-    # 3. Partial charge assignment
     if args.charge_method == "resp":
         if not args.charges:
             raise ValueError(
@@ -238,11 +155,10 @@ def main() -> None:
             molecule=mol, partial_charge_method="openff-gnn-am1bcc-1.0.0.pt"
         )
         charges_f = [float(q.m_as("elementary_charge")) for q in mol.partial_charges]
-    elif args.charge_method == "bcc":
+    else:
         mol.assign_partial_charges(partial_charge_method="am1bcc")
         charges_f = [float(q.m_as("elementary_charge")) for q in mol.partial_charges]
 
-    # Verify charge neutrality / formal charge conservation and eliminate 6-decimal rounding drift
     sum_q = sum(charges_f)
     if abs(sum_q - float(args.charge)) > 1e-3:
         raise ValueError(
@@ -254,7 +170,6 @@ def main() -> None:
     if abs(rem_q) > 0.0:
         charges_f[0] = round(charges_f[0] + rem_q, 6)
 
-    # 4. Resolve SMIRNOFF potentials via Interchange
     ff_name = (
         args.forcefield
         if args.forcefield.endswith(".offxml")
@@ -263,16 +178,15 @@ def main() -> None:
     ff = ForceField(ff_name)
     interchange = ff.create_interchange(mol.to_topology())
 
-    # 5. Nonbonded translation: sigma (nm) -> R* (Angstrom)
     vdw_coll = interchange.collections["vdW"]
-    type_params = {}
+    type_params: dict[str, dict[str, float]] = {}
     for idx in range(mol.n_atoms):
         t_name = atom_types[idx]
         pot_key = vdw_coll.key_map.get((idx,))
         pot = vdw_coll.potentials[pot_key]
         sig_nm = float(pot.parameters["sigma"].m_as("nanometer"))
         eps_kcal = float(pot.parameters["epsilon"].m_as("kilocalorie / mole"))
-        mass = mol.atoms[idx].mass.m_as("dalton")
+        mass = float(mol.atoms[idx].mass.m_as("dalton"))
         r_star_ang = (sig_nm * 10.0) * (2.0 ** (1.0 / 6.0)) / 2.0
         type_params[t_name] = {
             "mass": mass,
@@ -280,44 +194,39 @@ def main() -> None:
             "epsilon": eps_kcal,
         }
 
-    # 6. Harmonic Bonds: K_r = k_openff / 2.0
     bonds_coll = interchange.collections["Bonds"]
-    bond_params = {}
+    bond_params: dict[tuple[str, ...], tuple[float, float]] = {}
     for top_key, pot_key in bonds_coll.key_map.items():
         i, j = top_key.atom_indices
         pot = bonds_coll.potentials[pot_key]
         k_openff = float(pot.parameters["k"].m_as("kilocalorie / (mole * angstrom**2)"))
         r0 = float(pot.parameters["length"].m_as("angstrom"))
-        k_amber = k_openff / 2.0
         t1, t2 = atom_types[i], atom_types[j]
         b_key = tuple(sorted([t1, t2]))
-        bond_params[b_key] = (k_amber, r0)
+        bond_params[b_key] = (k_openff / 2.0, r0)
 
-    # 7. Harmonic Angles: K_theta = k_openff / 2.0
     angles_coll = interchange.collections["Angles"]
-    angle_params = {}
+    angle_params: dict[tuple[str, str, str], tuple[float, float]] = {}
     for top_key, pot_key in angles_coll.key_map.items():
         i, j, k = top_key.atom_indices
         pot = angles_coll.potentials[pot_key]
         k_openff = float(pot.parameters["k"].m_as("kilocalorie / (mole * radian**2)"))
         th0 = float(pot.parameters["angle"].m_as("degree"))
-        k_amber = k_openff / 2.0
         t1, t2, t3 = atom_types[i], atom_types[j], atom_types[k]
         a_key = (t1, t2, t3) if t1 <= t3 else (t3, t2, t1)
-        angle_params[a_key] = (k_amber, th0)
+        angle_params[a_key] = (k_openff / 2.0, th0)
 
-    # 8. Proper Dihedrals: Mathematical symmetric tie-breaking canonicalization
     tors_coll = interchange.collections["ProperTorsions"]
-    dihe_params: dict[tuple[str, str, str, str], list[tuple[int, float, float, int]]] = {}
+    dihe_params: dict[tuple[str, str, str, str], list[tuple[int, float, float, int]]] = (
+        {}
+    )
     for top_key, pot_key in tors_coll.key_map.items():
         i, j, k, l = top_key.atom_indices
         pot = tors_coll.potentials[pot_key]
         k_val = float(pot.parameters["k"].m_as("kilocalorie / mole"))
         period = int(pot.parameters["periodicity"])
         phase = float(pot.parameters["phase"].m_as("degree"))
-        idivf = (
-            int(pot.parameters["idivf"]) if "idivf" in pot.parameters else 1
-        )
+        idivf = int(pot.parameters["idivf"]) if "idivf" in pot.parameters else 1
 
         t1, t2, t3, t4 = atom_types[i], atom_types[j], atom_types[k], atom_types[l]
         d_key = min((t1, t2, t3, t4), (t4, t3, t2, t1))
@@ -325,11 +234,10 @@ def main() -> None:
             dihe_params[d_key] = []
         dihe_params[d_key].append((idivf, k_val, phase, period))
 
-    # 9. Improper Dihedrals: Central trivalent hub aligned to position 3 with AMBER energy scaling
-    impr_params = {}
+    impr_params: dict[tuple[str, str, str, str], tuple[float, float, int]] = {}
     if "ImproperTorsions" in interchange.collections:
         impr_coll = interchange.collections["ImproperTorsions"]
-        adjacency = {idx: set() for idx in range(mol.n_atoms)}
+        adjacency: dict[int, set[int]] = {idx: set() for idx in range(mol.n_atoms)}
         for bond in mol.bonds:
             adjacency[bond.atom1_index].add(bond.atom2_index)
             adjacency[bond.atom2_index].add(bond.atom1_index)
@@ -355,14 +263,8 @@ def main() -> None:
                 atom_types[cent_atom],
                 atom_types[periph[2]],
             )
-            # SMIRNOFF specifies trefoil improper energy as average over 3 impropers:
-            # U_trefoil = (1/3) * sum_{i=1}^3 k_openff * (1 + cos(n*phi - phase)) = k_openff * (1 + cos(n*phi - phase)).
-            # AMBER evaluates a single matched improper with U = (K_amber / 2) * (1 + cos(n*phi - phase)).
-            # Therefore, K_amber = 2.0 * k_openff preserves the full out-of-plane restraint barrier.
-            k_amber_impr = k_val * 2.0
-            impr_params[(t1, t2, t3, t4)] = (k_amber_impr, phase, period)
+            impr_params[(t1, t2, t3, t4)] = (k_val * 2.0, phase, period)
 
-    # 10. Write Canonical Mol2
     clean_res = args.res_name[:4].upper()
     conf = mol.conformers[0]
     out_mol2 = Path(args.out_mol2).resolve()
@@ -381,7 +283,7 @@ def main() -> None:
             atype = atom_types[idx]
             q = charges_f[idx]
             f.write(
-                f"{idx+1:>7d} {aname:<8s} {pos[0]:>10.4f} {pos[1]:>10.4f} {pos[2]:>10.4f} {atype:<5s} 1 {clean_res:<4s} {q:>10.6f}\n"
+                f"{idx + 1:>7d} {aname:<8s} {pos[0]:>10.4f} {pos[1]:>10.4f} {pos[2]:>10.4f} {atype:<5s} 1 {clean_res:<4s} {q:>10.6f}\n"
             )
 
         f.write("@<TRIPOS>BOND\n")
@@ -389,15 +291,12 @@ def main() -> None:
             i = bond.atom1_index + 1
             j = bond.atom2_index + 1
             raw_order = bond.bond_order if bond.bond_order else 1
-            b_order = (
-                "ar" if bond.is_aromatic else str(int(round(raw_order)))
-            )
+            b_order = "ar" if bond.is_aromatic else str(int(round(raw_order)))
             f.write(f"{b_idx:>6d} {i:>5d} {j:>5d} {b_order:>4s}\n")
 
         f.write("@<TRIPOS>SUBSTRUCTURE\n")
         f.write(f"1 {clean_res} 1 TEMP 0 **** **** 0 ROOT\n")
 
-    # 11. Write Canonical AMBER Frcmod with strict forcefield metadata header
     out_frcmod = Path(args.out_frcmod).resolve()
     out_frcmod.parent.mkdir(parents=True, exist_ok=True)
 

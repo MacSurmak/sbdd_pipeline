@@ -14,7 +14,7 @@ process ORCA_ESP_CALC {
 
     script:
     """
-    python3 ${projectDir}/bin/orca_esp.py \\
+    python3 ${projectDir}/workers/param/orca.py esp \\
         --template "${projectDir}/assets/orca/esp.inp" \\
         --sdf ${refined_sdf} \\
         --charge ${meta.charge} \\

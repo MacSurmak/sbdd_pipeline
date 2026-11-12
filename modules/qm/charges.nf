@@ -15,7 +15,7 @@ process FIT_RESP_CHARGES {
 
     script:
     """
-    python3 ${projectDir}/bin/fit_resp_charges.py \\
+    python3 ${projectDir}/workers/param/resp.py \\
         --sdf ${refined_sdf} \\
         --orca_log ${orca_esp_out} \\
         --charge ${meta.charge} \\

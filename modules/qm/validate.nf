@@ -15,7 +15,7 @@ process VALIDATE_LIGAND {
 
     script:
     """
-    python3 ${projectDir}/bin/validate_ligand.py \\
+    python3 ${projectDir}/workers/param/validate.py \\
         --sdf input_base.sdf \\
         --mol_id "${meta.res_name}" \\
         --charge ${meta.charge} \\

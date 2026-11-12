@@ -15,14 +15,15 @@ process PARAMETRIZE_SUBSTANCE_BCC {
 
     script:
     """
-    python3 ${projectDir}/bin/wrap_amber.py antechamber \\
+    python3 ${projectDir}/workers/param/gaff2.py \\
         --sdf input_base.sdf \\
+        --charge_method bcc \\
         --charge ${meta.charge} \\
-        --mol_id "${meta.res_name}_topology" \\
         --res_name "${meta.res_name}" \\
+        --forcefield "${params.param_ff}" \\
         --scfconv "${params.bcc_scfconv}" \\
-        --grms_tol "${params.bcc_grms_tol}"
-
-    mv "${meta.res_name}_topology_gaff2.mol2" "${meta.res_name}_topology.mol2"
+        --grms_tol "${params.bcc_grms_tol}" \\
+        --out_mol2 "${meta.res_name}_topology.mol2" \\
+        --out_frcmod "${meta.res_name}_topology.frcmod"
     """
 }

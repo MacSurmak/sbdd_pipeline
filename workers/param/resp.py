@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """
-bin/fit_resp_charges.py
-Extracts Merz-Kollman ESP charges from ORCA output, enforces topological symmetry
-across graph automorphisms via RDKit, and guarantees exact net charge conservation.
+=========================================================================================
+MODULE: workers.param.resp
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Extracts Merz-Kollman Electrostatic Potential (ESP) atomic charges from ORCA output,
+  symmetrizes chemically equivalent atoms across all topological graph automorphisms
+  via RDKit, and enforces exact net formal charge conservation.
+=========================================================================================
 """
 
 import argparse
 from pathlib import Path
 from rdkit import Chem
+from core.chem.formats.sdf import read_first_sdf_mol, write_v2000_sdf
 
 
 def parse_orca_resp_charges(orca_out_path: Path, expected_atoms: int) -> list[float]:
     """Parses raw Merz-Kollman RESP charges from ORCA standard output."""
     in_resp_section = False
-    charges_dict = {}
+    charges_dict: dict[int, float] = {}
 
     with open(orca_out_path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
@@ -56,14 +62,14 @@ def symmetrize_charges(
     mol: Chem.Mol, raw_charges: list[float], formal_charge: int
 ) -> list[float]:
     """
-    Symmetrizes partial atomic charges across topological automorphisms
-    and guarantees exact integer net charge conservation.
+    Symmetrizes partial atomic charges across topological automorphisms and guarantees
+    exact integer net charge conservation without rounding drift.
     """
     n_atoms = mol.GetNumAtoms()
     matches = mol.GetSubstructMatches(mol, uniquify=False)
 
-    equiv_classes = []
-    visited = set()
+    equiv_classes: list[list[int]] = []
+    visited: set[int] = set()
     for i in range(n_atoms):
         if i in visited:
             continue
@@ -77,7 +83,6 @@ def symmetrize_charges(
         for idx in group:
             symmetrized[idx] = mean_q
 
-    # Enforce exact net charge conservation without rounding drift
     total_q = sum(symmetrized)
     drift = float(formal_charge) - total_q
     correction_per_atom = drift / float(n_atoms)
@@ -111,36 +116,21 @@ def main() -> None:
 
     sdf_path = Path(args.sdf).resolve()
     orca_log = Path(args.orca_log).resolve()
-
-    if not sdf_path.exists():
-        raise FileNotFoundError(f"FATAL: SDF structure not found: {sdf_path}")
     if not orca_log.exists():
         raise FileNotFoundError(f"FATAL: ORCA log not found: {orca_log}")
 
-    suppl = Chem.SDMolSupplier(str(sdf_path), removeHs=False, sanitize=False)
-    mol = next((m for m in suppl if m is not None), None)
-    if mol is None:
-        raise ValueError(
-            f"FATAL: Could not read valid molecular structure from {sdf_path}"
-        )
-
+    mol = read_first_sdf_mol(sdf_path, sanitize=False)
     n_atoms = mol.GetNumAtoms()
     raw_charges = parse_orca_resp_charges(orca_log, n_atoms)
-    final_charges = symmetrize_charges(mol, raw_charges, args.charge)
+    final_charges = symmetrize_charges(mol, raw_charges, int(args.charge))
 
-    # Write clean flat charges file formatted for antechamber -cf
     out_crg_path = Path(args.out_crg).resolve()
     out_crg_path.parent.mkdir(parents=True, exist_ok=True)
     out_crg_path.write_text(
         "\n".join(f"{q:14.6f}" for q in final_charges) + "\n", encoding="utf-8"
     )
 
-    out_sdf_path = Path(args.out_sdf).resolve()
-    out_sdf_path.parent.mkdir(parents=True, exist_ok=True)
-    with Chem.SDWriter(str(out_sdf_path)) as writer:
-        writer.SetForceV3000(False)
-        writer.write(mol)
-
+    write_v2000_sdf(Path(args.out_sdf).resolve(), [mol])
     print(
         f"✓ Successfully extracted and symmetrized {n_atoms} RESP charges -> {out_crg_path.name}",
         flush=True,

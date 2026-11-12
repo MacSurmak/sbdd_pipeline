@@ -1,8 +1,18 @@
 #!/usr/bin/env python3
 """
-bin/validate_ligand.py
-Fast pre-flight validation of molecular 3D geometry and spin multiplicity calculation.
-Strict Fail-Fast: rejects degenerate coordinates, unphysical bonds, and missing hydrogens.
+=========================================================================================
+MODULE: workers.param.validate
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Pre-flight physical geometry validator and spin-multiplicity calculator for small
+  molecules prior to quantum mechanical (ORCA) or GNN parametrization.
+
+FAIL-FAST INVARIANTS:
+  1. Rejects any structure lacking explicit hydrogens (protonation must be established
+     at target pH by PrepWizard or LigPrep beforehand).
+  2. Rejects degenerate `(0, 0, 0)` coordinates.
+  3. Rejects severe interatomic steric clashes (`d < 0.6 A`) or severed X-H bonds (`d > 1.8 A`).
+=========================================================================================
 """
 
 import argparse
@@ -10,10 +20,11 @@ import json
 import math
 from pathlib import Path
 from rdkit import Chem
+from core.chem.formats.sdf import read_first_sdf_mol, write_v2000_sdf
 
 
 def validate_geometry(mol: Chem.Mol, mol_id: str, source_path: Path) -> None:
-    """Enforces physical sanity checks on 3D coordinates."""
+    """Enforces physical sanity checks on 3D coordinates and covalent bond lengths."""
     has_hydrogens = any(a.GetAtomicNum() == 1 for a in mol.GetAtoms())
     if not has_hydrogens:
         raise ValueError(
@@ -26,7 +37,7 @@ def validate_geometry(mol: Chem.Mol, mol_id: str, source_path: Path) -> None:
         pos = conf.GetAtomPosition(idx)
         if abs(pos.x) < 1e-4 and abs(pos.y) < 1e-4 and abs(pos.z) < 1e-4:
             raise ValueError(
-                f"FATAL: Atom {atom.GetSymbol()}{idx+1} in molecule '{mol_id}' has degenerate "
+                f"FATAL: Atom {atom.GetSymbol()}{idx + 1} in molecule '{mol_id}' has degenerate "
                 f"coordinates (0, 0, 0) in {source_path}."
             )
 
@@ -35,21 +46,23 @@ def validate_geometry(mol: Chem.Mol, mol_id: str, source_path: Path) -> None:
         a2 = bond.GetEndAtom()
         p1 = conf.GetAtomPosition(a1.GetIdx())
         p2 = conf.GetAtomPosition(a2.GetIdx())
-        dist = math.sqrt((p1.x - p2.x) ** 2 + (p1.y - p2.y) ** 2 + (p1.z - p2.z) ** 2)
+        dist = math.sqrt(
+            (p1.x - p2.x) ** 2 + (p1.y - p2.y) ** 2 + (p1.z - p2.z) ** 2
+        )
         if dist < 0.6:
             raise ValueError(
-                f"FATAL: Unphysical steric clash between {a1.GetSymbol()}{a1.GetIdx()+1} and "
-                f"{a2.GetSymbol()}{a2.GetIdx()+1}: {dist:.3f} Å < 0.6 Å in {source_path}"
+                f"FATAL: Unphysical steric clash between {a1.GetSymbol()}{a1.GetIdx() + 1} and "
+                f"{a2.GetSymbol()}{a2.GetIdx() + 1}: {dist:.3f} A < 0.6 A in {source_path}"
             )
         if (a1.GetAtomicNum() == 1 or a2.GetAtomicNum() == 1) and dist > 1.8:
             raise ValueError(
-                f"FATAL: Severed hydrogen bond between {a1.GetSymbol()}{a1.GetIdx()+1} and "
-                f"{a2.GetSymbol()}{a2.GetIdx()+1}: {dist:.3f} Å > 1.8 Å in {source_path}"
+                f"FATAL: Severed hydrogen bond between {a1.GetSymbol()}{a1.GetIdx() + 1} and "
+                f"{a2.GetSymbol()}{a2.GetIdx() + 1}: {dist:.3f} A > 1.8 A in {source_path}"
             )
 
 
 def calculate_spin_multiplicity(mol: Chem.Mol, formal_charge: int) -> int:
-    """Calculates deterministic spin multiplicity (2S + 1) based on valence electrons."""
+    """Calculates deterministic spin multiplicity (2S + 1) based on total valence electrons."""
     total_protons = sum(atom.GetAtomicNum() for atom in mol.GetAtoms())
     total_electrons = total_protons - formal_charge
     return 2 if (total_electrons % 2 != 0) else 1
@@ -69,17 +82,7 @@ def main() -> None:
     args = parser.parse_args()
 
     sdf_path = Path(args.sdf).resolve()
-    if not sdf_path.exists() or sdf_path.stat().st_size == 0:
-        raise FileNotFoundError(f"FATAL: Input SDF deliverable not found: {sdf_path}")
-
-    suppl = Chem.SDMolSupplier(str(sdf_path), removeHs=False, sanitize=False)
-    mol = next((m for m in suppl if m is not None), None)
-    if mol is None:
-        raise ValueError(
-            f"FATAL: Could not read valid molecular structure from {sdf_path}"
-        )
-
-    Chem.SanitizeMol(mol)
+    mol = read_first_sdf_mol(sdf_path, sanitize=True)
 
     validate_geometry(mol, args.mol_id, sdf_path)
     mult = calculate_spin_multiplicity(mol, args.charge)
@@ -88,11 +91,7 @@ def main() -> None:
     mol.SetProp("FormalCharge", str(args.charge))
     mol.SetProp("_Name", args.mol_id)
 
-    out_sdf_path = Path(args.out_sdf).resolve()
-    out_sdf_path.parent.mkdir(parents=True, exist_ok=True)
-    with Chem.SDWriter(str(out_sdf_path)) as writer:
-        writer.SetForceV3000(False)
-        writer.write(mol)
+    write_v2000_sdf(Path(args.out_sdf).resolve(), [mol])
 
     metadata = {
         "mol_id": args.mol_id,

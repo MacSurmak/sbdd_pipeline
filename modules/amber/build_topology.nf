@@ -15,8 +15,9 @@ process BUILD_TOPOLOGY_GAFF2 {
 
     script:
     """
-    python3 ${projectDir}/bin/build_gaff2_topology.py \\
+    python3 ${projectDir}/workers/param/gaff2.py \\
         --sdf ${base_sdf} \\
+        --charge_method rc \\
         --charges ${charges_crg} \\
         --charge ${meta.charge} \\
         --res_name "${meta.res_name}" \\

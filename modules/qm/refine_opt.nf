@@ -14,7 +14,7 @@ process ORCA_REFINE_OPT {
 
     script:
     """
-    python3 ${projectDir}/bin/orca_opt.py \\
+    python3 ${projectDir}/workers/param/orca.py opt \\
         --template "${projectDir}/assets/orca/refine.inp" \\
         --input ${preopt_sdf} \\
         --charge ${meta.charge} \\
