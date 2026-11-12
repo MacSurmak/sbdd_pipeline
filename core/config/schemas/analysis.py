@@ -238,6 +238,112 @@ def validate_clustering_config(config: ConfigDict) -> ConfigDict:
     return cluster_cfg
 
 
+def build_clean_config_dict(config: ConfigDict) -> ConfigDict:
+    """Validates and builds the embedded `config` dictionary for `clean_plan.json`."""
+    md_cfg = require_section(config, "md_simulation", "md.yaml")
+    sys_build = require_section(md_cfg, "system_build", "md.yaml")
+    prod = require_section(md_cfg, "production", "md.yaml")
+    mem_cfg = require_section(config, "membrane", "membrane.yaml")
+
+    for pbc_k in ("pbc_center", "pbc_extract"):
+        if pbc_k not in md_cfg or not md_cfg[pbc_k]:
+            raise ValueError(f"FATAL: 'md_simulation.{pbc_k}' is required in md.yaml!")
+    if "chunk_size_ns" not in prod or prod["chunk_size_ns"] is None:
+        raise ValueError(
+            "FATAL: 'md_simulation.production.chunk_size_ns' is required in md.yaml!"
+        )
+    if (
+        "water_names" not in sys_build
+        or not isinstance(sys_build["water_names"], list)
+        or not sys_build["water_names"]
+    ):
+        raise ValueError(
+            "FATAL: 'md_simulation.system_build.water_names' must be a non-empty list in md.yaml!"
+        )
+    if (
+        "ion_names" not in sys_build
+        or not isinstance(sys_build["ion_names"], list)
+        or not sys_build["ion_names"]
+    ):
+        raise ValueError(
+            "FATAL: 'md_simulation.system_build.ion_names' must be a non-empty list in md.yaml!"
+        )
+
+    lipid_list = (
+        [str(x) for x in mem_cfg["lipid_names"]]
+        if (
+            "enabled" in mem_cfg
+            and bool(mem_cfg["enabled"])
+            and "lipid_names" in mem_cfg
+            and isinstance(mem_cfg["lipid_names"], list)
+        )
+        else []
+    )
+    return {
+        "pbc_center": str(md_cfg["pbc_center"]),
+        "pbc_extract": str(md_cfg["pbc_extract"]),
+        "chunk_size_ns": float(str(prod["chunk_size_ns"])),
+        "water_names": ",".join(str(x) for x in sys_build["water_names"]),
+        "ion_names": ",".join(str(x) for x in sys_build["ion_names"]),
+        "lipid_names": ",".join(lipid_list),
+    }
+
+
+def build_metrics_config_dict(config: ConfigDict) -> ConfigDict:
+    """Validates and builds the embedded `config` dictionary for `metrics_plan.json`."""
+    md_cfg = require_section(config, "md_simulation", "md.yaml")
+    metrics = require_section(md_cfg, "metrics", "md.yaml")
+    for k in ("heavy_cutoff", "hyd_cutoff", "pol_cutoff"):
+        if k not in metrics or metrics[k] is None:
+            raise ValueError(
+                f"FATAL: 'md_simulation.metrics.{k}' is required in md.yaml!"
+            )
+    return {
+        "metric_heavy": float(str(metrics["heavy_cutoff"])),
+        "metric_hyd": float(str(metrics["hyd_cutoff"])),
+        "metric_pol": float(str(metrics["pol_cutoff"])),
+    }
+
+
+def build_cluster_config_dict(config: ConfigDict) -> ConfigDict:
+    """Validates and builds the embedded `config` dictionary for `cluster_plan.json`."""
+    val_c = validate_clustering_config(config)
+    return {
+        "align_group": str(val_c["align_group"]),
+        "cluster_group": str(val_c["cluster_group"]),
+        "dim_reduction": str(val_c["dim_reduction"]),
+        "algorithm": str(val_c["algorithm"]),
+        "start_ns": float(str(val_c["start_ns"])),
+        "sample_interval_ps": float(str(val_c["sample_interval_ps"])),
+        "tica_lag_ns": float(str(val_c["tica_lag_ns"])),
+        "variance_cutoff": float(str(val_c["variance_cutoff"])),
+        "pocket_radius": float(str(val_c["pocket_radius"])),
+        "n_clusters": int(str(val_c["n_clusters"])),
+        "rmsd_cutoff": float(str(val_c["rmsd_cutoff"])),
+        "min_pop": float(str(val_c["min_cluster_population"])),
+        "temp_k": float(str(val_c["temp_k"])),
+    }
+
+
+def build_mmpbsa_config_dict(config: ConfigDict) -> ConfigDict:
+    """Validates and builds the embedded `config` dictionary for `mmpbsa_plan.json`."""
+    val_m = validate_mmpbsa_config(config)
+    mem_cfg = require_section(config, "membrane", "membrane.yaml")
+    return {
+        "start_ns": float(str(val_m["start_ns"])),
+        "sample_interval_ps": float(str(val_m["sample_interval_ps"])),
+        "temperature": float(str(val_m["temperature"])),
+        "salt_conc": float(str(val_m["salt_conc"])),
+        "membrane": bool(mem_cfg["enabled"]) if "enabled" in mem_cfg else False,
+        "per_residue_decomp": bool(val_m["per_residue_decomp"]),
+        "method": str(val_m["method"]),
+        "gb_model": int(str(val_m["gb_model"])),
+        "emem": float(str(val_m["emem"])),
+        "indi": float(str(val_m["indi"])),
+        "fillratio": float(str(val_m["pb_fillratio"])),
+    }
+
+
 def build_analyze_args(config: ConfigDict) -> list[str]:
     """Validates and builds Nextflow CLI arguments for the `md-analyze` workflow."""
     args: list[str] = []

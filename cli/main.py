@@ -15,9 +15,7 @@ from cli.commands.md_setup import run_md_setup
 from cli.commands.prep import run_prep
 from cli.commands.project import run_clean, run_init, run_md_init, run_status
 from cli.commands.rescore import run_rescore
-from cli.commands.rm import remove_entity, remove_library_substances
-from cli.commands.select_hits import run_select_hits
-from cli.commands.traj import (
+from cli.commands.analysis import (
     run_clean_traj,
     run_cluster,
     run_extract_medoids,
@@ -27,6 +25,8 @@ from cli.commands.traj import (
     run_mmpbsa,
     run_stratify,
 )
+from cli.commands.rm import remove_entity, remove_library_substances
+from cli.commands.select_hits import run_select_hits
 from cli.views.monitor import run_monitor
 from cli.views.tree import print_tree
 

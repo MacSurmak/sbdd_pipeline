@@ -15,7 +15,9 @@ workflow ANALYZE_WF {
     // MODE 1: Trajectory Cleaning (PBC whole -> center -> fit -> solvent strip)
     if (params.clean_plan) {
         def planFile = file(params.clean_plan)
-        def planList = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def cfg = planData.config
+        def planList = planData.items
 
         ch_clean_in = Channel.fromList(planList).map { item ->
             def meta = [
@@ -33,11 +35,11 @@ workflow ANALYZE_WF {
 
         TRJCONV(
             ch_clean_in,
-            params.pbc_center,
-            "COMPLEX",
-            params.water_names,
-            params.ion_names,
-            params.lipid_names
+            cfg.pbc_center,
+            cfg.pbc_extract,
+            cfg.water_names,
+            cfg.ion_names,
+            cfg.lipid_names
         )
 
         TRJCONV.out.clean_traj.map { meta, clean_xtc, ref_pdb, clean_ndx ->
@@ -74,7 +76,9 @@ workflow ANALYZE_WF {
     } else if (params.cluster_plan) {
         // MODE 2: Ensemble Clustering on Clean Trajectories (Analytical Subworkflow)
         def planFile = file(params.cluster_plan)
-        def planList = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def cfg = planData.config
+        def planList = planData.items
 
         ch_cluster_in = Channel.fromList(planList).map { item ->
             def align_grp = item.align_group
@@ -96,24 +100,8 @@ workflow ANALYZE_WF {
             [ meta, ref_pdb, xtcs, ndx_f ]
         }
 
-        CLUSTER_ENSEMBLE(
-            ch_cluster_in,
-            params.cluster_align_group,
-            params.cluster_feature_group,
-            params.cluster_dim_reduction,
-            params.cluster_algorithm,
-            params.analysis_start_ns,
-            params.analysis_sample_interval_ps,
-            params.cluster_tica_lag_ns,
-            params.cluster_variance_cutoff,
-            params.cluster_pocket_radius,
-            params.cluster_n_clusters,
-            params.cluster_rmsd_cutoff,
-            params.cluster_min_pop,
-            params.cluster_temp_k
-        )
+        CLUSTER_ENSEMBLE(ch_cluster_in, cfg)
 
-        // Publish structured receipt mapping system and groups to published manifest
         CLUSTER_ENSEMBLE.out.manifest.map { meta, manifest_json ->
             def clean_tag = meta.cluster_group_tag ?: meta.cluster_group.replaceAll(/[^a-zA-Z0-9_]/, '_')
             def published_manifest = "${params.outdir}/reports/clusters/${meta.system}/${meta.align_group}_${clean_tag}/${manifest_json.name}"
@@ -123,7 +111,9 @@ workflow ANALYZE_WF {
     } else if (params.metrics_plan) {
         // MODE 3: Trajectory Metrics (RMSD, RMSF, Contacts)
         def planFile = file(params.metrics_plan)
-        def planList = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def cfg = planData.config
+        def planList = planData.items
 
         ch_metrics_in = Channel.fromList(planList).map { item ->
             def meta = [
@@ -138,12 +128,14 @@ workflow ANALYZE_WF {
             [ meta, file(item.clean_xtc), file(item.ref_pdb) ]
         }
 
-        MD_METRICS(ch_metrics_in, params.metric_heavy, params.metric_hyd, params.metric_pol)
+        MD_METRICS(ch_metrics_in, cfg.metric_heavy, cfg.metric_hyd, cfg.metric_pol)
 
     } else if (params.mmpbsa_plan) {
         // MODE 4: Standalone MM-PBSA from DB
         def planFile = file(params.mmpbsa_plan)
-        def planList = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def cfg = planData.config
+        def planList = planData.items
 
         ch_mmpbsa_in = Channel.fromList(planList).map { item ->
             def meta = [
@@ -162,17 +154,17 @@ workflow ANALYZE_WF {
         GMX_MMPBSA(
             ch_mmpbsa_in,
             ch_templates,
-            params.analysis_start_ns,
-            params.analysis_sample_interval_ps,
-            params.md_temperature,
-            params.md_salt_conc,
-            params.membrane,
-            params.per_residue_decomp,
-            params.mmpbsa_method,
-            params.mmpbsa_gb_model,
-            params.mmpbsa_emem,
-            params.mmpbsa_indi,
-            params.mmpbsa_fillratio
+            cfg.start_ns,
+            cfg.sample_interval_ps,
+            cfg.temperature,
+            cfg.salt_conc,
+            cfg.membrane,
+            cfg.per_residue_decomp,
+            cfg.method,
+            cfg.gb_model,
+            cfg.emem,
+            cfg.indi,
+            cfg.fillratio
         )
 
         GMX_MMPBSA.out.pb_results.map { meta, pb_csv, pb_dat ->
