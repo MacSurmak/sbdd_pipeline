@@ -11,13 +11,17 @@ workflow MD_SETUP_WF {
 
     def planFile = file(params.md_plan)
     def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+    def cfg = planData.config
+    def systemsList = planData.systems
 
-    ch_targets = Channel.fromList(planData).map { target ->
+    ch_targets = Channel.fromList(systemsList).map { target ->
         def meta = [
             id: target.id,
             lig_resname: target.lig_resname ?: "",
             ion_resnames: target.ion_resnames ?: [],
             cofactor_resnames: target.cofactor_resnames ?: [],
+            prod_restraints_fc: cfg.prod_restraints_fc,
+            prod_restraints_group: cfg.prod_restraints_group,
             project: params.project_name
         ]
         def rec_pdb = file(target.rec_pdb).toAbsolutePath()
@@ -30,38 +34,7 @@ workflow MD_SETUP_WF {
         [ meta, rec_pdb, lig_sdf, ion_sdfs, cofactor_sdfs, mol2s, frcmods ]
     }
 
-    SETUP_MD_SYSTEM(
-        ch_targets,
-        params.membrane,
-        params.upper_lipids,
-        params.upper_ratio,
-        params.lower_lipids,
-        params.lower_ratio,
-        params.lipid_padding,
-        params.box_padding,
-        params.packmol_nloop,
-        params.packmol_nloop_all,
-        params.md_salt_conc,
-        params.water_leaprc,
-        params.water_box,
-        params.box_type,
-        params.ss_cutoff,
-        params.water_names,
-        params.ion_names,
-        params.lipid_names,
-        params.md_restraints_fc,
-        params.declash_cutoff,
-        params.declash_niter,
-        params.declash_damping,
-        params.declash_max_move,
-        params.declash_jitter,
-        params.declash_tol,
-        params.protein_forcefield,
-        params.gaff_forcefield,
-        params.lipid_forcefield,
-        params.hmr,
-        params.hmr_mass
-    )
+    SETUP_MD_SYSTEM(ch_targets, cfg)
 
     PUBLISH_MD_SYSTEM(SETUP_MD_SYSTEM.out.system_ready)
 

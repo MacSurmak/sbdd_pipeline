@@ -21,7 +21,7 @@ process BUILD_TOPOLOGY_GAFF2 {
         --charges ${charges_crg} \\
         --charge ${meta.charge} \\
         --res_name "${meta.res_name}" \\
-        --forcefield "${params.param_ff}" \\
+        --forcefield "${meta.forcefield}" \\
         --out_mol2 "${meta.res_name}_topology.mol2" \\
         --out_frcmod "${meta.res_name}_topology.frcmod"
     """

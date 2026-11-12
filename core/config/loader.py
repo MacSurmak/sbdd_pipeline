@@ -111,7 +111,7 @@ def build_nextflow_args(
     elif entrypoint == "rescore":
         args.extend(_b_rescore(config))
     elif entrypoint == "md-setup":
-        args.extend(_b_md_setup(config))
+        _ = _b_md_setup(config)
     elif entrypoint == "dynamics":
         args.extend(_b_dyn(config, project_dir))
     elif entrypoint == "md-analyze":

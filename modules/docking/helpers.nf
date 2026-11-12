@@ -21,7 +21,7 @@ process ASSEMBLE_DOCKING_RECEPTOR {
 
     """
     # PDB and PDBQT Assembly (once per frame for GNINA rescoring and Uni-Dock GPU sampling)
-    python3 ${projectDir}/bin/merge_complex.py \\
+    python3 ${projectDir}/workers/amber/complex_assembler.py \\
         --rec_pdb ${rec_pdb} \\
         --out_pdb ${meta.id}_dock_receptor.pdb \\
         --out_pdbqt ${meta.id}_dock_receptor.pdbqt \\

@@ -18,7 +18,7 @@ process PARMED {
     script:
     def hmr_arg = (hmr_enabled.toString() == 'true') ? "--hmr --hmr_mass ${hmr_mass}" : ""
     """
-    python3 ${projectDir}/bin/convert_amber_to_gmx.py --prmtop ${prmtop} --inpcrd ${inpcrd} ${hmr_arg}
+    python3 ${projectDir}/workers/amber/parmed_gmx.py --prmtop ${prmtop} --inpcrd ${inpcrd} ${hmr_arg}
     """
 }
 

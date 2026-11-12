@@ -22,7 +22,7 @@ process MERGE_PDB {
     def cof_sdfs_arg = (cofactor_sdfs && cofactor_sdfs.size() > 0) ? "--cofactor_sdfs ${cofactor_sdfs}" : ""
     def cof_res_arg = (meta.cofactor_resnames && meta.cofactor_resnames.size() > 0) ? "--cofactor_resnames ${meta.cofactor_resnames.join(' ')}" : ""
     """
-    python3 ${projectDir}/bin/merge_complex.py \\
+    python3 ${projectDir}/workers/amber/complex_assembler.py \\
         --rec_pdb ${rec_pdb} \\
         --ss_cutoff ${ss_cutoff} \\
         --water_names "${water_names}" \\

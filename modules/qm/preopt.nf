@@ -20,7 +20,7 @@ process ORCA_PREOPT {
         --charge ${meta.charge} \\
         --metadata_json ${metadata_json} \\
         --nprocs ${task.cpus} \\
-        --maxcore_mb ${params.orca_maxcore} \\
+        --maxcore_mb ${meta.orca_maxcore} \\
         --out_sdf "${meta.res_name}_preopt.sdf" \\
         --out_log "orca_preopt.out"
     """

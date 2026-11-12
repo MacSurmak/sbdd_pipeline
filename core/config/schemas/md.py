@@ -88,43 +88,140 @@ def validate_ligand_parametrization_config(config: ConfigDict) -> ConfigDict:
     return param_cfg
 
 
-def build_parametrize_args(config: ConfigDict) -> list[str]:
-    """Builds Nextflow CLI arguments for the on-demand `parametrize` workflow."""
+def build_parametrize_config_dict(config: ConfigDict) -> ConfigDict:
+    """
+    Validates and constructs the embedded `config` dictionary written directly into
+    `param_plan.json` (eliminating CLI flag proliferation for scientific parameters).
+    """
     param_cfg = validate_ligand_parametrization_config(config)
     method = str(param_cfg["method"])
     ff = str(param_cfg["forcefield"])
-    args: list[str] = [
-        "--param_method",
-        method,
-        "--param_ff",
-        ff,
-    ]
+    plan_cfg: ConfigDict = {
+        "method": method,
+        "forcefield": ff,
+        "orca_maxcore": 0,
+        "bcc_scfconv": "",
+        "bcc_grms_tol": "",
+    }
     if method == "resp":
+        orca = require_section(param_cfg, "orca", "md.yaml")
+        plan_cfg["orca_maxcore"] = int(str(orca["maxcore_mb"]))
+    elif method == "bcc":
+        bcc = require_section(param_cfg, "bcc", "md.yaml")
+        plan_cfg["bcc_scfconv"] = str(bcc["scfconv"])
+        plan_cfg["bcc_grms_tol"] = str(bcc["grms_tol"])
+    return plan_cfg
+
+
+def build_parametrize_args(config: ConfigDict) -> list[str]:
+    """
+    Passes strictly Slurm `#SBATCH` hardware resource limits (`orca_nprocs`,
+    `orca_total_mem_mb`) on the Nextflow CLI; all scientific parameters travel in `param_plan.json`.
+    """
+    param_cfg = validate_ligand_parametrization_config(config)
+    if str(param_cfg["method"]) == "resp":
         orca = require_section(param_cfg, "orca", "md.yaml")
         nprocs = int(str(orca["nprocs"]))
         maxcore = int(str(orca["maxcore_mb"]))
         total_mem_mb = (nprocs * maxcore) + 2048
-        args.extend(
-            [
-                "--orca_nprocs",
-                str(nprocs),
-                "--orca_maxcore",
-                str(maxcore),
-                "--orca_total_mem_mb",
-                str(total_mem_mb),
-            ]
+        return [
+            "--orca_nprocs",
+            str(nprocs),
+            "--orca_total_mem_mb",
+            str(total_mem_mb),
+        ]
+    return []
+
+
+def build_md_setup_config_dict(config: ConfigDict) -> ConfigDict:
+    """
+    Validates all system build, membrane, de-clashing, and restraint parameters and
+    returns a structured dictionary to be embedded directly in `md_setup_plan.json`.
+    """
+    _ = build_md_setup_args(config)
+    md_cfg = require_section(config, "md_simulation", "md.yaml")
+    sys_build = require_section(md_cfg, "system_build", "md.yaml")
+    mem_cfg = require_section(config, "membrane", "membrane.yaml")
+    declash = require_section(md_cfg, "declash", "md.yaml")
+    prod_cfg = require_section(md_cfg, "production", "md.yaml")
+
+    is_mem = bool(mem_cfg["enabled"])
+    water_list = (
+        [str(x) for x in sys_build["water_names"]]
+        if isinstance(sys_build["water_names"], list)
+        else []
+    )
+    ion_list = (
+        [str(x) for x in sys_build["ion_names"]]
+        if isinstance(sys_build["ion_names"], list)
+        else []
+    )
+    rf_list = (
+        [str(x) for x in sys_build["restraint_forces"]]
+        if isinstance(sys_build["restraint_forces"], list)
+        else []
+    )
+    prod_fc_val = int(float(str(prod_cfg["restraints_fc"])))
+    prod_grp_val = (
+        str(prod_cfg["restraints_group"]) if prod_fc_val > 0 else "C-alpha"
+    )
+
+    plan_cfg: ConfigDict = {
+        "protein_forcefield": str(sys_build["protein_forcefield"]),
+        "gaff_forcefield": str(sys_build["gaff_forcefield"]),
+        "lipid_forcefield": str(sys_build["lipid_forcefield"]),
+        "water_leaprc": str(sys_build["water_leaprc"]),
+        "water_box": str(sys_build["water_box"]),
+        "box_type": str(sys_build["box_type"]),
+        "box_padding": float(str(sys_build["box_padding"])),
+        "ss_cutoff": float(str(sys_build["ss_cutoff"])),
+        "salt_conc": float(str(sys_build["salt_conc"])),
+        "hmr": bool(sys_build["hmr"]),
+        "hmr_mass": float(str(sys_build["hmr_mass"])),
+        "water_names": ",".join(water_list),
+        "ion_names": ",".join(ion_list),
+        "membrane": is_mem,
+        "lipid_names": "",
+        "upper_lipids": "",
+        "upper_ratio": "",
+        "lower_lipids": "",
+        "lower_ratio": "",
+        "lipid_padding": 0.0,
+        "packmol_nloop": 0,
+        "packmol_nloop_all": 0,
+        "declash_cutoff": float(str(declash["cutoff"])),
+        "declash_niter": int(str(declash["niter"])),
+        "declash_damping": float(str(declash["damping"])),
+        "declash_max_move": float(str(declash["max_move"])),
+        "declash_jitter": float(str(declash["jitter"])),
+        "declash_tol": float(str(declash["tolerance"])),
+        "restraints_fc": ",".join(rf_list),
+        "prod_restraints_fc": prod_fc_val,
+        "prod_restraints_group": prod_grp_val,
+    }
+
+    if is_mem:
+        lipids = require_section(mem_cfg, "lipids", "membrane.yaml")
+        upper = require_section(lipids, "upper_leaflet", "membrane.yaml")
+        lower = require_section(lipids, "lower_leaflet", "membrane.yaml")
+        pad_cfg = require_section(mem_cfg, "padding", "membrane.yaml")
+        pack_cfg = require_section(mem_cfg, "packing", "membrane.yaml")
+        lipid_list = (
+            [str(x) for x in mem_cfg["lipid_names"]]
+            if isinstance(mem_cfg["lipid_names"], list)
+            else []
         )
-    elif method == "bcc":
-        bcc = require_section(param_cfg, "bcc", "md.yaml")
-        args.extend(
-            [
-                "--bcc_scfconv",
-                str(bcc["scfconv"]),
-                "--bcc_grms_tol",
-                str(bcc["grms_tol"]),
-            ]
-        )
-    return args
+        plan_cfg["lipid_names"] = ",".join(lipid_list)
+        plan_cfg["upper_lipids"] = str(upper["composition"])
+        plan_cfg["upper_ratio"] = str(upper["ratio"])
+        plan_cfg["lower_lipids"] = str(lower["composition"])
+        plan_cfg["lower_ratio"] = str(lower["ratio"])
+        plan_cfg["lipid_padding"] = float(str(pad_cfg["lipid_padding"]))
+        plan_cfg["box_padding"] = float(str(pad_cfg["box_padding"]))
+        plan_cfg["packmol_nloop"] = int(str(pack_cfg["nloop"]))
+        plan_cfg["packmol_nloop_all"] = int(str(pack_cfg["nloop_all"]))
+
+    return plan_cfg
 
 
 def build_md_setup_args(config: ConfigDict) -> list[str]:

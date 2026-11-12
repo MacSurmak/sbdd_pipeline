@@ -1,32 +1,22 @@
 #!/usr/bin/env python3
+"""
+=========================================================================================
+MODULE: workers.amber.tleap
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Executes AMBER `tleap` to compile both:
+    1. Dry complex topologies (`tleap_dry`: `complex_dry.prmtop` + `complex_dry.inpcrd`)
+       for continuum MM-PBSA free energy evaluation and structural ion count parity.
+    2. Solvated / membrane-embedded topologies (`tleap`: `complex.prmtop` + `complex.inpcrd`)
+       with physiological K+/Cl- salt neutralization computed from real water counts.
+=========================================================================================
+"""
+
 import argparse
-import os
 from pathlib import Path
-import subprocess
-import sys
-from typing import Final
-from rdkit import Chem
-
-SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-
-from amber_cap_fixer import standardize_pdb_for_amber
-
-WATER_MOLARITY: Final[float] = 55.5084
-
-
-def run_cmd(cmd: list[str]) -> None:
-    print(f"Exec: {' '.join(cmd)}")
-    res = subprocess.run(
-        cmd,
-        env=os.environ.copy(),
-        timeout=7200,
-        check=False,
-    )
-    if res.returncode != 0:
-        print(f"FATAL: Command failed: {' '.join(cmd)}", file=sys.stderr)
-        sys.exit(res.returncode)
+from core.chem.constants import WATER_MOLARITY, deduce_atom_element
+from core.runtime.executor import run_isolated_cmd
+from workers.amber.pdb_standardizer import standardize_pdb_for_amber
 
 
 def parse_mol2_resname(mol2_file: Path) -> str:
@@ -43,15 +33,14 @@ def parse_mol2_resname(mol2_file: Path) -> str:
                 if res:
                     return res
     raise ValueError(
-        f"FATAL: Could not parse canonical residue name from @<TRIPOS>SUBSTRUCTURE in {mol2_file}. "
-        "File is corrupted or lacks standard Tripos substructure records."
+        f"FATAL: Could not parse canonical residue name from @<TRIPOS>SUBSTRUCTURE in {mol2_file}."
     )
 
 
 def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
     """
-    Parses @<TRIPOS>ATOM and @<TRIPOS>BOND from custom OpenFF/GAFF2 mol2 files
-    and constructs an explicit addAtomTypes declaration for tLEaP to prevent Sp0 hybridization warnings.
+    Parses `@<TRIPOS>ATOM` and `@<TRIPOS>BOND` from custom OpenFF/GAFF2 mol2 files and
+    constructs an explicit `addAtomTypes` block for tLEaP to prevent Sp0 warnings.
     """
     type_map: dict[str, tuple[str, str]] = {}
     for m_str in mol2_files:
@@ -76,19 +65,7 @@ def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
                     a_idx = int(parts[0])
                     a_name = parts[1]
                     a_type = parts[5]
-                    clean_alpha = "".join([c for c in a_name if c.isalpha()])
-                    if clean_alpha[:2].capitalize() in {
-                        "Cl",
-                        "Br",
-                        "Fe",
-                        "Mg",
-                        "Zn",
-                        "Ca",
-                        "Na",
-                    }:
-                        elem = clean_alpha[:2].capitalize()
-                    else:
-                        elem = clean_alpha[:1].upper() if clean_alpha else "C"
+                    elem = deduce_atom_element(a_name, "")
                     atoms_info[a_idx] = (a_type, elem)
             elif section == "@<TRIPOS>BOND":
                 parts = l_strip.split()
@@ -112,66 +89,6 @@ def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
     return "addAtomTypes {\n" + "\n".join(entries) + "\n}\n"
 
 
-def cmd_antechamber(args: argparse.Namespace) -> None:
-    res_name = args.res_name.strip().upper()[:4]
-    if len(res_name) < 3:
-        res_name = f"{res_name:<3s}"
-
-    suppl = Chem.SDMolSupplier(str(args.sdf), removeHs=False, sanitize=False)
-    mol = next((m for m in suppl if m is not None), None)
-    if mol is None:
-        raise ValueError(f"FATAL: Could not read molecule from {args.sdf}")
-
-    Chem.SanitizeMol(mol)
-
-    clean_v2000_sdf = f"{args.mol_id}_v2000.sdf"
-    with Chem.SDWriter(clean_v2000_sdf) as writer:
-        writer.SetForceV3000(False)
-        writer.write(mol)
-
-    out_mol2 = f"{args.mol_id}_gaff2.mol2"
-    scfconv = str(args.scfconv).strip()
-    grms_tol = str(args.grms_tol).strip()
-    if not scfconv or not grms_tol:
-        raise ValueError("FATAL: --scfconv and --grms_tol must be non-empty!")
-    run_cmd(
-        [
-            "antechamber",
-            "-i",
-            clean_v2000_sdf,
-            "-fi",
-            "sdf",
-            "-o",
-            out_mol2,
-            "-fo",
-            "mol2",
-            "-at",
-            "gaff2",
-            "-c",
-            "bcc",
-            "-nc",
-            str(args.charge),
-            "-rn",
-            res_name,
-            "-ek",
-            f"qm_theory='AM1', grms_tol={grms_tol}, scfconv={scfconv}, ndiis_attempts=700",
-        ]
-    )
-    run_cmd(
-        [
-            "parmchk2",
-            "-i",
-            out_mol2,
-            "-f",
-            "mol2",
-            "-o",
-            f"{args.mol_id}.frcmod",
-            "-s",
-            "2",
-        ]
-    )
-
-
 def cmd_tleap_dry(args: argparse.Namespace) -> None:
     """Generates pristine, un-solvated AMBER topology of the complex strictly for MM-PBSA."""
     standardize_pdb_for_amber(
@@ -183,7 +100,7 @@ def cmd_tleap_dry(args: argparse.Namespace) -> None:
     )
 
     atom_types_block = build_tleap_atom_types_block(args.mol2s)
-    with open("tleap_dry.in", "w") as f:
+    with open("tleap_dry.in", "w", encoding="utf-8") as f:
         f.write(
             f"source {args.protein_ff}\nsource {args.gaff_ff}\nsource {args.lipid_ff}\nsource {args.water_leaprc}\n"
         )
@@ -205,12 +122,16 @@ def cmd_tleap_dry(args: argparse.Namespace) -> None:
             "saveAmberParm complex complex_dry.prmtop complex_dry.inpcrd\nsavepdb complex complex_dry_tleap.pdb\nquit\n"
         )
 
-    run_cmd(["tleap", "-f", "tleap_dry.in"])
+    run_isolated_cmd(
+        ["tleap", "-f", "tleap_dry.in"],
+        desc="tLEaP Dry Topology Build",
+        timeout_s=3600,
+        env=None,
+        input_text=None,
+    )
 
 
 def cmd_tleap(args: argparse.Namespace) -> None:
-    # For membrane systems, packmol-memgen has already solvated the bilayer with explicit water;
-    # never strip packmol water in standardize_pdb_for_amber!
     effective_water_strip = "" if args.membrane else str(args.water_names)
     standardize_pdb_for_amber(
         input_pdb=Path(args.complex_pdb).resolve(),
@@ -230,8 +151,7 @@ def cmd_tleap(args: argparse.Namespace) -> None:
 
     atom_types_block = build_tleap_atom_types_block(args.mol2s)
 
-    # 1. First tLEaP pass: Solvation and accurate water molecule enumeration
-    with open("tleap_solv.in", "w") as f:
+    with open("tleap_solv.in", "w", encoding="utf-8") as f:
         f.write(
             f"source {args.protein_ff}\nsource {args.gaff_ff}\nsource {args.lipid_ff}\nsource {leaprc_water}\n"
         )
@@ -254,9 +174,14 @@ def cmd_tleap(args: argparse.Namespace) -> None:
             f.write("setBox complex vdw\n")
         f.write("savepdb complex complex_solv.pdb\nquit\n")
 
-    run_cmd(["tleap", "-f", "tleap_solv.in"])
+    run_isolated_cmd(
+        ["tleap", "-f", "tleap_solv.in"],
+        desc="tLEaP Solvation Pass",
+        timeout_s=3600,
+        env=None,
+        input_text=None,
+    )
 
-    # 2. Compute exact physiological salt ion pairs from real water count
     salt_pairs = 0
     salt_conc = float(args.salt_conc) if args.salt_conc is not None else 0.0
     if not args.membrane and salt_conc > 0.0 and Path("complex_solv.pdb").exists():
@@ -277,20 +202,15 @@ def cmd_tleap(args: argparse.Namespace) -> None:
                 "FATAL: Solvation failed! Real water count in complex_solv.pdb is zero."
             )
         salt_pairs = int(round(wat_count * (salt_conc / WATER_MOLARITY)))
-        print(
-            f"Adding physiological salt: {salt_conc} M ({salt_pairs} K+/Cl- pairs for {wat_count} water molecules)."
-        )
 
-    # 3. Final production tLEaP topology generation with neutralization + physiological salt
-    with open("tleap.in", "w") as f:
+    with open("tleap.in", "w", encoding="utf-8") as f:
         f.write(
             f"source {args.protein_ff}\nsource {args.gaff_ff}\nsource {args.lipid_ff}\nsource {leaprc_water}\n"
         )
         if atom_types_block:
             f.write(atom_types_block)
         for m in args.mol2s:
-            m_path = Path(m)
-            res_code = parse_mol2_resname(m_path)
+            res_code = parse_mol2_resname(Path(m))
             f.write(f"{res_code} = loadmol2 {m}\n")
         for m in args.frcmods:
             f.write(f"loadAmberParams {m}\n")
@@ -313,20 +233,18 @@ def cmd_tleap(args: argparse.Namespace) -> None:
             "saveAmberParm complex complex.prmtop complex.inpcrd\nsavepdb complex complex_tleap.pdb\nquit\n"
         )
 
-    run_cmd(["tleap", "-f", "tleap.in"])
+    run_isolated_cmd(
+        ["tleap", "-f", "tleap.in"],
+        desc="tLEaP Production Topology Build",
+        timeout_s=3600,
+        env=None,
+        input_text=None,
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="AMBER tLEaP System Builder")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
-
-    p_ante = subparsers.add_parser("antechamber")
-    p_ante.add_argument("--sdf", required=True)
-    p_ante.add_argument("--charge", required=True, type=int)
-    p_ante.add_argument("--mol_id", required=True)
-    p_ante.add_argument("--res_name", required=True)
-    p_ante.add_argument("--scfconv", default="1.d-10")
-    p_ante.add_argument("--grms_tol", default="0.0005")
 
     p_tleap = subparsers.add_parser("tleap")
     p_tleap.add_argument("--complex_pdb", required=True)
@@ -335,11 +253,11 @@ def main() -> None:
     p_tleap.add_argument("--box_type", required=True)
     p_tleap.add_argument("--box_padding", required=True)
     p_tleap.add_argument("--ss_cutoff", required=True)
+    p_tleap.add_argument("--water_names", required=True)
+    p_tleap.add_argument("--salt_conc", required=True)
     p_tleap.add_argument("--protein_ff", required=True)
     p_tleap.add_argument("--gaff_ff", required=True)
     p_tleap.add_argument("--lipid_ff", required=True)
-    p_tleap.add_argument("--water_names", required=True)
-    p_tleap.add_argument("--salt_conc", required=True)
     p_tleap.add_argument("--mol2s", nargs="*", default=[])
     p_tleap.add_argument("--frcmods", nargs="*", default=[])
     p_tleap.add_argument("--membrane", action="store_true")
@@ -356,9 +274,7 @@ def main() -> None:
     p_dry.add_argument("--frcmods", nargs="*", default=[])
 
     args = parser.parse_args()
-    if args.subcommand == "antechamber":
-        cmd_antechamber(args)
-    elif args.subcommand == "tleap":
+    if args.subcommand == "tleap":
         cmd_tleap(args)
     elif args.subcommand == "tleap_dry":
         cmd_tleap_dry(args)

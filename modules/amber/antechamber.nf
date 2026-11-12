@@ -20,9 +20,9 @@ process PARAMETRIZE_SUBSTANCE_BCC {
         --charge_method bcc \\
         --charge ${meta.charge} \\
         --res_name "${meta.res_name}" \\
-        --forcefield "${params.param_ff}" \\
-        --scfconv "${params.bcc_scfconv}" \\
-        --grms_tol "${params.bcc_grms_tol}" \\
+        --forcefield "${meta.forcefield}" \\
+        --scfconv "${meta.bcc_scfconv}" \\
+        --grms_tol "${meta.bcc_grms_tol}" \\
         --out_mol2 "${meta.res_name}_topology.mol2" \\
         --out_frcmod "${meta.res_name}_topology.frcmod"
     """

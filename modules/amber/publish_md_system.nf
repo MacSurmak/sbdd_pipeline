@@ -20,7 +20,7 @@ process PUBLISH_MD_SYSTEM {
     cp -L "${top}" "${meta.id}_topol.top"
     cp -L "${ndx}" "${meta.id}_index.ndx"
     cp -L "${dry_prmtop}" "${meta.id}_complex_dry.prmtop"
-    python3 ${projectDir}/bin/convert_amber_to_gmx.py \\
+    python3 ${projectDir}/workers/amber/parmed_gmx.py \\
         --prmtop "${dry_prmtop}" \\
         --out_top "${meta.id}_complex_dry.top"
     """

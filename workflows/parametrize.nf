@@ -19,30 +19,33 @@ workflow PARAMETRIZE_WF {
     if (!planFile.exists()) { error "FATAL: Parameter plan file not found: ${params.param_plan}" }
 
     def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+    def cfg = planData.config
+    def itemsList = planData.items
 
-    ch_substances = Channel.fromList(planData).map { item ->
+    ch_substances = Channel.fromList(itemsList).map { item ->
         def sdf_file = file(item.sdf)
         if (!sdf_file.exists()) error "FATAL: Reference SDF not found for ${item.name}: ${item.sdf}"
 
-        def target_method = item.method ?: params.param_method ?: "ashgc"
-        def target_ff = item.forcefield ?: params.param_ff ?: "openff-2.3.0"
         def meta = [
             id: item.name,
             name: item.name,
-            res_name: item.res_name ?: "LIG",
+            res_name: item.res_name,
             inchikey: item.inchikey,
-            state_hash: item.state_hash ?: item.inchikey,
+            state_hash: item.state_hash,
             charge: item.charge as int,
-            method: target_method.toLowerCase(),
-            forcefield: target_ff.toLowerCase(),
-            atom_type_prefix: item.atom_type_prefix ?: "1",
+            method: cfg.method.toLowerCase(),
+            forcefield: cfg.forcefield.toLowerCase(),
+            orca_maxcore: cfg.orca_maxcore,
+            bcc_scfconv: cfg.bcc_scfconv,
+            bcc_grms_tol: cfg.bcc_grms_tol,
+            atom_type_prefix: item.atom_type_prefix,
             project: params.project_name
         ]
         [ meta, sdf_file.toAbsolutePath() ]
     }
 
-    def method = params.param_method ? params.param_method.toLowerCase() : "ashgc"
-    def ff = params.param_ff ? params.param_ff.toLowerCase() : "openff-2.3.0"
+    def method = cfg.method.toLowerCase()
+    def ff = cfg.forcefield.toLowerCase()
 
     if (ff.startsWith("openff")) {
         if (method == "resp") {

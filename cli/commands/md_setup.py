@@ -10,12 +10,16 @@ import sys
 from typing import Final
 from rdkit import Chem
 from rich.console import Console
-from cli.core.config_loader import (
+from core.config import (
     build_nextflow_args,
     load_project_configs,
     validate_ligand_parametrization_config,
 )
-from cli.core.db import (
+from core.config.schemas.md import (
+    build_md_setup_config_dict,
+    build_parametrize_config_dict,
+)
+from core.db import (
     Pose,
     SubstanceState,
     System,
@@ -23,7 +27,7 @@ from cli.core.db import (
     get_session,
     system_cofactors,
 )
-from cli.core.runner import execute_nextflow
+from core.runtime.orchestrator import execute_nextflow
 
 console: Final[Console] = Console()
 
@@ -185,8 +189,14 @@ def run_md_setup(
                 }
             )
 
+        param_plan_payload = {
+            "config": build_parametrize_config_dict(configs),
+            "items": param_plan,
+        }
         param_plan_file = cwd / "param_plan.json"
-        param_plan_file.write_text(json.dumps(param_plan, indent=2), encoding="utf-8")
+        param_plan_file.write_text(
+            json.dumps(param_plan_payload, indent=2), encoding="utf-8"
+        )
         (cwd / "substance_param_receipt.tsv").unlink(missing_ok=True)
 
         nf_param_args = build_nextflow_args(configs, cwd, entrypoint="parametrize")
@@ -326,9 +336,13 @@ def run_md_setup(
             }
         )
 
+    md_setup_payload = {
+        "config": build_md_setup_config_dict(configs),
+        "systems": plan_list,
+    }
     plan_file = cwd / "md_setup_plan.json"
-    with open(plan_file, "w") as f:
-        json.dump(plan_list, f, indent=2)
+    with open(plan_file, "w", encoding="utf-8") as f:
+        json.dump(md_setup_payload, f, indent=2)
     (cwd / "md_setup_receipt.tsv").unlink(missing_ok=True)
 
     console.print(

@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """
-bin/convert_amber_to_gmx.py
-Converts Amber PRMTOP and INPCRD files to GROMACS topology and GRO file using ParmEd.
+=========================================================================================
+MODULE: workers.amber.parmed_gmx
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Converts AMBER `prmtop` and `inpcrd` files into GROMACS `topol.top` and `.gro` files
+  using ParmEd, applying Hydrogen Mass Repartitioning (HMR), verifying net box charge
+  neutrality for PME electrostatics, and ensuring terminal caps (ACE/NME) did not detach.
+=========================================================================================
 """
+
 import argparse
 from pathlib import Path
 import sys
 import parmed as pmd
 from parmed.tools import HMassRepartition
+from core.chem.constants import WATER_RESIDUES
 
 
 def main() -> None:
@@ -34,14 +42,10 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.inpcrd:
-        print(f"Loading {args.prmtop} and {args.inpcrd}...")
         struct = pmd.load_file(args.prmtop, args.inpcrd)
     else:
-        print(f"Loading dry topology {args.prmtop}...")
         struct = pmd.load_file(args.prmtop)
 
-    # Sanitize atomic_number on both Atom and AtomType objects strictly from initial physical masses
-    # in prmtop so both ParmEd HMR and GROMACS [ atomtypes ] column 2 receive exact element numbers
     for a in struct.atoms:
         m = float(a.mass)
         if m < 0.5:
@@ -85,15 +89,11 @@ def main() -> None:
                 )
                 sys.exit(1)
 
-            print(
-                f"Applying Hydrogen Mass Repartitioning (HMR = {args.hmr_mass:.3f} Da, dowater=False)..."
-            )
             HMassRepartition(struct, args.hmr_mass).execute()
 
-            water_resnames = {"WAT", "HOH", "SOL", "OPC", "OPC3", "TIP3", "TP3"}
             for a in struct.atoms:
                 res_name = a.residue.name.strip().upper() if a.residue else ""
-                if res_name in water_resnames or a.atomic_number == 0:
+                if res_name in WATER_RESIDUES or a.atomic_number == 0:
                     continue
                 if a.atomic_number == 1 and abs(float(a.mass) - args.hmr_mass) > 0.05:
                     print(
@@ -110,12 +110,11 @@ def main() -> None:
                     )
                     sys.exit(1)
 
-        # Strict Fail-Fast charge neutrality verification and 6-decimal rounding dust elimination for PME
         total_q = sum(float(a.charge) for a in struct.atoms)
         if abs(total_q) > 0.05:
             print(
                 f"FATAL: Solvated system has non-zero net charge ({total_q:+.6f} e)! "
-                "Ewald/PME electrostatics strictly require a neutral box. Execution halted by Fail-Fast law.",
+                "Ewald/PME electrostatics strictly require a neutral box.",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -125,12 +124,10 @@ def main() -> None:
         if abs(rem_q) > 0.0 and len(struct.atoms) > 0:
             struct.atoms[0].charge = round(struct.atoms[0].charge - rem_q, 6)
 
-    print(f"Saving GROMACS {args.out_top}...")
     struct.save(args.out_top, format="gromacs", overwrite=True)
 
-    # Fail-Fast Validation: Ensure terminal caps are covalently integrated and did not fragment
     topol_text = Path(args.out_top).read_text(encoding="utf-8", errors="ignore")
-    isolated_caps = []
+    isolated_caps: list[str] = []
     in_moleculetype = False
 
     for raw_line in topol_text.splitlines():
@@ -141,18 +138,17 @@ def main() -> None:
             in_moleculetype = "moleculetype" in line.lower()
             continue
         if in_moleculetype:
-            if line.startswith(";") or line.startswith("#"):
+            if line.startswith((";", "#")):
                 continue
             mname = line.split()[0].strip()
-            if mname in ["NME", "NMA", "ACE"]:
+            if mname in ("NME", "NMA", "ACE"):
                 isolated_caps.append(mname)
             in_moleculetype = False
 
     if isolated_caps:
         print(
             f"FATAL: TopologyIntegrityError: Terminal cap(s) {isolated_caps} were exported as detached, "
-            f"independent moleculetype(s) in topol.top! Peptide bond to protein chain was not formed in tLEaP. "
-            f"Execution halted by Fail-Fast law.",
+            f"independent moleculetype(s) in topol.top!",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -160,16 +156,11 @@ def main() -> None:
     if args.inpcrd:
         if struct.box is None or any(float(x) <= 0.0 for x in struct.box[:3]):
             print(
-                f"FATAL: Periodic box vectors are missing or non-positive in {args.prmtop} / {args.inpcrd}: {struct.box}! "
-                "Execution halted by Fail-Fast law.",
+                f"FATAL: Periodic box vectors are missing or non-positive in {args.prmtop}: {struct.box}!",
                 file=sys.stderr,
             )
             sys.exit(1)
-        print(
-            f"Saving GROMACS {args.out_gro} (box: {struct.box[0]:.2f} x {struct.box[1]:.2f} x {struct.box[2]:.2f} A)..."
-        )
         struct.save(args.out_gro, overwrite=True)
-    print("Conversion successful.")
 
 
 if __name__ == "__main__":

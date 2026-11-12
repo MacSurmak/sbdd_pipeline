@@ -18,8 +18,8 @@ process NDX_POSRE {
     tuple val(meta), path("index.ndx"), path("topol.top"), path("posre_*.itp"), emit: restraints
 
     script:
-    def prod_fc = (params.containsKey('prod_restraints_fc') && params.prod_restraints_fc) ? params.prod_restraints_fc : 0
-    def prod_grp = (params.containsKey('prod_restraints_group') && params.prod_restraints_group) ? params.prod_restraints_group : 'C-alpha'
+    def prod_fc = meta.prod_restraints_fc ?: 0
+    def prod_grp = meta.prod_restraints_group ?: "C-alpha"
     def prod_fc_arg = (prod_fc.toString().toInteger() > 0) ? "--prod_fc ${prod_fc}" : ""
     def prod_grp_arg = (prod_fc.toString().toInteger() > 0) ? "--prod_group \"${prod_grp}\"" : ""
     """

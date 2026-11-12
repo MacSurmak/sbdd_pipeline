@@ -30,7 +30,7 @@ process TLEAP {
     def mol2_arg = (mol2s && mol2s.size() > 0) ? "--mol2s ${mol2s}" : ""
     def frcmod_arg = (frcmods && frcmods.size() > 0) ? "--frcmods ${frcmods}" : ""
     """
-    python3 ${projectDir}/bin/wrap_amber.py tleap \\
+    python3 ${projectDir}/workers/amber/tleap.py tleap \\
         --complex_pdb ${complex_pdb} \\
         --water_leaprc ${water_leaprc} \\
         --water_box ${water_box} \\
@@ -68,7 +68,7 @@ process TLEAP_DRY {
     def mol2_arg = (mol2s && mol2s.size() > 0) ? "--mol2s ${mol2s}" : ""
     def frcmod_arg = (frcmods && frcmods.size() > 0) ? "--frcmods ${frcmods}" : ""
     """
-    python3 ${projectDir}/bin/wrap_amber.py tleap_dry \\
+    python3 ${projectDir}/workers/amber/tleap.py tleap_dry \\
         --complex_pdb ${complex_dry_pdb} \\
         --water_leaprc ${water_leaprc} \\
         --ss_cutoff ${ss_cutoff} \\

@@ -1,52 +1,20 @@
 #!/usr/bin/env python3
 """
-bin/amber_cap_fixer.py
-Clean, deterministic PDB renamer for AMBER/tLEaP compatibility.
-Translates caps (ACE/NME), protonation states (ASH/GLH/LYN/HID/HIE/HIP), and disulfides (CYX).
-STRICTLY prevents chain fragmentation: NEVER writes TER cards between consecutive residues in the same chain.
+=========================================================================================
+MODULE: workers.amber.pdb_standardizer
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Clean, deterministic PDB standardizer for AMBER/tLEaP compatibility.
+  Translates covalent caps (ACE/NME), protonation microstates (ASH/GLH/LYN/HID/HIE/HIP),
+  and disulfide bridges (CYX) in-memory via ParmEd without chain fragmentation.
+=========================================================================================
 """
 
 import argparse
 import math
 from pathlib import Path
-from typing import Final
 import parmed as pmd
-
-
-STANDARD_PROTEIN_RESIDUES: Final[frozenset[str]] = frozenset(
-    {
-        "ALA",
-        "ARG",
-        "ASN",
-        "ASP",
-        "CYS",
-        "CYX",
-        "GLN",
-        "GLU",
-        "GLY",
-        "HIS",
-        "HID",
-        "HIE",
-        "HIP",
-        "ILE",
-        "LEU",
-        "LYS",
-        "LYN",
-        "MET",
-        "PHE",
-        "PRO",
-        "SER",
-        "THR",
-        "TRP",
-        "TYR",
-        "VAL",
-        "ASH",
-        "GLH",
-        "ACE",
-        "NME",
-        "NMA",
-    }
-)
+from core.chem.constants import STANDARD_PROTEIN_RESIDUES
 
 
 def standardize_pdb_for_amber(
@@ -89,7 +57,6 @@ def standardize_pdb_for_amber(
     else:
         struct = pmd.load_file(str(input_path))
 
-    # 1. Strip crystallographic solvent if requested via configuration SSOT
     water_residues = [
         w.strip().upper() for w in water_names.split(",") if w.strip()
     ]
@@ -101,12 +68,10 @@ def standardize_pdb_for_amber(
             water_mask = ":" + ",".join(sorted(present_water))
             struct.strip(water_mask)
 
-    # 2. Strict globally monotonic residue numbering (1..N) eliminating insertion codes
     for idx, res in enumerate(struct.residues, start=1):
         res.number = idx
         res.insertion_code = ""
 
-    # 3. Detect Disulfide Bridges geometrically via ParmEd atom positions
     cys_residues = [r for r in struct.residues if r.name in ("CYS", "CYX")]
     bonds: list[str] = []
     cyx_residues = set()
@@ -132,19 +97,15 @@ def standardize_pdb_for_amber(
             for b in bonds:
                 fb.write(f"{b}\n")
 
-    # 4. Chemical Standardization: ParmEd object transformations matching ff19SB
     atoms_to_remove = []
 
     for idx, res in enumerate(struct.residues):
-        # Ignore non-protein small molecules (ligands/cofactors): leave coordinates and names 100% untouched
         if res.name not in STANDARD_PROTEIN_RESIDUES and res not in cyx_residues:
             continue
 
-        # Strictly enforce PDB v3.3 standard: all biopolymers and covalent caps MUST be ATOM records
         for a in res.atoms:
             a.hetatm = False
 
-        # Ensure covalent caps are seamlessly integrated into the peptide chain (no TER cards)
         if res.name == "ACE":
             res.ter = False
             if idx + 1 < len(struct.residues):
@@ -168,11 +129,9 @@ def standardize_pdb_for_amber(
             next_res = struct.residues[idx + 1]
             res.ter = False
             next_res.chain = res.chain
-            # Strip terminal oxygen (OXT) if Maestro left it, as it chemically blocks C-N peptide bond formation
             oxt = next((a for a in res.atoms if a.name.strip() == "OXT"), None)
             if oxt:
                 atoms_to_remove.append(oxt)
-            # Explicitly register peptide bond in ParmEd topology graph so PDB writer never inserts a TER card
             curr_c = next((a for a in res.atoms if a.name.strip() == "C"), None)
             cap_n = next((a for a in next_res.atoms if a.name.strip() == "N"), None)
             if (
@@ -184,22 +143,15 @@ def standardize_pdb_for_amber(
 
         atom_names = {a.name.strip() for a in res.atoms}
 
-        # Disulfide Cysteine (remove thiol hydrogen)
         if res in cyx_residues:
             res.name = "CYX"
             for a in res.atoms:
                 if a.name.strip() in ("HG", "2HG"):
                     atoms_to_remove.append(a)
-
-        # Protonated Aspartate (ASH)
         elif res.name == "ASP" and ({"HD2", "2HD"} & atom_names):
             res.name = "ASH"
-
-        # Protonated Glutamate (GLH)
         elif res.name == "GLU" and ({"HE2", "2HE"} & atom_names):
             res.name = "GLH"
-
-        # Neutral Lysine (LYN)
         elif res.name in ("LYS", "LYN"):
             for a in res.atoms:
                 if a.name.strip() == "HZ":
@@ -212,8 +164,6 @@ def standardize_pdb_for_amber(
             updated_names = {a.name.strip() for a in res.atoms}
             if not ({"HZ3", "3HZ"} & updated_names):
                 res.name = "LYN"
-
-        # Histidine Protonation States
         elif res.name in ("HIS", "HSD", "HSE", "HSP"):
             has_hd1 = "HD1" in atom_names
             has_he2 = "HE2" in atom_names
@@ -223,8 +173,6 @@ def standardize_pdb_for_amber(
                 res.name = "HID"
             else:
                 res.name = "HIE"
-
-        # C-terminal Cap (NMA/NME -> AMBER ff19SB template: N, H, C, H1, H2, H3)
         elif res.name in ("NMA", "NME"):
             res.name = "NME"
             for a in res.atoms:
@@ -244,8 +192,6 @@ def standardize_pdb_for_amber(
                 elif an in ("3HA", "3H", "HH33", "HA3", "H3"):
                     a.name = "H3"
                     a.atomic_number = 1
-
-        # N-terminal Cap (ACE -> AMBER ff19SB template: CH3, C, O, H1, H2, H3)
         elif res.name == "ACE":
             for a in res.atoms:
                 an = a.name.strip()
@@ -261,8 +207,6 @@ def standardize_pdb_for_amber(
                 elif an in ("3HA", "3H", "HH33", "HA3", "H3"):
                     a.name = "H3"
                     a.atomic_number = 1
-
-        # Backbone Amide Hydrogens (H, H1, H2, H3)
         elif res.name in STANDARD_PROTEIN_RESIDUES and res.name != "PRO":
             amide_h = [
                 a
@@ -277,12 +221,10 @@ def standardize_pdb_for_amber(
                 ):
                     a.name = f"H{h_idx}"
 
-    # Prune detached hydrogens from CYX residues
     if atoms_to_remove:
         strip_indices = [str(a.idx + 1) for a in atoms_to_remove]
         struct.strip("@" + ",".join(strip_indices))
 
-    # 5. Export clean PDB with strict chain and TER continuity via ParmEd C-engine
     struct.save(str(output_pdb), overwrite=True)
 
 

@@ -20,7 +20,7 @@ process ORCA_ESP_CALC {
         --charge ${meta.charge} \\
         --metadata_json ${metadata_json} \\
         --nprocs ${task.cpus} \\
-        --maxcore_mb ${params.orca_maxcore} \\
+        --maxcore_mb ${meta.orca_maxcore} \\
         --out_log "orca_esp.out"
     """
 }
