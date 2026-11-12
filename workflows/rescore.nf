@@ -22,33 +22,36 @@ workflow RESCORE_WF {
     def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
 
     ch_tasks = Channel.fromList(planData.tasks ?: []).map { task ->
-        def pv_file = file(task.pv_path)
-        if (!pv_file.exists()) error "FATAL: Pose Viewer file not found: ${task.pv_path}"
+        def poses_f = file(task.poses_path)
+        if (!poses_f.exists()) error "FATAL: Poses file not found: ${task.poses_path}"
+        def rec_f = task.receptor_mae ? file(task.receptor_mae) : file("NO_RECEPTOR")
 
         def meta = [
             id: task.name,
             frame: task.frame ?: 1,
+            frame_name: task.frame_name ?: task.name,
             project: params.project_name
         ]
-        [ meta, pv_file.toAbsolutePath() ]
+        [ meta, poses_f.toAbsolutePath(), rec_f.exists() ? rec_f.toAbsolutePath() : file("NO_RECEPTOR") ]
     }
 
     def cfg = planData.config
-    def prime_job = cfg.prime_job_type
+    def prime_job = cfg.job_type ?: cfg.prime_job_type ?: "ENERGY"
     def mem_enabled = cfg.membrane
+    def batch_sz = cfg.batch_size ?: cfg.mmgbsa_batch_size ?: 25
 
     if (planData.use_whitelist && planData.whitelist_path) {
-        ch_wl = Channel.fromPath(planData.whitelist_path)
-        ch_filter_in = ch_tasks.combine(ch_wl).map { meta, pv, wl -> [ meta, pv ] }
+        ch_wl = Channel.fromPath(planData.whitelist_path, checkIfExists: true)
+        ch_filter_in = ch_tasks.combine(ch_wl).map { meta, poses_f, rec_f, wl -> [ meta, poses_f, rec_f ] }
 
-        FILTER_PV(ch_filter_in, ch_wl, cfg.mmgbsa_batch_size)
+        FILTER_PV(ch_filter_in, ch_wl, batch_sz)
 
         ch_mmgbsa_in = FILTER_PV.out.filtered_pv_chunks.flatMap { meta, files ->
             def fileList = files instanceof List ? files : [files]
             fileList.sort { it.name }.withIndex().collect { f, idx ->
                 def chunk_meta = [
                     id: "${meta.id}_mmc${idx}",
-                    frame_id: meta.id,
+                    frame_id: meta.frame_name ?: meta.id,
                     frame: meta.frame,
                     chunk_idx: idx,
                     project: meta.project
@@ -57,7 +60,22 @@ workflow RESCORE_WF {
             }
         }
     } else {
-        ch_mmgbsa_in = ch_tasks
+        ch_no_wl = file("NO_WHITELIST")
+        FILTER_PV(ch_tasks, ch_no_wl, batch_sz)
+
+        ch_mmgbsa_in = FILTER_PV.out.filtered_pv_chunks.flatMap { meta, files ->
+            def fileList = files instanceof List ? files : [files]
+            fileList.sort { it.name }.withIndex().collect { f, idx ->
+                def chunk_meta = [
+                    id: "${meta.id}_mmc${idx}",
+                    frame_id: meta.frame_name ?: meta.id,
+                    frame: meta.frame,
+                    chunk_idx: idx,
+                    project: meta.project
+                ]
+                [ chunk_meta, f ]
+            }
+        }
     }
 
     // Single unified invocation of PRIME_MMGBSA

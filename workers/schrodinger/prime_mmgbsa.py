@@ -32,20 +32,36 @@ from workers.schrodinger.common import (
 
 def cmd_filter_pv(args: argparse.Namespace) -> None:
     allowed_titles: set[str] = set()
-    with open(args.whitelist, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            if str(row["Frame"]).strip() == str(args.frame).strip():
-                allowed_titles.add(str(row["Title"]).strip())
+    if args.whitelist and Path(args.whitelist).exists():
+        with open(args.whitelist, "r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                f_name = (
+                    str(row["Frame"]).strip()
+                    if "Frame" in row
+                    else (str(row["Receptor"]).strip() if "Receptor" in row else "")
+                )
+                if not f_name or f_name == str(args.frame).strip():
+                    if "Title" in row and row["Title"]:
+                        allowed_titles.add(str(row["Title"]).strip())
 
     receptor = None
+    if args.receptor and Path(args.receptor).exists():
+        receptor = structure.StructureReader.read(args.receptor)
+        receptor.property["b_glide_receptor"] = 1
+
     whitelisted_poses = []
     pose_counts: dict[str, int] = {}
 
     with structure.StructureReader(args.input) as reader:
         for i, st in enumerate(reader):
-            if i == 0:
+            is_rec_prop = (
+                "b_glide_receptor" in st.property
+                and st.property["b_glide_receptor"] == 1
+            )
+            if receptor is None and i == 0 and (is_rec_prop or st.atom_total > 500):
                 receptor = st.copy()
+                receptor.property["b_glide_receptor"] = 1
                 continue
 
             title = (
@@ -57,19 +73,24 @@ def cmd_filter_pv(args: argparse.Namespace) -> None:
                 else (str(st.title).strip() if st.title else "")
             )
             cur_count = pose_counts[title] if title in pose_counts else 0
-            if title in allowed_titles and cur_count < int(args.max_poses):
+            if (not allowed_titles or title in allowed_titles) and cur_count < int(args.max_poses):
                 whitelisted_poses.append(st.copy())
                 pose_counts[title] = cur_count + 1
 
     if not whitelisted_poses:
         print(
-            f"FATAL: Frame {args.frame}: No whitelisted poses found in {args.input}.",
+            f"FATAL: Frame {args.frame}: No matching poses found in {args.input}.",
             file=sys.stderr,
         )
         sys.exit(1)
 
-    if receptor is not None:
-        receptor.property["b_glide_receptor"] = 1
+    if receptor is None:
+        raise ValueError(
+            f"FATAL: Frame {args.frame}: Receptor structure could not be identified! "
+            "Pass an explicit --receptor <receptor.mae> argument."
+        )
+
+    receptor.property["b_glide_receptor"] = 1
 
     if args.output:
         with structure.StructureWriter(args.output) as writer:
@@ -151,7 +172,8 @@ def main() -> None:
 
     p_flt = subparsers.add_parser("filter_pv")
     p_flt.add_argument("--input", required=True)
-    p_flt.add_argument("--whitelist", required=True)
+    p_flt.add_argument("--receptor", default="")
+    p_flt.add_argument("--whitelist", default="")
     p_flt.add_argument("--frame", required=True)
     p_flt.add_argument("--max_poses", type=int, default=1)
     p_flt.add_argument("--out_prefix", default="")

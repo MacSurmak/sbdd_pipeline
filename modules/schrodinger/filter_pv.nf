@@ -9,7 +9,7 @@ process FILTER_PV {
     tag "${meta.id}"
 
     input:
-    tuple val(meta), path(pv_maegz)
+    tuple val(meta), path(poses_file), path(receptor_mae)
     path(whitelist_csv)
     val(batch_size)
 
@@ -18,14 +18,17 @@ process FILTER_PV {
     tuple val(meta), path("${meta.id}_filtered_c*.maegz"), emit: filtered_pv_chunks, optional: true
 
     script:
-    def frame_id = meta.frame
+    def frame_id = meta.frame_name ?: meta.id
+    def rec_arg = (receptor_mae && receptor_mae.name != 'NO_RECEPTOR') ? "--receptor ${receptor_mae}" : ""
+    def wl_arg = (whitelist_csv && whitelist_csv.name != 'NO_WHITELIST') ? "--whitelist ${whitelist_csv}" : ""
     """
     schrodinger run python3 ${projectDir}/workers/schrodinger/prime_mmgbsa.py filter_pv \\
-        --input ${pv_maegz} \\
+        --input ${poses_file} \\
+        ${rec_arg} \\
         --output ${meta.id}_filtered_pv.maegz \\
         --out_prefix ${meta.id}_filtered \\
-        --whitelist ${whitelist_csv} \\
-        --frame ${frame_id} \\
+        ${wl_arg} \\
+        --frame "${frame_id}" \\
         --batch_size ${batch_size} \\
         --max_poses 1
     """

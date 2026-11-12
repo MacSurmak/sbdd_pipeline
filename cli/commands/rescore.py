@@ -9,8 +9,9 @@ import sys
 from pathlib import Path
 from typing import Final
 from rich.console import Console
+import pandas as pd
 from cli.views.tables import render_rescore_table
-from core.config import build_nextflow_args, load_project_configs
+from core.config import load_project_configs
 from core.config.schemas.docking import build_rescore_config_dict
 from core.db import (
     DockedPose,
@@ -26,30 +27,46 @@ console: Final[Console] = Console()
 
 
 def run_rescore(
+    run_name: str | None,
     use_whitelist: bool,
     urgent: bool,
     local: bool,
     resume: bool,
 ) -> None:
-    """Runs standalone Prime MM-GBSA and Consensus rescoring on the latest 3NF DockingRun."""
+    """Runs Prime MM-GBSA rescoring across all frames and engines of a designated DockingRun."""
     cwd = Path.cwd()
     session = get_session()
 
-    dock_run = session.query(DockingRun).order_by(DockingRun.created_at.desc()).first()
-    if not dock_run:
-        session.close()
-        console.print(
-            "[bold red]FATAL: No DockingRun entities found in 3NF database. Run 'sbdd dock' or 'sbdd redock' first.[/bold red]"
+    if run_name and run_name.strip():
+        dock_run = session.query(DockingRun).filter_by(name=run_name.strip()).first()
+        if not dock_run:
+            session.close()
+            raise ValueError(
+                f"FATAL: DockingRun '{run_name}' was not found in SQLite 3NF database!"
+            )
+    else:
+        dock_run = (
+            session.query(DockingRun).order_by(DockingRun.created_at.desc()).first()
         )
-        sys.exit(1)
+        if not dock_run:
+            session.close()
+            raise ValueError(
+                "FATAL: No DockingRun records found in database! Run 'sbdd dock' or 'sbdd redock' first."
+            )
+
+    console.print(
+        f"[bold cyan]Targeting DockingRun: '{dock_run.name}' (mode: {dock_run.mode})[/bold cyan]"
+    )
+
+    configs = load_project_configs(cwd)
+    rescore_cfg = build_rescore_config_dict(configs)
 
     frame_ids = sorted(list({dp.receptor_frame_id for dp in dock_run.docked_poses}))
     if not frame_ids:
         session.close()
-        console.print(
-            f"[bold red]FATAL: DockingRun '{dock_run.name}' contains zero DockedPose records.[/bold red]"
+        raise ValueError(
+            f"FATAL: DockingRun '{dock_run.name}' contains zero DockedPose records!"
         )
-        sys.exit(1)
 
     tasks: list[dict[str, str]] = []
     dock_summary_files: set[str] = set()
@@ -63,10 +80,41 @@ def run_rescore(
             )
         dock_summary_files.add(str(p_sdf))
 
+    top_n_str = str(rescore_cfg["top_n"]).lower()
+    ranking_csv_f = cwd / "reports" / "ranking.csv"
+    whitelist_rows: list[dict[str, str]] = []
+
+    if top_n_str != "all" and ranking_csv_f.exists():
+        df_rank = pd.read_csv(ranking_csv_f)
+        top_k = int(top_n_str)
+        df_top = df_rank.head(top_k)
+        for _, r in df_top.iterrows():
+            t_title = (
+                str(r["Title"]).strip()
+                if "Title" in r and not pd.isna(r["Title"])
+                else ""
+            )
+            t_frame = (
+                str(r["Receptor"]).strip()
+                if "Receptor" in r and not pd.isna(r["Receptor"])
+                else (
+                    str(r["Frame"]).strip()
+                    if "Frame" in r and not pd.isna(r["Frame"])
+                    else ""
+                )
+            )
+            if t_title:
+                whitelist_rows.append({"Title": t_title, "Frame": t_frame})
+
+    whitelist_csv = cwd / "rescore_whitelist.csv"
+    if whitelist_rows:
+        with open(whitelist_csv, "w", encoding="utf-8", newline="") as wf:
+            w = csv.DictWriter(wf, fieldnames=["Title", "Frame"])
+            w.writeheader()
+            w.writerows(whitelist_rows)
+
     for f_id in frame_ids:
-        frame = session.query(ReceptorFrame).filter(ReceptorFrame.id == f_id).first()
-        if not frame:
-            continue
+        frame = session.query(ReceptorFrame).filter(ReceptorFrame.id == f_id).one()
         frame_poses = [
             dp for dp in dock_run.docked_poses if dp.receptor_frame_id == frame.id
         ]
@@ -74,15 +122,36 @@ def run_rescore(
             continue
 
         frame_dir = Path(frame_poses[0].path_sdf).resolve().parent
+        rec_mae = (
+            Path(frame.path_mae).resolve()
+            if frame.path_mae
+            else Path("NO_RECEPTOR")
+        )
+
         pv_file = frame_dir / f"{frame.name}_dock_pv.maegz"
+        if not pv_file.exists():
+            pv_file = frame_dir / f"{frame.name}_dock_pv.mae"
+        if not pv_file.exists():
+            pv_file = frame_dir / f"{frame.name}_unidock_rescored.sdf"
+        if not pv_file.exists():
+            pv_file = frame_dir / f"{frame.name}_unidock_dock.sdf"
+        if not pv_file.exists():
+            pv_file = frame_dir / f"{frame.name}_dock.sdf"
+
         if not pv_file.exists() or pv_file.stat().st_size == 0:
             session.close()
             raise FileNotFoundError(
-                f"FATAL: Glide Pose Viewer file '{pv_file}' not found for frame '{frame.name}' in DockingRun '{dock_run.name}'. "
-                "Prime MM-GBSA rescoring requires Glide Pose Viewer (_dock_pv.maegz) output."
+                f"FATAL: No valid docking poses deliverable found for frame '{frame.name}' in {frame_dir}!"
             )
 
-        tasks.append({"name": frame.name, "pv_path": str(pv_file), "frame": frame.name})
+        tasks.append(
+            {
+                "name": frame.name,
+                "frame_name": frame.name,
+                "poses_path": str(pv_file.resolve()),
+                "receptor_mae": str(rec_mae.resolve()) if rec_mae.exists() else "",
+            }
+        )
 
         glide_csv = frame_dir / f"{frame.name}_dock.csv"
         if glide_csv.exists():
@@ -94,13 +163,6 @@ def run_rescore(
                 if rmsd_csv.exists():
                     dock_summary_files.add(str(rmsd_csv))
 
-    if not tasks:
-        session.close()
-        console.print(
-            "[bold red]FATAL: No Pose Viewer tasks constructed for Prime MM-GBSA rescoring.[/bold red]"
-        )
-        sys.exit(1)
-
     native_ligand_name = ""
     for s in session.query(System).all():
         if s.pose and s.pose.origin == "crystal" and s.pose.substance:
@@ -111,13 +173,11 @@ def run_rescore(
     if dock_plan_file.exists():
         dock_summary_files.add(str(dock_plan_file.resolve()))
 
-    configs = load_project_configs(cwd)
-    whitelist_csv = cwd / "funnel_whitelist.csv"
     plan = {
-        "config": build_rescore_config_dict(configs),
-        "use_whitelist": use_whitelist,
+        "config": rescore_cfg,
+        "use_whitelist": bool(whitelist_rows and use_whitelist),
         "whitelist_path": (
-            str(whitelist_csv.resolve()) if whitelist_csv.exists() else ""
+            str(whitelist_csv.resolve()) if (whitelist_rows and use_whitelist) else ""
         ),
         "dock_summary_files": sorted(list(dock_summary_files)),
         "tasks": tasks,
@@ -128,18 +188,15 @@ def run_rescore(
         json.dump(plan, f, indent=2)
 
     console.print(
-        f"[bold cyan]Generated rescore_plan.json for DockingRun '{dock_run.name}' ({len(tasks)} frame(s))...[/bold cyan]"
+        f"[bold cyan]Generated rescore_plan.json for DockingRun '{dock_run.name}' ({len(tasks)} frame(s), top_n: {rescore_cfg['top_n']})...[/bold cyan]"
     )
-    nf_args = build_nextflow_args(configs, cwd, entrypoint="rescore")
-    nf_args.extend(["--rescore_plan", str(plan_file.resolve())])
 
-    if native_ligand_name:
-        if "--native_ligand" in nf_args:
-            idx = nf_args.index("--native_ligand")
-            nf_args[idx + 1] = native_ligand_name
-        else:
-            nf_args.extend(["--native_ligand", native_ligand_name])
-
+    nf_args = [
+        "--rescore_plan",
+        str(plan_file.resolve()),
+        "--native_ligand",
+        native_ligand_name,
+    ]
     if urgent:
         nf_args.extend(["--queue", "urgent"])
 

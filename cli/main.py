@@ -299,9 +299,14 @@ def main() -> None:
         help="Run standalone Prime MM-GBSA free energy rescoring on docked poses",
     )
     p_rescore.add_argument(
+        "--run",
+        default=None,
+        help="Specific DockingRun identifier to rescore (defaults to latest)",
+    )
+    p_rescore.add_argument(
         "--use-whitelist",
         action="store_true",
-        help="Filter poses using funnel whitelist prior to MM-GBSA",
+        help="Filter poses using funnel_whitelist.csv before Prime MM-GBSA",
     )
     add_common_wf_args(p_rescore)
 
@@ -686,6 +691,7 @@ def main() -> None:
         )
     elif subcmd == "rescore":
         run_rescore(
+            run_name=args.run,
             use_whitelist=args.use_whitelist,
             urgent=args.urgent,
             local=args.local,
