@@ -27,7 +27,7 @@ process TRAJ_DIM_REDUCTION {
     def ndx_arg = ndx_file ? "--ndx ${ndx_file}" : ""
     def reps_arg = meta.replicate_names instanceof List ? meta.replicate_names.join(' ') : meta.replicate_names
     """
-    python3 ${projectDir}/bin/traj_dim_reduction.py \\
+    python3 ${projectDir}/workers/analysis/manifold.py \\
         --struct ${ref_pdb} \\
         --xtc ${xtc_files} \\
         --rep_names ${reps_arg} \\

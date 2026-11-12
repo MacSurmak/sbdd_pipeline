@@ -24,7 +24,7 @@ process MD_METRICS {
     def cof_list = meta.cofactors ? (meta.cofactors instanceof List ? meta.cofactors.join(' ') : meta.cofactors) : ""
     def cof_arg = cof_list ? "--cofactors ${cof_list}" : ""
     """
-    python3 ${projectDir}/bin/md_metrics.py \\
+    python3 ${projectDir}/workers/analysis/metrics.py \\
         --struct ${ref_pdb} \\
         --xtc ${clean_xtc} \\
         ${lig_arg} \\

@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
 """
-File: bin/md_metrics.py
-Description: Standalone CLI to calculate MD trajectory metrics (RMSD, RMSF, Contacts).
-Outputs clean CSV tables and JSON summary without graphical dependencies.
+=========================================================================================
+MODULE: workers.analysis.metrics
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Calculates MD trajectory structural stability metrics:
+    1. Backbone and heavy-atom protein RMSD + active ligand & cofactor RMSD (`rmsd.csv`)
+    2. Per-residue C-alpha root-mean-square fluctuations (`rmsf.csv`)
+    3. Hydrophobic and polar protein-ligand contact occupancies (`contacts.csv`)
+    4. Multi-component publication RMSD trajectory plot (`rmsd_plot.png`)
+=========================================================================================
 """
+
 import argparse
 import json
 from pathlib import Path
@@ -21,7 +29,7 @@ import pandas as pd
 def compute_rmsd_rmsf(
     struct_path: str, xtc_path: str, ligand_resname: str, cofactor_resnames: list[str]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    # Load trajectory using GROMACS GRO or topology file natively without PDB column corruption
+    """Computes backbone, heavy-atom, ligand, and cofactor RMSD time series plus CA RMSF."""
     u = mda.Universe(struct_path, xtc_path)
     ref = mda.Universe(struct_path)
 
@@ -30,8 +38,7 @@ def compute_rmsd_rmsf(
     prot_heavy = u.select_atoms("protein and not name H*")
     ref_prot_heavy = ref.select_atoms("protein and not name H*")
 
-    # Strict declarative targets (Fail-Fast if residue not present)
-    targets = []
+    targets: list[tuple[str, mda.AtomGroup, mda.AtomGroup]] = []
     if ligand_resname:
         lig_sel = u.select_atoms(f"resname {ligand_resname} and not name H*")
         ref_lig = ref.select_atoms(f"resname {ligand_resname} and not name H*")
@@ -53,25 +60,24 @@ def compute_rmsd_rmsf(
         targets.append((f"Lig_{ligand_resname}_RMSD_A", lig_sel, ref_lig))
 
     for cof in cofactor_resnames:
-        cof = cof.strip()
-        if not cof:
+        cof_clean = cof.strip()
+        if not cof_clean:
             continue
-        cof_sel = u.select_atoms(f"resname {cof} and not name H*")
-        ref_cof = ref.select_atoms(f"resname {cof} and not name H*")
+        cof_sel = u.select_atoms(f"resname {cof_clean} and not name H*")
+        ref_cof = ref.select_atoms(f"resname {cof_clean} and not name H*")
         if cof_sel.n_atoms == 0:
-            # Monoatomic ions (MG, ZN, CA)
-            cof_sel = u.select_atoms(f"resname {cof}")
-            ref_cof = ref.select_atoms(f"resname {cof}")
+            cof_sel = u.select_atoms(f"resname {cof_clean}")
+            ref_cof = ref.select_atoms(f"resname {cof_clean}")
         if cof_sel.n_atoms > 0:
-            targets.append((f"Cofactor_{cof}_RMSD_A", cof_sel, ref_cof))
+            targets.append((f"Cofactor_{cof_clean}_RMSD_A", cof_sel, ref_cof))
 
-    rmsd_results = []
+    rmsd_results: list[dict[str, float]] = []
     for ts in u.trajectory:
         align.alignto(u.atoms, ref.atoms, select="protein and backbone")
         time_ns = ts.time / 1000.0
 
-        entry = {
-            "Time_ns": round(time_ns, 3),
+        entry: dict[str, float] = {
+            "Time_ns": round(float(time_ns), 3),
             "Prot_BB_RMSD_A": round(
                 float(rms.rmsd(prot_bb.positions, ref_bb.positions)), 3
             ),
@@ -89,13 +95,13 @@ def compute_rmsd_rmsf(
     df_rmsd = pd.DataFrame(rmsd_results)
 
     calphas = u.select_atoms("protein and name CA")
-    R = rms.RMSF(calphas).run()
+    r_calc = rms.RMSF(calphas).run()
 
     df_rmsf = pd.DataFrame(
         {
             "ResID": calphas.resids,
             "ResName": calphas.resnames,
-            "RMSF_A": [round(float(v), 3) for v in R.results.rmsf],
+            "RMSF_A": [round(float(v), 3) for v in r_calc.results.rmsf],
         }
     )
 
@@ -110,6 +116,7 @@ def compute_contacts(
     c_hyd: float,
     c_pol: float,
 ) -> pd.DataFrame:
+    """Computes total, hydrophobic, and polar protein-ligand contact occupancy percentages."""
     u = mda.Universe(struct_path, xtc_path)
     prot = u.select_atoms("protein")
 
@@ -119,9 +126,9 @@ def compute_contacts(
     lig = u.select_atoms(f"resname {ligand_resname} and not name H*")
     if lig.n_atoms == 0:
         lig = u.select_atoms(f"resname {ligand_resname}")
-
     if lig.n_atoms == 0:
         return pd.DataFrame()
+
     l_heavy = lig.select_atoms("not name H*")
     p_heavy = prot.select_atoms("not name H*")
     l_c = lig.select_atoms("name C*")
@@ -130,7 +137,7 @@ def compute_contacts(
     p_pol = prot.select_atoms("name N* or name O* or name S* or name P*")
 
     unique_resids = np.unique(p_heavy.resids)
-    counts = {r: {"Total": 0, "Hydrophobic": 0, "Polar": 0} for r in unique_resids}
+    counts = {int(r): {"Total": 0, "Hydrophobic": 0, "Polar": 0} for r in unique_resids}
     n_frames = len(u.trajectory)
 
     for _ in u.trajectory:
@@ -142,7 +149,7 @@ def compute_contacts(
         )
         if len(pairs_tot) > 0:
             for r in np.unique(p_heavy.resids[pairs_tot[:, 1]]):
-                counts[r]["Total"] += 1
+                counts[int(r)]["Total"] += 1
 
         if l_c.n_atoms > 0 and p_c.n_atoms > 0:
             pairs_hyd = capped_distance(
@@ -150,7 +157,7 @@ def compute_contacts(
             )
             if len(pairs_hyd) > 0:
                 for r in np.unique(p_c.resids[pairs_hyd[:, 1]]):
-                    counts[r]["Hydrophobic"] += 1
+                    counts[int(r)]["Hydrophobic"] += 1
 
         if l_pol.n_atoms > 0 and p_pol.n_atoms > 0:
             pairs_pol = capped_distance(
@@ -161,14 +168,14 @@ def compute_contacts(
             )
             if len(pairs_pol) > 0:
                 for r in np.unique(p_pol.resids[pairs_pol[:, 1]]):
-                    counts[r]["Polar"] += 1
+                    counts[int(r)]["Polar"] += 1
 
-    results = []
+    results: list[dict[str, int | str | float]] = []
     for r, c in counts.items():
         occ_tot = (c["Total"] / n_frames) * 100.0
         if occ_tot >= 1.0:
             res_atoms = prot.select_atoms(f"resid {r}")
-            res_name = res_atoms.resnames[0] if len(res_atoms) > 0 else "UNK"
+            res_name = str(res_atoms.resnames[0]) if len(res_atoms) > 0 else "UNK"
             results.append(
                 {
                     "ResID": int(r),
@@ -188,7 +195,7 @@ def compute_contacts(
 
 
 def generate_rmsd_plot(df_rmsd: pd.DataFrame, out_png: Path) -> None:
-    """Renders a clean multi-component RMSD plot without graphical display."""
+    """Renders a multi-component RMSD trajectory plot."""
     plt.figure(figsize=(10, 5), dpi=300)
     time_col = df_rmsd["Time_ns"]
 
@@ -256,22 +263,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Calculate MD metrics (RMSD, RMSF, Contacts)"
     )
-    parser.add_argument(
-        "--struct",
-        required=True,
-        help="Clean reference structure in GROMACS PDB/GRO format",
-    )
-    parser.add_argument("--xtc", required=True, help="Clean Centered Trajectory XTC")
-    parser.add_argument("--outdir", required=True, help="Output directory")
-    parser.add_argument(
-        "--ligand", default="", help="Canonical ligand residue name (e.g. KVR)"
-    )
-    parser.add_argument(
-        "--cofactors",
-        nargs="*",
-        default=[],
-        help="Cofactor residue names (e.g. ATP MG)",
-    )
+    parser.add_argument("--struct", required=True)
+    parser.add_argument("--xtc", required=True)
+    parser.add_argument("--outdir", required=True)
+    parser.add_argument("--ligand", default="")
+    parser.add_argument("--cofactors", nargs="*", default=[])
     parser.add_argument("--heavy_cutoff", type=float, required=True)
     parser.add_argument("--hydrophobic_cutoff", type=float, required=True)
     parser.add_argument("--polar_cutoff", type=float, required=True)
@@ -331,8 +327,6 @@ def main() -> None:
 
     with open(out_dir / "md_metrics_summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
-
-    print(f"MD metrics calculated successfully. Saved to {out_dir}")
 
 
 if __name__ == "__main__":

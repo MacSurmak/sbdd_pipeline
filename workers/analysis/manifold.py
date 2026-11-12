@@ -1,35 +1,34 @@
 #!/usr/bin/env python3
 """
-bin/traj_dim_reduction.py
-Atomic Stage 1: In-memory coordinate streaming, on-the-fly Kabsch superimposition,
-and essential dynamics dimensionality reduction (PCA and TICA + 2D UMAP).
-Completely avoids writing intermediate temporary XTC files to disk.
+=========================================================================================
+MODULE: workers.analysis.manifold
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Atomic Stage 1 of Conformational Clustering: streams multi-replica trajectories in
+  memory, performs on-the-fly Kabsch superimposition without writing intermediate XTC
+  files, and executes essential dynamics dimensionality reduction (SVD-whitened TICA
+  or PCA followed by 2D UMAP embedding).
+=========================================================================================
 """
 
 import argparse
 import json
 from pathlib import Path
-import sys
-from typing import Final
 import MDAnalysis as mda
 from MDAnalysis.analysis.align import rotation_matrix
 import numpy as np
 from scipy import linalg
 import umap
-
-SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
-from utils.atom_selection import AtomSelectionParser
+from workers.analysis.atom_selection import AtomSelectionParser
 
 
-def parse_ndx(ndx_path: Path) -> dict[str, list[int]]:
-    """Parses standard GROMACS NDX file into dictionary of group_name -> 0-based atom indices."""
+def parse_ndx_zero_based(ndx_path: Path) -> dict[str, list[int]]:
+    """Parses GROMACS 1-based NDX file into 0-based atom index lists for MDAnalysis."""
     groups: dict[str, list[int]] = {}
-    current_group = None
+    current_group: str | None = None
     with open(ndx_path, "r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            line_str = line.strip()
+        for raw_line in f:
+            line_str = raw_line.strip()
             if not line_str:
                 continue
             if line_str.startswith("[") and line_str.endswith("]"):
@@ -44,48 +43,39 @@ def compute_tica(
     rep_coords_list: list[np.ndarray], lag_steps: int, variance_cutoff: float
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """
-    Computes Time-lagged Independent Component Analysis (TICA) across multi-replicate ensembles.
-    Enforces strict physical boundaries: zero cross-correlation across independent trajectories.
-    Eliminates rank deficiency via SVD whitening before solving standard Hermitian eigensystem.
+    Computes Time-lagged Independent Component Analysis (TICA) across multi-replicate
+    ensembles. Enforces strict physical boundaries (zero cross-correlation across
+    independent replicate boundaries) and eliminates rank deficiency via SVD whitening.
     """
     total_samples = sum(len(r) for r in rep_coords_list)
 
-    # Global centroid across all replicates
     all_coords = np.vstack(rep_coords_list)
     mean_vec = np.mean(all_coords, axis=0)
     all_centered = all_coords - mean_vec
 
-    # 1. PCA whitening to eliminate rank deficiency and collinearity in Cartesian coordinates
-    # X = U * S * Vt -> Covariance = (1 / (N - 1)) * V * S^2 * Vt
-    u_mat, s_vals, vt_mat = linalg.svd(all_centered, full_matrices=False)
+    _, s_vals, vt_mat = linalg.svd(all_centered, full_matrices=False)
     var_all = (s_vals**2) / float(max(1, total_samples - 1))
     sum_var = np.sum(var_all)
     cum_var = np.cumsum(var_all) / sum_var if sum_var > 0 else np.zeros_like(var_all)
 
-    # Retain components covering variance_cutoff without singular modes (singular value > 1e-4)
     valid_sing = s_vals > 1e-4
     m_cand = int(np.searchsorted(cum_var, variance_cutoff) + 1)
     m_components = max(2, min(m_cand, int(np.sum(valid_sing)), 50, total_samples - 1))
 
-    v_white = vt_mat[:m_components, :].T  # Shape: (n_features, m_components)
-    s_white = s_vals[:m_components]  # Singular values for scaling
+    v_white = vt_mat[:m_components, :].T
+    s_white = s_vals[:m_components]
 
-    # Whitening operator: transforms coordinates such that C(0) = Identity_M
-    # y = x * V * diag(sqrt(N - 1) / S)
     white_scale = np.sqrt(float(max(1, total_samples - 1))) / s_white
     w_operator = v_white * white_scale[np.newaxis, :]
 
-    # 2. Accumulate C(tau) strictly within each individual replicate trajectory
     c_tau_accum = np.zeros((m_components, m_components), dtype=np.float64)
     total_tau_pairs = 0
 
-    whitened_reps = []
     for r_coords in rep_coords_list:
         if len(r_coords) <= lag_steps:
             continue
         r_centered = r_coords - mean_vec
         r_whitened = np.dot(r_centered, w_operator)
-        whitened_reps.append(r_whitened)
 
         y_t0 = r_whitened[:-lag_steps]
         y_tau = r_whitened[lag_steps:]
@@ -94,15 +84,12 @@ def compute_tica(
 
     if total_tau_pairs == 0:
         raise ValueError(
-            f"FATAL: All individual replicates are shorter than TICA lag steps ({lag_steps})! "
-            "Cannot calculate time-lagged cross-correlations."
+            f"FATAL: All individual replicates are shorter than TICA lag steps ({lag_steps})!"
         )
 
     c_tau = c_tau_accum / float(total_tau_pairs)
-    c_tau = 0.5 * (c_tau + c_tau.T)  # Enforce exact physical microscopic reversibility
+    c_tau = 0.5 * (c_tau + c_tau.T)
 
-    # Since C(0) is strictly Identity_M in whitened space, the generalized problem
-    # C(tau) * v = lambda * C(0) * v reduces to a perfectly conditioned standard eigensystem:
     eigvals, eigvecs = linalg.eigh(c_tau)
     order = np.argsort(eigvals)[::-1]
     eigvals = eigvals[order]
@@ -122,10 +109,7 @@ def compute_tica(
 def compute_pca(
     data: np.ndarray, variance_cutoff: float
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """
-    Computes Principal Component Analysis (PCA) on Cartesian covariance matrix.
-    Utilizes SVD decomposition on centered coordinates to eliminate memory blowups.
-    """
+    """Computes Principal Component Analysis (PCA) via SVD decomposition."""
     n_samples, n_features = data.shape
     mean_vec = np.mean(data, axis=0)
     centered = data - mean_vec
@@ -149,49 +133,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Stream trajectories, superimpose in memory, and reduce dimensionality"
     )
-    parser.add_argument("--struct", required=True, help="Clean reference structure PDB")
-    parser.add_argument(
-        "--xtc", nargs="+", required=True, help="Clean trajectory XTC file(s)"
-    )
-    parser.add_argument(
-        "--rep_names",
-        nargs="+",
-        required=True,
-        help="Explicit physical replicate names matching each XTC",
-    )
-    parser.add_argument("--ndx", default="", help="Optional GROMACS index.ndx file")
-    parser.add_argument(
-        "--align_group", required=True, help="Basis group for superimposition"
-    )
-    parser.add_argument(
-        "--cluster_group", required=True, help="Feature group for coordinates"
-    )
-    parser.add_argument(
-        "--ligand_resname", default="", help="Ligand residue name (if applicable)"
-    )
-    parser.add_argument(
-        "--pocket_radius", type=float, required=True, help="Pocket radius (Å)"
-    )
+    parser.add_argument("--struct", required=True)
+    parser.add_argument("--xtc", nargs="+", required=True)
+    parser.add_argument("--rep_names", nargs="+", required=True)
+    parser.add_argument("--ndx", default="")
+    parser.add_argument("--align_group", required=True)
+    parser.add_argument("--cluster_group", required=True)
+    parser.add_argument("--ligand_resname", default="")
+    parser.add_argument("--pocket_radius", type=float, required=True)
     parser.add_argument("--dim_reduction", choices=["pca", "tica"], required=True)
-    parser.add_argument(
-        "--start_ns",
-        type=float,
-        default=1.0,
-        help="Start buffer identical to MM-PBSA (ns)",
-    )
-    parser.add_argument(
-        "--sample_interval_ps",
-        type=float,
-        default=500.0,
-        help="Sampling interval identical to MM-PBSA (ps)",
-    )
-    parser.add_argument(
-        "--tica_lag_ns", type=float, required=True, help="Lag time for TICA (ns)"
-    )
-    parser.add_argument(
-        "--variance_cutoff", type=float, required=True, help="Variance cutoff fraction"
-    )
-    parser.add_argument("--outdir", required=True, help="Output directory")
+    parser.add_argument("--start_ns", type=float, required=True)
+    parser.add_argument("--sample_interval_ps", type=float, required=True)
+    parser.add_argument("--tica_lag_ns", type=float, required=True)
+    parser.add_argument("--variance_cutoff", type=float, required=True)
+    parser.add_argument("--outdir", required=True)
     args = parser.parse_args()
 
     struct_p = Path(args.struct).resolve()
@@ -204,7 +159,7 @@ def main() -> None:
     outdir.mkdir(parents=True, exist_ok=True)
 
     ndx_groups = (
-        parse_ndx(Path(args.ndx).resolve())
+        parse_ndx_zero_based(Path(args.ndx).resolve())
         if args.ndx and Path(args.ndx).exists()
         else {}
     )
@@ -230,19 +185,8 @@ def main() -> None:
     cluster_indices = ref_cluster_atoms.indices
 
     unique_resnames = sorted(list(set(str(r) for r in ref_cluster_atoms.resnames)))
-    res_summary = ", ".join(unique_resnames[:8]) + (
-        "..." if len(unique_resnames) > 8 else ""
-    )
 
-    print(
-        f"[DIM_REDUCTION] Reference loaded: {struct_p.name}\n"
-        f"  - Alignment Group ('{args.align_group}'): {len(align_indices)} atoms\n"
-        f"  - Feature Group ('{args.cluster_group}'): {len(cluster_indices)} heavy atoms across "
-        f"{len(unique_resnames)} residues ({res_summary})",
-        flush=True,
-    )
-
-    clean_xtcs = []
+    clean_xtcs: list[Path] = []
     for raw_arg in args.xtc:
         for chunk in str(raw_arg).split():
             c_clean = chunk.strip()
@@ -254,7 +198,7 @@ def main() -> None:
                     )
                 clean_xtcs.append(p_xtc)
 
-    clean_reps = []
+    clean_reps: list[str] = []
     for raw_rep in args.rep_names:
         for r_chunk in str(raw_rep).split():
             r_c = r_chunk.strip()
@@ -266,10 +210,10 @@ def main() -> None:
             f"FATAL: Trajectory files count ({len(clean_xtcs)}) does not match explicit replicate names count ({len(clean_reps)})!"
         )
 
-    coords_by_rep = []
-    frame_time_map = []
+    coords_by_rep: list[np.ndarray] = []
+    frame_time_map: list[dict[str, int | str | float]] = []
     global_frame = 0
-    dt_ps = None
+    dt_ps: float | None = None
 
     for xtc_p, rep_name in zip(clean_xtcs, clean_reps):
         u = mda.Universe(str(struct_p), str(xtc_p))
@@ -277,7 +221,7 @@ def main() -> None:
 
         if total_raw_frames < 2:
             raise ValueError(
-                f"FATAL: Trajectory {xtc_p.name} for replicate '{rep_name}' has fewer than 2 frames! File is corrupted."
+                f"FATAL: Trajectory {xtc_p.name} for replicate '{rep_name}' has fewer than 2 frames!"
             )
 
         if dt_ps is None:
@@ -287,16 +231,13 @@ def main() -> None:
                     f"FATAL: Non-physical trajectory timestamp interval: dt={dt_ps} ps!"
                 )
 
-        # Calculate exact start and stride frames matching MM-PBSA
         start_frame = min(
             total_raw_frames, max(1, int(round(args.start_ns * 1000.0 / dt_ps)) + 1)
         )
         step_frames = max(1, int(round(args.sample_interval_ps / dt_ps)))
-
-        # Native MDAnalysis trajectory stream slicing without loading intermediate frames
         trajectory_slice = u.trajectory[start_frame - 1 :: step_frames]
 
-        rep_frames_coords = []
+        rep_frames_coords: list[np.ndarray] = []
         for ts in trajectory_slice:
             mob_align = u.atoms[align_indices].positions
             mob_align_com = mob_align.mean(axis=0)
@@ -323,28 +264,13 @@ def main() -> None:
 
     all_coords_matrix = np.vstack(coords_by_rep)
     n_frames, n_features = all_coords_matrix.shape
-    dt_effective_ps = float(args.sample_interval_ps)
-    dt_effective_ns = dt_effective_ps / 1000.0
-
-    print(
-        f"[DIM_REDUCTION] Unified sampling synchronized with MM-PBSA: start={args.start_ns} ns, "
-        f"interval={args.sample_interval_ps} ps.\n"
-        f"  - Assembled matrix: {n_frames} frames ({len(coords_by_rep[0])} frames/rep) × {n_features} features across {len(clean_reps)} replicates.",
-        flush=True,
-    )
-
+    dt_effective_ns = float(args.sample_interval_ps) / 1000.0
     lag_steps = max(1, int(round(args.tica_lag_ns / dt_effective_ns)))
 
     if args.dim_reduction == "pca":
         proj, var_exp, k = compute_pca(all_coords_matrix, args.variance_cutoff)
     else:
         proj, var_exp, k = compute_tica(coords_by_rep, lag_steps, args.variance_cutoff)
-
-    print(
-        f"[DIM_REDUCTION] {args.dim_reduction.upper()} completed: {k} components selected "
-        f"(Variance: C1={var_exp[0]*100:.1f}%, C2={var_exp[1]*100:.1f}%).",
-        flush=True,
-    )
 
     n_neighbors = min(30, max(5, n_frames - 1))
     reducer = umap.UMAP(
@@ -381,8 +307,6 @@ def main() -> None:
     }
     with open(outdir / "feature_meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
-
-    print(f"✓ Saved dimensionality reduction deliverables in {outdir}", flush=True)
 
 
 if __name__ == "__main__":

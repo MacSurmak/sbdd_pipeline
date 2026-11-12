@@ -20,7 +20,7 @@ process CLUSTER_BASINS {
 
     script:
     """
-    python3 ${projectDir}/bin/cluster_macro_basins.py \\
+    python3 ${projectDir}/workers/analysis/basins.py \\
         --umap ${umap_2d} \\
         --projections ${projections} \\
         --coords ${aligned_coords} \\
