@@ -1,37 +1,21 @@
 #!/usr/bin/env python3
 """
-declash_gmx_molecules_v2.py
+=========================================================================================
+MODULE: workers.membrane.declash
+=========================================================================================
+ARCHITECTURAL ROLE & PHYSICAL INVARIANT:
+  Rigid-body molecular de-clasher for GROMACS membrane/solvent systems that prevents
+  infinite Lennard-Jones forces and LINCS constraint failures at step 0 of energy
+  minimization.
 
-Rigid-body de-clashing for GROMACS systems that crash with "infinite force" or
-LINCS warnings at step 0 due to catastrophic INTER-molecular overlaps.
-
-Why v2
-------
-Compared to a residue-based de-clasher, this script moves WHOLE MOLECULES as
-defined by the topology [ molecules ] section. This is critical for Amber/Lipid
-multi-residue lipids (PC+PA+OL etc.), where constrained/bonded atoms can span
-multiple residues. Moving residues independently can stretch those bonds and
-cause LINCS failures with enormous energies.
-
-Compared to v1, v2 uses a *sequential* (Gauss–Seidel-like) resolution of the
-worst overlaps each iteration. This reduces the "vector cancellation" effect
-where many small clashes overwhelm a few catastrophic ones.
-
-Recommended workflow
---------------------
-1) De-clash coordinates:
-   python declash_gmx_molecules_v2.py -f step3_input.gro -p topol.top -o step3_declashed.gro \
-       --fix-moltype system1 --fix-moltype UNK --cutoff 0.10 --niter 120 --max-move 0.10 \
-       --report declash_report.txt -v
-       
-       python3 declash_gmx_molecules_v2.py -f step3_input.gro -p topol.top -o step3_declashed.gro \
-       --fix-moltype system1 --fix-moltype UNK --no-heavy-only --cutoff 0.10 --niter 300 --max-move 0.05 \
-       --report declash_report.txt -v
-
-2) First EM "unbrick" with *constraints disabled*:
-   constraints = none
-
-3) Then re-enable constraints / position restraints and proceed normally.
+WHY WHOLE-MOLECULE DE-CLASHING IS REQUIRED:
+  In AMBER Lipid21 topologies, a single phospholipid molecule spans multiple residues
+  (headgroup + two acyl tails). Moving individual residues independently stretches
+  covalent C-C bonds across residue boundaries and triggers immediate LINCS crashes.
+  This module parses the `[ molecules ]` section of `topol.top` to translate entire
+  covalently connected molecules as rigid bodies via sequential Gauss-Seidel overlap
+  resolution while keeping the dry protein-ligand complex (`--dry-top`) fixed.
+=========================================================================================
 """
 
 from __future__ import annotations
@@ -52,19 +36,19 @@ import parmed as pmd
 
 
 def read_text_with_includes(path: Path, max_depth: int) -> str:
-    """Recursively expand #include lines if the include file exists locally."""
+    """Recursively expands `#include` directives if the included file exists locally."""
     seen: set[Path] = set()
 
     def _read(p: Path, depth: int) -> str:
         if depth > max_depth:
             raise RuntimeError(f"Exceeded include depth {max_depth} while reading {p}")
-        p = p.resolve()
-        if p in seen:
+        resolved = p.resolve()
+        if resolved in seen:
             return ""
-        seen.add(p)
-        base = p.parent
+        seen.add(resolved)
+        base = resolved.parent
         out_lines: List[str] = []
-        for line in p.read_text(errors="ignore").splitlines():
+        for line in resolved.read_text(errors="ignore").splitlines():
             m = re.match(r'^\s*#include\s+["<]([^">]+)[">]\s*$', line)
             if not m:
                 out_lines.append(line)
@@ -83,7 +67,7 @@ def read_text_with_includes(path: Path, max_depth: int) -> str:
 def read_gro(
     path: Path,
 ) -> Tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return (title, coords[n,3], resid[n], resname[n], atomname[n], box[3])."""
+    """Reads a GROMACS `.gro` file into `(title, coords[n,3], resid[n], resname[n], atomname[n], box[3])`."""
     lines = path.read_text(errors="ignore").splitlines()
     if len(lines) < 3:
         raise ValueError(f"{path} does not look like a .gro file.")
@@ -97,13 +81,13 @@ def read_gro(
     atomname = np.empty(nat, dtype="U8")
 
     for i in range(nat):
-        l = lines[2 + i]
-        resid[i] = int(l[0:5])
-        resname[i] = l[5:10].strip()
-        atomname[i] = l[10:15].strip()
-        coords[i, 0] = float(l[20:28])
-        coords[i, 1] = float(l[28:36])
-        coords[i, 2] = float(l[36:44])
+        l_str = lines[2 + i]
+        resid[i] = int(l_str[0:5])
+        resname[i] = l_str[5:10].strip()
+        atomname[i] = l_str[10:15].strip()
+        coords[i, 0] = float(l_str[20:28])
+        coords[i, 1] = float(l_str[28:36])
+        coords[i, 2] = float(l_str[36:44])
 
     box = np.array(list(map(float, lines[2 + nat].split()[:3])), dtype=np.float64)
     return title, coords, resid, resname, atomname, box
@@ -118,24 +102,26 @@ def write_gro(
     atomname: np.ndarray,
     box: np.ndarray,
 ) -> None:
+    """Writes a standard fixed-column GROMACS `.gro` coordinate file."""
     nat = coords.shape[0]
-    with path.open("w") as f:
+    with path.open("w", encoding="utf-8") as f:
         f.write(f"{title}\n")
         f.write(f"{nat:5d}\n")
         for i in range(nat):
             f.write(
-                f"{resid[i]:5d}{str(resname[i])[:5]:<5}{str(atomname[i])[:5]:>5}{(i+1)%100000:5d}"
-                f"{coords[i,0]:8.3f}{coords[i,1]:8.3f}{coords[i,2]:8.3f}\n"
+                f"{resid[i]:5d}{str(resname[i])[:5]:<5}{str(atomname[i])[:5]:>5}{(i + 1) % 100000:5d}"
+                f"{coords[i, 0]:8.3f}{coords[i, 1]:8.3f}{coords[i, 2]:8.3f}\n"
             )
         f.write(f"{box[0]:10.5f}{box[1]:10.5f}{box[2]:10.5f}\n")
 
 
 def parse_moleculetype_atomcounts(top_text: str) -> Dict[str, int]:
+    """Parses `[ moleculetype ]` atom counts from expanded topology text."""
     lines = top_text.splitlines()
     mt_idx = [
         i
-        for i, l in enumerate(lines)
-        if re.match(r"^\s*\[\s*moleculetype\s*\]\s*$", l, re.I)
+        for i, l_str in enumerate(lines)
+        if re.match(r"^\s*\[\s*moleculetype\s*\]\s*$", l_str, re.I)
     ]
     out: Dict[str, int] = {}
     for idx in mt_idx:
@@ -176,10 +162,11 @@ def parse_moleculetype_atomcounts(top_text: str) -> Dict[str, int]:
 
 
 def parse_molecules(top_text: str) -> List[Tuple[str, int]]:
+    """Parses the ordered `(moleculetype, count)` list from `[ molecules ]`."""
     lines = top_text.splitlines()
     idx = None
-    for i, l in enumerate(lines):
-        if re.match(r"^\s*\[\s*molecules\s*\]\s*$", l, re.I):
+    for i, l_str in enumerate(lines):
+        if re.match(r"^\s*\[\s*molecules\s*\]\s*$", l_str, re.I):
             idx = i
             break
     if idx is None:
@@ -187,10 +174,10 @@ def parse_molecules(top_text: str) -> List[Tuple[str, int]]:
     out: List[Tuple[str, int]] = []
     i = idx + 1
     while i < len(lines):
-        l = lines[i]
-        if re.match(r"^\s*\[", l):
+        l_str = lines[i]
+        if re.match(r"^\s*\[", l_str):
             break
-        s = l.strip()
+        s = l_str.strip()
         if s and (not s.startswith(";")) and (not s.startswith("#")):
             parts = s.split()
             if len(parts) >= 2:
@@ -211,6 +198,7 @@ class MolRange:
 def build_molecule_ranges(
     natoms: int, atomcounts: Dict[str, int], mol_list: List[Tuple[str, int]]
 ) -> List[MolRange]:
+    """Maps every molecule instance in the system to its contiguous `[start, end)` atom slice."""
     ranges: List[MolRange] = []
     idx = 0
     for mt, count in mol_list:
@@ -232,7 +220,7 @@ def wrap(coords: np.ndarray, box: np.ndarray) -> np.ndarray:
 def wrap_molecules(
     coords: np.ndarray, box: np.ndarray, mol_slices: List[slice]
 ) -> np.ndarray:
-    """Wraps whole molecules into [0, box) by their geometric center so covalent bonds never split across PBC."""
+    """Wraps whole molecules into `[0, box)` by their center of geometry."""
     out = coords.astype(np.float64, copy=True)
     for sl in mol_slices:
         com = out[sl].mean(axis=0)
@@ -262,6 +250,7 @@ def find_clashes(
     max_pairs: int,
     heavy_only: bool,
 ) -> List[Tuple[int, int, np.ndarray, float]]:
+    """Cell-list spatial hash search for inter-molecular atomic overlaps `< cutoff` nm."""
     L = box.astype(np.float64)
     coords = coords.astype(np.float64)
 
@@ -299,10 +288,10 @@ def find_clashes(
     c2 = cutoff * cutoff
 
     out: List[Tuple[int, int, np.ndarray, float]] = []
-    for u, st, en in zip(unique, start, end):
-        u = int(u)
-        st = int(st)
-        en = int(en)
+    for u_val, st_val, en_val in zip(unique, start, end):
+        u = int(u_val)
+        st = int(st_val)
+        en = int(en_val)
         cz_u = u % nz
         tmp = u // nz
         cy_u = tmp % ny
@@ -323,8 +312,7 @@ def find_clashes(
                     mj = int(mol[jj])
                     if mi == mj:
                         continue
-                    d = pos[jj] - pos[ii]
-                    d = min_image(d, L)
+                    d = min_image(pos[jj] - pos[ii], L)
                     r2 = float(d.dot(d))
                     if r2 < c2:
                         r = math.sqrt(r2) if r2 > 1e-16 else 0.0
@@ -358,6 +346,7 @@ def declash_sequential(
     seed: int,
     verbose: bool,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
+    """Iterative Gauss-Seidel rigid-body molecular overlap resolver."""
     rng = np.random.default_rng(seed if seed >= 0 else None)
     L = box.astype(np.float64)
     nmol = len(mol_ranges)
@@ -437,7 +426,7 @@ def declash_sequential(
         )
         _emit_declash_udp(it + 1, len(clashes), "update")
         if not clashes:
-            _emit_declash_udp(niter, 0, event="exit")
+            _emit_declash_udp(niter, 0, "exit")
             if verbose:
                 print(f"iter {it:3d}: clashes=0")
             return coords, {
@@ -512,7 +501,6 @@ def declash_sequential(
             )
 
         if applied == 0:
-            # escape local trap
             jitter = rng.normal(size=(nmol, 3)) * jitter_val
             jitter[~mobile_mol] = 0.0
             jitter[restrict_xy_mol, 2] = 0.0
@@ -524,7 +512,7 @@ def declash_sequential(
     final = find_clashes(
         coords, L, atom_molid, atomname, cutoff, max_pairs=500000, heavy_only=heavy_only
     )
-    _emit_declash_udp(niter, len(final), event="exit")
+    _emit_declash_udp(niter, len(final), "exit")
     return coords, {
         "cutoff_nm": float(cutoff),
         "iterations": float(niter),
@@ -563,8 +551,6 @@ def main() -> None:
     mol_ranges = build_molecule_ranges(coords.shape[0], atomcounts, mol_list)
     mol_slices = [slice(m.start, m.end) for m in mol_ranges]
 
-    # Translate the entire unbroken system from [-L/2, +L/2] (centered around origin)
-    # into the positive periodic box [0, L] centered at box / 2.0 before any wrapping.
     bbox_center = 0.5 * (coords.min(axis=0) + coords.max(axis=0))
     coords = coords + (0.5 * box - bbox_center)
 
@@ -631,7 +617,7 @@ def main() -> None:
     )
 
     if args.report is not None:
-        pairs = find_clashes(
+        pairs_raw = find_clashes(
             new_coords,
             box,
             atom_molid,
@@ -640,13 +626,13 @@ def main() -> None:
             max_pairs=500000,
             heavy_only=True,
         )
-        pairs = [(ai, aj, r) for ai, aj, _, r in pairs]
+        pairs = [(ai, aj, r) for ai, aj, _, r in pairs_raw]
         pairs.sort(key=lambda x: x[2])
-        with args.report.open("w") as f:
+        with args.report.open("w", encoding="utf-8") as f:
             f.write(f"declash stats: {stats}\n")
             f.write(f"worst inter-molecular heavy-atom contacts < {args.cutoff} nm:\n")
             for ai, aj, r in pairs[:50]:
-                f.write(f"{r:10.5f} nm  atom {ai+1:8d}  atom {aj+1:8d}\n")
+                f.write(f"{r:10.5f} nm  atom {ai + 1:8d}  atom {aj + 1:8d}\n")
 
 
 if __name__ == "__main__":

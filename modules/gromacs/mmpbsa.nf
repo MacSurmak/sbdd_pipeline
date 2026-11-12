@@ -34,7 +34,7 @@ process GMX_MMPBSA {
     def mem_arg = (is_membrane.toString() == 'true') ? "--membrane --membrane_thickness ${meta.membrane_thickness}" : ""
     def dec_arg = (decomp.toString() == 'true') ? "--decomp" : ""
     """
-    python3 ${projectDir}/bin/wrap_gromacs.py mmpbsa \\
+    python3 ${projectDir}/workers/gromacs/mmpbsa.py \\
         --clean_xtc ${clean_xtc} \\
         --ref_pdb ${ref_pdb} \\
         --topol ${topol_top} \\

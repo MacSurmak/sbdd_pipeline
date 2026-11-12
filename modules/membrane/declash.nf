@@ -23,7 +23,7 @@ process DECLASH {
     script:
     def fix_lig = (meta.lig_resname ?: meta.native_ligand) ? "--fix-moltype ${meta.lig_resname ?: meta.native_ligand}" : ""
     """
-    python3 ${projectDir}/bin/declash_gmx.py \\
+    python3 ${projectDir}/workers/membrane/declash.py \\
         -f ${input_gro} \\
         -p ${topol_top} \\
         --dry-top ${dry_prmtop} \\

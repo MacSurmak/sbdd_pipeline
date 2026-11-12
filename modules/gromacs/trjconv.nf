@@ -22,7 +22,7 @@ process TRJCONV {
     def lig_arg = meta.ligand ? "--ligand ${meta.ligand}" : ""
     def dry_arg = (dry_top && dry_top.name != 'NO_DRY_TOP') ? "--dry_top ${dry_top}" : ""
     """
-    python3 ${projectDir}/bin/wrap_gromacs.py trjconv \\
+    python3 ${projectDir}/workers/gromacs/trjconv.py \\
         --xtcs inputs/*.xtc \\
         --tpr ${tpr} \\
         --pbc_center ${pbc_center} \\
