@@ -1,0 +1,64 @@
+"""
+=========================================================================================
+PACKAGE: core.db
+=========================================================================================
+ARCHITECTURAL ROLE & SINGLE SOURCE OF TRUTH (3NF):
+  The `core.db` package is the sole persistence authority for the SBDD platform.
+  Every biological target, 3D protein conformation, chemical substance, protonation
+  microstate, 3D binding pose, solvated thermodynamic system, MD trajectory, clustering
+  run, and docking campaign is represented in Third Normal Form (3NF) with surrogate
+  integer primary keys and strict foreign-key cascades.
+
+MODULARITY:
+  - `models.py`: Declarative SQLAlchemy ORM entities and ORM-level scratch-path barriers.
+  - `migrations.py`: Idempotent schema evolution and metadata backfills.
+  - `session.py`: Engine initialization, foreign-key pragma enforcement, and session factory.
+  - `repositories.py`: Reusable, domain-specific relational queries shared across CLI commands.
+=========================================================================================
+"""
+
+from core.db.models import (
+    Base,
+    ClusteringRun,
+    DockedPose,
+    DockingRun,
+    MmpbsaRun,
+    Pose,
+    ReceptorFrame,
+    Substance,
+    SubstanceState,
+    System,
+    Target,
+    Trajectory,
+    TrajectoryCluster,
+    system_cofactors,
+)
+from core.db.repositories import (
+    query_ready_structural_frames,
+    query_trajectories,
+    resolve_frame_structural_poses,
+)
+from core.db.session import FRAMEWORK_DIR, get_session, init_db
+
+__all__ = (
+    "FRAMEWORK_DIR",
+    "Base",
+    "ClusteringRun",
+    "DockedPose",
+    "DockingRun",
+    "MmpbsaRun",
+    "Pose",
+    "ReceptorFrame",
+    "Substance",
+    "SubstanceState",
+    "System",
+    "Target",
+    "Trajectory",
+    "TrajectoryCluster",
+    "get_session",
+    "init_db",
+    "query_ready_structural_frames",
+    "query_trajectories",
+    "resolve_frame_structural_poses",
+    "system_cofactors",
+)

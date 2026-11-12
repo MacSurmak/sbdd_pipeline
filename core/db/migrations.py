@@ -1,0 +1,163 @@
+"""
+=========================================================================================
+MODULE: core.db.migrations
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Executes idempotent SQLite schema migrations (`migrate_schema`) and deterministic
+  metadata backfills (`_backfill_substance_state_metadata`) within atomic transactions.
+
+WHY THIS MODULE IS SEPARATED FROM `models.py`:
+  Keeping DDL evolution and historical data backfills in a dedicated module prevents
+  declarative ORM definitions from being cluttered with raw SQL `PRAGMA` and `ALTER TABLE`
+  statements while ensuring existing project databases upgrade seamlessly without
+  invalidating cached quantum chemistry (ORCA RESP) topologies.
+=========================================================================================
+"""
+
+import os
+from pathlib import Path
+from sqlalchemy.engine import Connection, Engine
+from core.db.models import (
+    Base,
+    ClusteringRun,
+    DockedPose,
+    DockingRun,
+    MmpbsaRun,
+    TrajectoryCluster,
+)
+
+
+def _backfill_substance_state_metadata(conn: Connection) -> None:
+    """
+    Deterministically populates `forcefield` and `charge_method` for pre-existing
+    `ready` `SubstanceState` records whose columns are NULL after schema migration.
+    """
+    rows_to_backfill = conn.exec_driver_sql(
+        "SELECT id, path_frcmod FROM substance_states "
+        "WHERE state = 'ready' AND path_frcmod IS NOT NULL "
+        "AND (forcefield IS NULL OR charge_method IS NULL)"
+    ).fetchall()
+
+    for st_id, frcmod_path_str in rows_to_backfill:
+        frc_p = Path(str(frcmod_path_str))
+        if not frc_p.exists():
+            continue
+        lines = frc_p.read_text(encoding="utf-8", errors="ignore").splitlines()
+        header_line = lines[0].strip() if lines else ""
+        if "OpenFF" in header_line:
+            inferred_ff = (
+                "openff-2.3.0"
+                if "2.3.0" in header_line
+                else (
+                    "openff-2.2.1" if "2.2.1" in header_line else "openff-2.1.0"
+                )
+            )
+            if "Method: RESP" in header_line:
+                inferred_m = "resp"
+            elif "Method: ASHGC" in header_line:
+                inferred_m = "ashgc"
+            else:
+                inferred_m = "bcc"
+        else:
+            inferred_ff = "gaff2"
+            has_resp_artifact = any(
+                (frc_p.parent / fname).exists()
+                for fname in os.listdir(frc_p.parent)
+                if fname.endswith(("_opt.sdf", "_charges.crg"))
+            )
+            inferred_m = "resp" if has_resp_artifact else "bcc"
+
+        conn.exec_driver_sql(
+            "UPDATE substance_states SET forcefield = ?, charge_method = ? WHERE id = ?",
+            (inferred_ff, inferred_m, int(st_id)),
+        )
+
+
+def migrate_schema(engine: Engine) -> None:
+    """
+    Deterministically updates existing SQLite tables to match the latest 3NF ORM model.
+    Runs idempotently on database initialization within an atomic transaction.
+    """
+    with engine.begin() as conn:
+        cursor = conn.exec_driver_sql("PRAGMA table_info(receptor_frames)")
+        existing_cols = {row[1] for row in cursor.fetchall()}
+        if existing_cols:
+            new_columns = (
+                (
+                    "source_trajectory_id",
+                    "INTEGER REFERENCES trajectories(id) ON DELETE SET NULL",
+                ),
+                ("feature_group", "VARCHAR(64)"),
+                ("align_group", "VARCHAR(64)"),
+                ("dim_reduction_method", "VARCHAR(16)"),
+                ("cluster_rank", "INTEGER"),
+                ("population", "FLOAT"),
+                ("compactness_spread", "FLOAT"),
+            )
+            for col_name, col_def in new_columns:
+                if col_name not in existing_cols:
+                    conn.exec_driver_sql(
+                        f"ALTER TABLE receptor_frames ADD COLUMN {col_name} {col_def}"
+                    )
+
+        cursor_sys = conn.exec_driver_sql("PRAGMA table_info(systems)")
+        existing_sys_cols = {row[1] for row in cursor_sys.fetchall()}
+        if existing_sys_cols and "path_dry_prmtop" not in existing_sys_cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE systems ADD COLUMN path_dry_prmtop VARCHAR"
+            )
+
+        cursor_st = conn.exec_driver_sql("PRAGMA table_info(substance_states)")
+        existing_st_cols = {row[1] for row in cursor_st.fetchall()}
+        if existing_st_cols:
+            if "forcefield" not in existing_st_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE substance_states ADD COLUMN forcefield VARCHAR(32)"
+                )
+            if "charge_method" not in existing_st_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE substance_states ADD COLUMN charge_method VARCHAR(32)"
+                )
+            _backfill_substance_state_metadata(conn)
+
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            ClusteringRun.__table__,
+            TrajectoryCluster.__table__,
+            MmpbsaRun.__table__,
+            DockingRun.__table__,
+            DockedPose.__table__,
+        ],
+    )
+
+    with engine.begin() as conn:
+        cursor_c = conn.exec_driver_sql("PRAGMA table_info(clustering_runs)")
+        existing_c_cols = {row[1] for row in cursor_c.fetchall()}
+        if existing_c_cols:
+            if "start_ns" not in existing_c_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE clustering_runs ADD COLUMN start_ns FLOAT DEFAULT 1.0"
+                )
+            if "sample_interval_ps" not in existing_c_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE clustering_runs ADD COLUMN sample_interval_ps FLOAT DEFAULT 500.0"
+                )
+
+        cursor_dp = conn.exec_driver_sql("PRAGMA table_info(docked_poses)")
+        dp_cols = {row[1]: row[3] for row in cursor_dp.fetchall()}
+        if "substance_state_id" in dp_cols and dp_cols["substance_state_id"] == 1:
+            conn.exec_driver_sql("DROP TABLE docked_poses")
+            DockedPose.__table__.create(bind=conn)
+        elif "mol_block" in dp_cols:
+            conn.exec_driver_sql("ALTER TABLE docked_poses DROP COLUMN mol_block")
+        if dp_cols:
+            conn.exec_driver_sql(
+                "UPDATE docked_poses SET substance_state_id = NULL WHERE substance_state_id IN ("
+                "SELECT id FROM substance_states WHERE state = 'raw' AND id NOT IN ("
+                "SELECT substance_state_id FROM poses WHERE substance_state_id IS NOT NULL))"
+            )
+            conn.exec_driver_sql(
+                "DELETE FROM substance_states WHERE state = 'raw' AND id NOT IN ("
+                "SELECT substance_state_id FROM poses WHERE substance_state_id IS NOT NULL)"
+            )
