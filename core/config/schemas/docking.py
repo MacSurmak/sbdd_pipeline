@@ -19,7 +19,7 @@ HARDWARE & SCIENTIFIC INVARIANTS ENFORCED:
 """
 
 from pathlib import Path
-from core.config.loader import ConfigDict, optional_section, require_section
+from core.config.base import ConfigDict, optional_section, require_section
 
 
 def build_screen_args(config: ConfigDict, project_dir: Path) -> list[str]:

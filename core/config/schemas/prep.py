@@ -10,7 +10,7 @@ ARCHITECTURAL ROLE:
 """
 
 from typing import Final
-from core.config.loader import ConfigDict, optional_section, require_section
+from core.config.base import ConfigDict, optional_section, require_section
 
 VALID_PPM_MEMBRANE_CODES: Final[frozenset[str]] = frozenset(
     {

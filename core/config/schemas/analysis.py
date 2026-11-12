@@ -14,7 +14,7 @@ ARCHITECTURAL ROLE:
 =========================================================================================
 """
 
-from core.config.loader import ConfigDict, optional_section, require_section
+from core.config.base import ConfigDict, optional_section, require_section
 
 
 def validate_analysis_sampling_config(config: ConfigDict) -> dict[str, float]:

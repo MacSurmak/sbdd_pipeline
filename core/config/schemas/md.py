@@ -15,7 +15,7 @@ ARCHITECTURAL ROLE:
 """
 
 from pathlib import Path
-from core.config.loader import (
+from core.config.base import (
     SLURM_GRES_CONF_PATH,
     ConfigDict,
     require_section,
