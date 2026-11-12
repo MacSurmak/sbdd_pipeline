@@ -10,12 +10,10 @@ include { BATCH_UNIDOCK_LIGANDS; BATCH_GLIDE_LIGANDS } from "../modules/common/h
 
 workflow SCREEN_WF {
     if (!params.dock_plan) { error "FATAL: Parameter --dock_plan (JSON) is required." }
-    if (params.glide_batch_size == null || params.unidock_batch_size == null) {
-        error "FATAL: Parameters --glide_batch_size and --unidock_batch_size are required for docking."
-    }
 
     def planFile = file(params.dock_plan)
     def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+    def cfg = planData.config
 
     // 1. Receptors
     ch_targets = Channel.fromList(planData.receptors).map { rec ->
@@ -61,11 +59,11 @@ workflow SCREEN_WF {
     // 2. Independently batch pre-prepared ligands for Uni-Dock (.sdf) and Glide (.maegz)
     ch_dock_plan_file = Channel.fromPath(params.dock_plan, checkIfExists: true)
 
-    if (params.dock_engine in ["unidock", "both"]) {
+    if (cfg.dock_engine in ["unidock", "both"]) {
         BATCH_UNIDOCK_LIGANDS(
             params.project_name,
             ch_dock_plan_file,
-            params.unidock_batch_size
+            cfg.unidock_batch_size
         )
         ch_unidock_manifest = BATCH_UNIDOCK_LIGANDS.out.manifest.flatMap { mf ->
             def parsed = new groovy.json.JsonSlurperClassic().parseText(mf.text)
@@ -88,11 +86,11 @@ workflow SCREEN_WF {
         ch_chunks_sdf = Channel.empty()
     }
 
-    if (params.dock_engine in ["glide", "both"]) {
+    if (cfg.dock_engine in ["glide", "both"]) {
         BATCH_GLIDE_LIGANDS(
             params.project_name,
             ch_dock_plan_file,
-            params.glide_batch_size
+            cfg.glide_batch_size
         )
         ch_glide_manifest = BATCH_GLIDE_LIGANDS.out.manifest.flatMap { mf ->
             def parsed = new groovy.json.JsonSlurperClassic().parseText(mf.text)
@@ -115,24 +113,6 @@ workflow SCREEN_WF {
         ch_chunks_mae = Channel.empty()
     }
 
-    // Validate Fail-Fast parameters before dispatching tasks
-    if (!params.autobox_add || !params.inner_box || !params.outer_box || params.gnina_enabled == null) {
-        error "FATAL: Box geometry or gnina_enabled parameters missing in configuration! Check glide.yaml, unidock.yaml, and gnina.yaml."
-    }
-    if (params.gnina_enabled.toString() == "true" && (!params.gnina_rescore_mode || params.cnn_model == null)) {
-        error "FATAL: GNINA rescoring parameters missing in configuration! Check gnina.yaml."
-    }
-    if (params.dock_engine in ["glide", "both"]) {
-        if (!params.glide_forcefield || !params.glide_precision || !params.poses_per_lig || params.glide_epik_penalties == null || params.glide_postdock == null || !params.glide_recep_vscale || !params.glide_lig_vscale || !params.glide_recep_ccut || !params.glide_lig_ccut) {
-            error "FATAL: Glide docking parameters missing in configuration! Check glide.yaml."
-        }
-    }
-    if (params.dock_engine in ["unidock", "both"]) {
-        if (!params.unidock_search_mode || !params.unidock_scoring || params.unidock_refine_step == null || !params.unidock_num_modes || params.unidock_energy_range == null || params.unidock_epik_penalties == null || params.unidock_seed == null) {
-            error "FATAL: Uni-Dock docking parameters missing in configuration! Check unidock.yaml."
-        }
-    }
-
     // 3. Parallel Docking & Universal 3D-CNN Rescoring
     DOCK_LIBRARY(
         ch_rec_pdb,
@@ -145,29 +125,7 @@ workflow SCREEN_WF {
         ch_ion_maes,
         ch_cof_sdfs,
         ch_cof_maes,
-        params.dock_engine,
-        params.unidock_search_mode,
-        params.unidock_scoring,
-        params.unidock_refine_step,
-        params.unidock_num_modes,
-        params.unidock_energy_range,
-        params.unidock_epik_penalties,
-        params.unidock_seed,
-        params.autobox_add,
-        params.inner_box,
-        params.outer_box,
-        params.glide_forcefield,
-        params.glide_precision,
-        params.poses_per_lig,
-        params.gnina_enabled,
-        params.gnina_rescore_mode,
-        params.cnn_model,
-        params.glide_epik_penalties,
-        params.glide_postdock,
-        params.glide_recep_vscale,
-        params.glide_lig_vscale,
-        params.glide_recep_ccut,
-        params.glide_lig_ccut,
+        cfg,
         (planData.mode == "self"),
         params.outdir,
         params.dock_run_name

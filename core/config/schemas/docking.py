@@ -22,6 +22,88 @@ from pathlib import Path
 from core.config.base import ConfigDict, optional_section, require_section
 
 
+def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDict:
+    """
+    Validates all Glide, Uni-Dock, and GNINA parameters and returns a structured
+    dictionary to be embedded directly in `dock_plan.json["config"]`.
+    """
+    _ = build_screen_args(config, project_dir)
+    glide_cfg = require_section(config, "glide", "glide.yaml")
+    unidock_cfg = require_section(config, "unidock", "unidock.yaml")
+    gnina_cfg = require_section(config, "gnina", "gnina.yaml")
+    grid_cfg = require_section(glide_cfg, "grid", "glide.yaml")
+
+    g_en = bool(glide_cfg["enabled"])
+    u_en = bool(unidock_cfg["enabled"])
+    n_en = bool(gnina_cfg["enabled"])
+    dock_engine = "both" if (g_en and u_en) else ("glide" if g_en else "unidock")
+
+    inner_val = grid_cfg["inner_box"]
+    outer_val = grid_cfg["outer_box"]
+    inner_str = (
+        ", ".join(map(str, inner_val))
+        if isinstance(inner_val, list)
+        else str(inner_val)
+    )
+    outer_str = (
+        ", ".join(map(str, outer_val))
+        if isinstance(outer_val, list)
+        else str(outer_val)
+    )
+
+    cnn_raw = (
+        str(gnina_cfg["cnn_model"]).strip()
+        if ("cnn_model" in gnina_cfg and gnina_cfg["cnn_model"] is not None)
+        else ""
+    )
+
+    return {
+        "dock_engine": dock_engine,
+        "autobox_add": float(str(unidock_cfg["autobox_add"])),
+        "inner_box": inner_str,
+        "outer_box": outer_str,
+        "glide_batch_size": int(str(glide_cfg["batch_size"])) if g_en else 0,
+        "glide_precision": str(glide_cfg["precision"]) if g_en else "SP",
+        "poses_per_lig": int(str(glide_cfg["poses_per_lig"])) if g_en else 3,
+        "glide_forcefield": str(glide_cfg["forcefield"]) if g_en else "OPLS4",
+        "glide_epik_penalties": bool(glide_cfg["epik_penalties"]) if g_en else True,
+        "glide_postdock": bool(glide_cfg["postdock"]) if g_en else True,
+        "glide_recep_vscale": float(str(glide_cfg["recep_vscale"])) if g_en else 1.0,
+        "glide_lig_vscale": float(str(glide_cfg["lig_vscale"])) if g_en else 1.0,
+        "glide_recep_ccut": float(str(glide_cfg["recep_ccut"])) if g_en else 0.25,
+        "glide_lig_ccut": float(str(glide_cfg["lig_ccut"])) if g_en else 0.15,
+        "unidock_batch_size": int(str(unidock_cfg["batch_size"])) if u_en else 0,
+        "unidock_search_mode": str(unidock_cfg["search_mode"]) if u_en else "balance",
+        "unidock_scoring": str(unidock_cfg["scoring"]) if u_en else "vina",
+        "unidock_refine_step": int(str(unidock_cfg["refine_step"])) if u_en else 3,
+        "unidock_num_modes": int(str(unidock_cfg["num_modes"])) if u_en else 9,
+        "unidock_energy_range": float(str(unidock_cfg["energy_range"]))
+        if u_en
+        else 5.0,
+        "unidock_epik_penalties": (
+            "true" if bool(unidock_cfg["epik_penalties"]) else "false"
+        )
+        if u_en
+        else "true",
+        "unidock_seed": int(str(unidock_cfg["seed"])) if u_en else 42,
+        "gnina_enabled": n_en,
+        "gnina_rescore_mode": str(gnina_cfg["rescore_mode"]).strip()
+        if n_en
+        else "score_only",
+        "cnn_model": cnn_raw if cnn_raw else "default",
+    }
+
+
+def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
+    """Validates and constructs the embedded `config` dictionary for `rescore_plan.json`."""
+    mem_cfg = optional_section(config, "membrane")
+    return {
+        "membrane": bool(mem_cfg["enabled"]) if "enabled" in mem_cfg else False,
+        "prime_job_type": "ENERGY",
+        "mmgbsa_batch_size": 10,
+    }
+
+
 def build_screen_args(config: ConfigDict, project_dir: Path) -> list[str]:
     """
     Validates and translates Glide, Uni-Dock, and GNINA configuration blocks into

@@ -12,44 +12,46 @@ include { ASSEMBLE_DOCKING_RECEPTOR; GENERATE_DOCKING_BOX; CALC_RMSD as CALC_RMS
 
 workflow DOCK_LIBRARY {
     take:
-    ch_receptor_pdb     // channel: [ val(meta), path(receptor_pdb) ]
-    ch_ref_lig_sdf      // channel: [ val(meta), path(ref_lig_sdf) ]
-    ch_chunks_sdf       // channel: [ val(meta), path(chunk_sdf), val(chunk_idx) ]
-    ch_receptor_mae     // channel: [ val(meta), path(receptor_mae) ]
-    ch_ref_lig_mae      // channel: [ val(meta), path(ref_lig_mae) ]
-    ch_chunks_mae       // channel: [ val(meta), path(chunk_mae) ]
+    ch_receptor_pdb
+    ch_ref_lig_sdf
+    ch_chunks_sdf
+    ch_receptor_mae
+    ch_ref_lig_mae
+    ch_chunks_mae
     ch_ion_sdfs
     ch_ion_maes
     ch_cof_sdfs
     ch_cof_maes
-    dock_engine            // val: "both", "unidock", "glide"
-    unidock_search_mode    // val: "balance"
-    unidock_scoring        // val: "vina"
-    unidock_refine_step    // val: 3
-    unidock_num_modes      // val: 9
-    unidock_energy_range   // val: 5.0
-    unidock_epik_penalties // val: true/false
-    unidock_seed           // val: 42
-    autobox_add            // val: 4.0
-    inner_box              // val: "10, 10, 10"
-    outer_box              // val: "26, 26, 26"
-    glide_forcefield       // val: "OPLS4"
-    glide_precision        // val: "SP"
-    poses_per_lig          // val: 3
-    gnina_enabled          // val: true/false
-    gnina_rescore_mode     // val: "score_only" or "minimize"
-    cnn_model              // val: ""
-    glide_epik_penalties   // val: true/false
-    glide_postdock         // val: true/false
-    glide_recep_vscale  // val: 1.0
-    glide_lig_vscale    // val: 1.0
-    glide_recep_ccut    // val: 0.25
-    glide_lig_ccut      // val: 0.15
-    is_self             // val: boolean
-    outdir              // val: canonical project outdir string
-    dock_run_name       // val: unique DockingRun identifier
+    cfg
+    is_self
+    outdir
+    dock_run_name
 
     main:
+    def dock_engine            = cfg.dock_engine
+    def unidock_search_mode    = cfg.unidock_search_mode
+    def unidock_scoring        = cfg.unidock_scoring
+    def unidock_refine_step    = cfg.unidock_refine_step
+    def unidock_num_modes      = cfg.unidock_num_modes
+    def unidock_energy_range   = cfg.unidock_energy_range
+    def unidock_epik_penalties = cfg.unidock_epik_penalties
+    def unidock_seed           = cfg.unidock_seed
+    def autobox_add            = cfg.autobox_add
+    def inner_box              = cfg.inner_box
+    def outer_box              = cfg.outer_box
+    def glide_forcefield       = cfg.glide_forcefield
+    def glide_precision        = cfg.glide_precision
+    def poses_per_lig          = cfg.poses_per_lig
+    def gnina_enabled          = cfg.gnina_enabled
+    def gnina_rescore_mode     = cfg.gnina_rescore_mode
+    def cnn_model              = cfg.cnn_model
+    def glide_epik_penalties   = cfg.glide_epik_penalties
+    def glide_postdock         = cfg.glide_postdock
+    def glide_recep_vscale     = cfg.glide_recep_vscale
+    def glide_lig_vscale       = cfg.glide_lig_vscale
+    def glide_recep_ccut       = cfg.glide_recep_ccut
+    def glide_lig_ccut         = cfg.glide_lig_ccut
+
     ch_summary_files = Channel.empty()
     ch_primary_poses = Channel.empty()
     ch_receipts      = Channel.empty()

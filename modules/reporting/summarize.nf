@@ -24,7 +24,8 @@ process SUMMARIZE_DOCKING {
     def nat_arg = native_ligand ? "--native_ligand ${native_ligand}" : ""
     def bench_arg = benchmark_ligands ? "--benchmark_ligands ${benchmark_ligands}" : ""
     """
-    python3 ${projectDir}/bin/summarize_results.py \\
+    python3 ${projectDir}/workers/docking/summarize.py \\
+        --mode summarize \\
         --plan ${plan_json} \\
         --docking_dir in_files \\
         ${nat_arg} \\

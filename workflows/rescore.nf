@@ -33,14 +33,15 @@ workflow RESCORE_WF {
         [ meta, pv_file.toAbsolutePath() ]
     }
 
-    def prime_job = params.prime_job_type ?: "ENERGY"
-    def mem_enabled = params.membrane ?: false
+    def cfg = planData.config
+    def prime_job = cfg.prime_job_type
+    def mem_enabled = cfg.membrane
 
     if (planData.use_whitelist && planData.whitelist_path) {
         ch_wl = Channel.fromPath(planData.whitelist_path)
         ch_filter_in = ch_tasks.combine(ch_wl).map { meta, pv, wl -> [ meta, pv ] }
 
-        FILTER_PV(ch_filter_in, ch_wl, params.mmgbsa_batch_size ?: 10)
+        FILTER_PV(ch_filter_in, ch_wl, cfg.mmgbsa_batch_size)
 
         ch_mmgbsa_in = FILTER_PV.out.filtered_pv_chunks.flatMap { meta, files ->
             def fileList = files instanceof List ? files : [files]
