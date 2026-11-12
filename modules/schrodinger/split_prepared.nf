@@ -19,7 +19,7 @@ process SPLIT_PREPARED {
 
     script:
     """
-    schrodinger run ${projectDir}/bin/split_prepared_complex.py \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/prepwizard.py split_prepared \\
         --complex_mae ${complex_prepared_mae} \\
         --poses_spec_json ${poses_spec_json} \\
         --out_receptor_mae "${meta.name}_receptor.mae" \\

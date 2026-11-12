@@ -13,9 +13,10 @@ workflow PREPARE_WF {
     if (!planFile.exists()) { error "FATAL: Plan file not found at ${params.plan}" }
     
     def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+    def cfg = planData.config
 
     // 1. Process Receptors if present in plan
-    def receptorList = planData.receptors ?: (planData instanceof List ? planData : [])
+    def receptorList = planData.receptors ?: []
 
     if (receptorList) {
         ch_targets = Channel.fromList(receptorList).map { target ->
@@ -35,30 +36,16 @@ workflow PREPARE_WF {
                 heterogens: target.heterogens ?: [],
                 spec_json: target.spec_json
             ]
-            
+
             [ meta, rec_path.toAbsolutePath() ]
         }
 
-        PREPARE_RECEPTOR(
-            ch_targets,
-            params.membrane,
-            params.membrane_type,
-            params.membrane_topo,
-            params.membrane_chains,
-            params.target_ph,
-            params.ph_tolerance,
-            params.minimize_rmsd,
-            params.cap_termini
-        )
+        PREPARE_RECEPTOR(ch_targets, cfg)
     }
 
     // 2. Process Ligands in pre-planned batches if present in plan
     def batchList = planData.ligprep_batches ?: []
     if (batchList) {
-        if (!params.batch_size || !params.ligand_ph || !params.ligand_ph_tol || !params.ligprep_ff || !params.max_states) {
-            error "FATAL: Ligand preparation parameters missing in configuration! Check glide.yaml and gnina.yaml."
-        }
-
         ch_lig_batches = Channel.fromList(batchList).map { batch_entry ->
             def sdf_files = batch_entry.sdfs.collect { sdf_p ->
                 def lig_path = file(sdf_p)
@@ -76,14 +63,7 @@ workflow PREPARE_WF {
             [ meta, spec_json, sdf_files ]
         }
 
-        PREPARE_LIGANDS(
-            ch_lig_batches,
-            params.ligand_ph,
-            params.ligand_ph_tol,
-            params.ligprep_ff,
-            params.max_states,
-            params.outdir
-        )
+        PREPARE_LIGANDS(ch_lig_batches, cfg, params.outdir)
 
         PREPARE_LIGANDS.out.receipt.collectFile(
             name: 'prep_ligand_receipt.tsv',

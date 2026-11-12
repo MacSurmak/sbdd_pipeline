@@ -8,14 +8,11 @@ include { LIGPREP } from '../modules/schrodinger/ligprep'
 workflow PREPARE_LIGANDS {
     take:
     ch_lig_batches // channel: [ val(meta), path(spec_json), list(path(input_sdfs)) ]
-    target_ph      // val: 7.4
-    ph_tol         // val: 2.0
-    ff_version     // val: 16
-    max_states     // val: 32
+    cfg            // map: validated preparation configuration from prep_plan.json
     outdir         // val: canonical project outdir
 
     main:
-    LIGPREP(ch_lig_batches, target_ph, ph_tol, ff_version, max_states, outdir)
+    LIGPREP(ch_lig_batches, cfg.ligand_ph, cfg.ligand_ph_tol, cfg.ligprep_ff, cfg.max_states, outdir)
 
     emit:
     receipt = LIGPREP.out.receipt

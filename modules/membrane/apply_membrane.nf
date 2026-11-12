@@ -16,7 +16,7 @@ process APPLY_MEMBRANE {
 
     script:
     """
-    schrodinger run ${projectDir}/bin/apply_membrane.py \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/prepwizard.py apply_membrane \\
         --input ${prepared_mae} \\
         --info ${membrane_info} \\
         --output ${meta.id}_prepared_mem.mae

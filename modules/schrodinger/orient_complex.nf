@@ -15,7 +15,7 @@ process ORIENT_COMPLEX {
 
     script:
     """
-    schrodinger run ${projectDir}/bin/orient_complex.py \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/prepwizard.py orient_complex \\
         --raw_protein ${raw_protein} \\
         --oriented_protein ${oriented_protein} \\
         --complex_mae ${complex_mae} \\

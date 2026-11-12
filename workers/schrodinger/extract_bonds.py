@@ -1,25 +1,13 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-ARCHITECTURAL BOUNDARY: CROSS-RUNTIME ISOLATION CONTRACT
+MODULE: workers.schrodinger.extract_bonds
 =========================================================================================
-WHY THIS SCRIPT EXISTS AS AN ATOMIC STANDALONE WORKER:
-  The SBDD platform strictly separates the system Conda orchestration environment
-  (/opt/miniforge3/envs/sbdd_cluster_env) from the proprietary Schrodinger Apptainer
-  container (/opt/containers/bin/schrodinger). Importing proprietary `schrodinger.*`
-  modules inside system Conda Python is physically impossible and strictly prohibited.
-
-HOW IT WORKS:
-  When `sbdd add structure` imports a raw experimental PDB/mmCIF structure that lacks
-  explicit bond order records for bound heterogens, `cli/commands/add.py` invokes this
-  single-action worker via `/opt/containers/bin/schrodinger run python3`. This worker
-  performs exactly one atomic task: it extracts the requested residue atoms, perceives
-  chemical bond orders and formal charges via `assignbondorders.assign_st(use_ccd=True)`,
-  writes the resulting SDF to disk, and exits immediately.
-
-STRICT FAIL-FAST CONTRACT:
-  Any failure in residue lookup, connectivity, or CCD bond order perception immediately
-  terminates execution with a non-zero exit code. Silent fallbacks are forbidden.
+ARCHITECTURAL BOUNDARY: CROSS-RUNTIME ISOLATION CONTRACT
+  Atomic single-action worker invoked by `cli/commands/add.py` via
+  `/opt/containers/bin/schrodinger run python3` to extract a heterogen residue from a raw
+  PDB/mmCIF structure and perceive its chemical bond orders and formal charges using
+  the Chemical Component Dictionary (`assignbondorders.assign_st(use_ccd=True)`).
 =========================================================================================
 """
 
@@ -36,11 +24,10 @@ def main() -> None:
     lig_spec = sys.argv[2].strip()
     out_file = sys.argv[3]
 
-    # Support both plain resname ("TGI") and exact chain:resnum:resname ("A:601:NA")
     if ":" in lig_spec:
         parts = lig_spec.split(":")
-        req_chain = parts[0].strip()
-        req_resnum = int(parts[1].strip())
+        req_chain: str | None = parts[0].strip()
+        req_resnum: int | None = int(parts[1].strip())
         lig_name = parts[2].strip().upper()
     else:
         req_chain = None
@@ -70,7 +57,6 @@ def main() -> None:
 
     lig_st = st.extract(lig_atoms)
 
-    # Strict Fail-Fast: Any extracted pose entity must be a single connected molecular graph
     if len(lig_st.molecule) > 1:
         print(
             f"FATAL: Specification '{lig_spec}' resolves to {len(lig_st.molecule)} disconnected molecules! "
@@ -80,10 +66,7 @@ def main() -> None:
         sys.exit(1)
 
     lig_st.title = lig_name
-
-    # Perceive chemical bond orders and formal charges using CCD template (strict Fail-Fast)
     assignbondorders.assign_st(lig_st, use_ccd=True)
-
     lig_st.write(out_file)
 
 

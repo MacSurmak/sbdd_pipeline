@@ -21,7 +21,7 @@ process LIGPREP {
 
     script:
     """
-    schrodinger run python3 ${projectDir}/bin/wrap_schrodinger.py ligprep \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/ligprep.py \\
         --spec_json ${spec_json} \\
         --in_sdfs ${input_sdfs} \\
         --outdir "${outdir}" \\

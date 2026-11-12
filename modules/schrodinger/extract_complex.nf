@@ -18,7 +18,7 @@ process EXTRACT_COMPLEX {
     script:
     def pure_prot_arg = (membrane_enabled.toString() == 'true') ? "--out_pure_protein receptor_pure.pdb" : ""
     """
-    schrodinger run ${projectDir}/bin/extract_complex.py \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/prepwizard.py extract_complex \\
         --input ${complex_file} \\
         --frame_index 1 \\
         ${pure_prot_arg} \\

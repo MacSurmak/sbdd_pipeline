@@ -10,9 +10,10 @@ import shutil
 import sys
 from typing import Final
 from rich.console import Console
-from cli.core.chem import get_microstate_identity
-from cli.core.config_loader import build_nextflow_args, load_project_configs
-from cli.core.db import (
+from core.chem.identity import get_microstate_identity
+from core.config import build_nextflow_args, load_project_configs
+from core.config.schemas.prep import build_prep_config_dict
+from core.db import (
     Pose,
     ReceptorFrame,
     Substance,
@@ -21,7 +22,7 @@ from cli.core.db import (
     Target,
     get_session,
 )
-from cli.core.runner import execute_nextflow
+from core.runtime.orchestrator import execute_nextflow
 
 console: Final[Console] = Console()
 
@@ -185,6 +186,7 @@ def run_prep(
             )
 
     plan_data = {
+        "config": build_prep_config_dict(configs),
         "receptors": rec_plan,
         "ligands": sub_plan,
         "ligprep_batches": ligprep_batches,

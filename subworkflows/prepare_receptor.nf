@@ -23,17 +23,16 @@ include { SPLIT_PREPARED   } from "../modules/schrodinger/split_prepared"
 
 workflow PREPARE_RECEPTOR {
     take:
-    ch_receptor       // channel: [ val(meta), path(complex_file) ]
-    membrane_enabled  // val: true/false
-    membrane_type     // val: "MOM"
-    membrane_topo     // val: "in"
-    membrane_chains   // val: "A"
-    target_ph         // val: 7.4
-    ph_tol            // val: 1.0
-    min_rmsd          // val: 0.3
-    cap_termini       // val: true
+    ch_receptor // channel: [ val(meta), path(complex_file) ]
+    cfg         // map: validated preparation configuration from prep_plan.json
 
     main:
+    def membrane_enabled = cfg.membrane
+    def target_ph = cfg.target_ph
+    def ph_tol = cfg.ph_tolerance
+    def min_rmsd = cfg.minimize_rmsd
+    def cap_termini = cfg.cap_termini
+
     EXTRACT_COMPLEX(
         ch_receptor,
         membrane_enabled
@@ -42,9 +41,9 @@ workflow PREPARE_RECEPTOR {
     if (membrane_enabled.toString() == 'true') {
         IMMERS(
             EXTRACT_COMPLEX.out.pure_protein_pdb,
-            membrane_type,
-            membrane_topo,
-            membrane_chains
+            cfg.membrane_type,
+            cfg.membrane_topo,
+            cfg.membrane_chains
         )
 
         ch_orient_in = EXTRACT_COMPLEX.out.pure_protein_pdb

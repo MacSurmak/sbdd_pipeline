@@ -18,9 +18,9 @@ process PREPWIZARD {
     tuple val(meta), path("receptor.mae"), emit: prepared_mae
 
     script:
-    def cap_flag = cap_termini ? "--cap_termini" : ""
+    def cap_flag = (cap_termini.toString() == 'true') ? "--cap_termini" : ""
     """
-    schrodinger run python3 ${projectDir}/bin/wrap_schrodinger.py prepwizard \\
+    schrodinger run python3 ${projectDir}/workers/schrodinger/prepwizard.py prepwizard \\
         --complex_mae ${complex_mae} \\
         --out_mae receptor.mae \\
         --target_ph ${target_ph} \\
