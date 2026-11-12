@@ -454,7 +454,7 @@ def _parse_prime_row_float(row: dict[str, str], keys: tuple[str, ...]) -> float 
 
 def run_rescore(
     run_name: str | None,
-    _use_whitelist: bool,
+    use_whitelist: bool,
     urgent: bool,
     local: bool,
     resume: bool,
@@ -486,6 +486,13 @@ def run_rescore(
 
     top_n_str = str(rescore_cfg["top_n"]).lower()
     pps_int = int(str(rescore_cfg["poses_per_substance"]))
+
+    external_wl = cwd / "funnel_whitelist.csv"
+    if use_whitelist and external_wl.exists():
+        console.print(
+            f"[dim]Applying external funnel whitelist filter: {external_wl.name}[/dim]"
+        )
+        
     metric_str = str(rescore_cfg["ranking_metric"]).lower()
     batch_sz = int(str(rescore_cfg["batch_size"]))
     is_membrane = bool(rescore_cfg["membrane"])
