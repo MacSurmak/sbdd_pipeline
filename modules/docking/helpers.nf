@@ -55,7 +55,7 @@ process GENERATE_DOCKING_BOX {
 
     script:
     """
-    python3 ${projectDir}/bin/generate_docking_box.py \\
+    python3 ${projectDir}/workers/docking/rmsd_box.py generate_box \\
         --reference ${ref_sdf} \\
         --receptor_name "${meta.id}" \\
         --inner_box "${inner_box}" \\
@@ -79,7 +79,7 @@ process CALC_RMSD {
     script:
     def lig_title = meta.native_ligand ?: meta.ligand_title ?: ""
     """
-    python3 ${projectDir}/bin/calc_rmsd.py \\
+    python3 ${projectDir}/workers/docking/rmsd_box.py calc_rmsd \\
         --reference ${ref_sdf} \\
         --poses ${docked_sdf} \\
         --receptor "${meta.frame_id ?: meta.id}" \\
@@ -103,7 +103,7 @@ process MERGE_UNIDOCK_DOCK {
 
     script:
     """
-    python3 ${projectDir}/bin/wrap_utils.py merge_sdf --in_sdfs ${chunk_sdfs} --out_sdf ${meta.id}_unidock_dock.sdf
+    python3 ${projectDir}/workers/docking/batcher.py merge_sdf --in_sdfs ${chunk_sdfs} --out_sdf ${meta.id}_unidock_dock.sdf
     """
 }
 

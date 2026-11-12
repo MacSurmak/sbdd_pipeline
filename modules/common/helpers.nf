@@ -13,7 +13,7 @@ process SPLIT_SDF {
 
     script:
     """
-    python3 ${projectDir}/bin/split_sdf.py \\
+    python3 ${projectDir}/workers/docking/batcher.py split_sdf \\
         --input ${library_sdf} \\
         --batch_size ${batch_size} \\
         --outdir .
@@ -37,7 +37,7 @@ process BATCH_UNIDOCK_LIGANDS {
 
     script:
     """
-    python3 ${projectDir}/bin/batch_dock_ligands.py \\
+    python3 ${projectDir}/workers/docking/batcher.py batch_plan \\
         --dock_plan ${dock_plan_json} \\
         --glide_batch_size 0 \\
         --unidock_batch_size ${unidock_batch_size} \\
@@ -62,7 +62,7 @@ process BATCH_GLIDE_LIGANDS {
 
     script:
     """
-    python3 ${projectDir}/bin/batch_dock_ligands.py \\
+    python3 ${projectDir}/workers/docking/batcher.py batch_plan \\
         --dock_plan ${dock_plan_json} \\
         --glide_batch_size ${glide_batch_size} \\
         --unidock_batch_size 0 \\
@@ -84,6 +84,6 @@ process MERGE_CSV {
 
     script:
     """
-    python3 ${projectDir}/bin/merge_csv.py --inputs ${csv_files} --output merged.csv
+    python3 ${projectDir}/workers/docking/batcher.py merge_csv --inputs ${csv_files} --output merged.csv
     """
 }

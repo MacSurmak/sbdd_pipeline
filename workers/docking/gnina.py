@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
+"""
+=========================================================================================
+MODULE: workers.docking.gnina
+=========================================================================================
+ARCHITECTURAL ROLE:
+  Universal 3D-CNN pose rescorer and local BFGS minimizer (`gnina --score_only` /
+  `--minimize`) for both Glide and Uni-Dock pose ensembles. Preserves original topology
+  and native energy tags while attaching `CNNscore` and `CNNaffinity`.
+=========================================================================================
+"""
+
 import argparse
 import itertools
 import os
+from pathlib import Path
 import subprocess
 import sys
-from pathlib import Path
-from typing import Final
 from rdkit import Chem, RDLogger
+from core.chem.isomorphism import transfer_coordinates_to_template
 
 RDLogger.DisableLog("rdApp.*")
-
-FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent
-if str(FRAMEWORK_DIR) not in sys.path:
-    sys.path.insert(0, str(FRAMEWORK_DIR))
-
-from cli.core.chem import transfer_coordinates_to_template
 
 
 def main() -> None:
@@ -35,20 +40,18 @@ def main() -> None:
 
     ref = Path(args.ref_ligand)
     if not ref.exists() or ref.stat().st_size == 0:
-        print(
-            f"FATAL: Reference ligand missing or empty: {args.ref_ligand}",
-            file=sys.stderr,
+        raise FileNotFoundError(
+            f"FATAL: Reference ligand missing or empty: {args.ref_ligand}"
         )
-        sys.exit(1)
 
     cmd = [
         "gnina",
         "-r",
-        args.receptor,
+        str(args.receptor),
         "-l",
-        args.ligand,
+        str(args.ligand),
         "--autobox_ligand",
-        args.ref_ligand,
+        str(args.ref_ligand),
         "--autobox_add",
         str(args.autobox_add),
         "--cpu",
@@ -61,9 +64,9 @@ def main() -> None:
         cmd.extend(["--score_only", "--cnn_scoring", "rescore"])
 
     if args.cnn_model and args.cnn_model != "default":
-        cmd.extend(["--cnn", args.cnn_model])
+        cmd.extend(["--cnn", str(args.cnn_model)])
 
-    cmd.extend(["-o", args.out_sdf])
+    cmd.extend(["-o", str(args.out_sdf)])
 
     print(f"Exec: {' '.join(cmd)}", flush=True)
     with open(args.out_log, "w", encoding="utf-8") as f:
@@ -77,15 +80,13 @@ def main() -> None:
         )
 
     if res.returncode != 0:
-        log_content = ""
-        if Path(args.out_log).exists():
-            log_content = Path(args.out_log).read_text(errors="ignore")
+        log_content = (
+            Path(args.out_log).read_text(errors="ignore")
+            if Path(args.out_log).exists()
+            else ""
+        )
         print(
-            f"FATAL: GNINA rescoring failed with exit code {res.returncode}!\n"
-            f"Command: {' '.join(cmd)}\n"
-            f"==================== GNINA LOG ({args.out_log}) ====================\n"
-            f"{log_content}\n"
-            f"====================================================================",
+            f"FATAL: GNINA rescoring failed with exit code {res.returncode}!\n{log_content}",
             file=sys.stderr,
             flush=True,
         )

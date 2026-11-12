@@ -24,7 +24,7 @@ process UNIDOCK_DOCK {
 
     script:
     """
-    python3 ${projectDir}/bin/wrap_unidock.py \\
+    python3 ${projectDir}/workers/docking/unidock.py \\
         --receptor ${receptor_pdbqt} \\
         --ligand ${chunk_sdf} \\
         --ref_ligand ${ref_lig_sdf} \\

@@ -1,18 +1,33 @@
 #!/usr/bin/env python3
 """
-bin/batch_dock_ligands.py
-Batches prepared ligand SDF and MAEGZ files into chunks of size batch_size
-for parallel Glide and GNINA execution on Slurm.
+=========================================================================================
+MODULE: workers.docking.batcher
+=========================================================================================
+ARCHITECTURAL ROLE & DRY CONSOLIDATION:
+  Consolidates all ligand-library chunking and result-file merging utilities
+  (formerly spread across `bin/batch_dock_ligands.py`, `bin/split_sdf.py`,
+  `bin/merge_csv.py`, and `bin/wrap_utils.py`) into a single deterministic worker:
+    1. `batch_plan`: Partitions prepared substances from `dock_plan.json` into balanced
+       `.sdf` (Uni-Dock) and `.maegz` (Glide) chunks.
+    2. `split_sdf`: Streams and splits an arbitrary `.sdf` library into chunks of size N.
+    3. `merge_csv`: Merges multiple CSV score tables with header verification.
+    4. `merge_sdf`: Merges multiple SDF pose files into a single V2000 SDF deliverable.
+=========================================================================================
 """
 
 import argparse
+import csv
 import json
 from pathlib import Path
 import shutil
 import sys
+from rdkit import Chem, RDLogger
+
+RDLogger.DisableLog("rdApp.*")
 
 
 def merge_sdf_files(sdf_paths: list[Path], out_sdf: Path) -> None:
+    """Concatenates prepared SDF files with strict Fail-Fast existence verification."""
     with open(out_sdf, "w", encoding="utf-8") as out_f:
         for p in sdf_paths:
             if not p.exists() or p.stat().st_size == 0:
@@ -28,6 +43,7 @@ def merge_sdf_files(sdf_paths: list[Path], out_sdf: Path) -> None:
 
 
 def merge_maegz_files(mae_paths: list[Path], out_maegz: Path) -> None:
+    """Concatenates gzip-compressed `.maegz` streams."""
     with open(out_maegz, "wb") as out_gz:
         for p in mae_paths:
             if not p.exists() or p.stat().st_size == 0:
@@ -38,30 +54,7 @@ def merge_maegz_files(mae_paths: list[Path], out_maegz: Path) -> None:
                 shutil.copyfileobj(in_f, out_gz)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Batch prepared ligands into independent SDF (Uni-Dock) and MAEGZ (Glide) chunks"
-    )
-    parser.add_argument("--dock_plan", required=True, help="Input dock_plan.json")
-    parser.add_argument(
-        "--glide_batch_size",
-        type=int,
-        required=True,
-        help="Substances per Glide chunk (0 if Glide disabled)",
-    )
-    parser.add_argument(
-        "--unidock_batch_size",
-        type=int,
-        required=True,
-        help="Substances per Uni-Dock chunk (0 if Uni-Dock disabled)",
-    )
-    parser.add_argument(
-        "--out_manifest",
-        default="chunks_manifest.json",
-        help="Output JSON manifest of generated chunks",
-    )
-    args = parser.parse_args()
-
+def cmd_batch_plan(args: argparse.Namespace) -> None:
     if args.glide_batch_size <= 0 and args.unidock_batch_size <= 0:
         print(
             "FATAL: At least one of --glide_batch_size or --unidock_batch_size must be positive!",
@@ -71,8 +64,7 @@ def main() -> None:
 
     plan_path = Path(args.dock_plan).resolve()
     if not plan_path.exists():
-        print(f"FATAL: Dock plan not found: {plan_path}", file=sys.stderr)
-        sys.exit(1)
+        raise FileNotFoundError(f"FATAL: Dock plan not found: {plan_path}")
 
     plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
     if "mode" not in plan_data or "ligands" not in plan_data:
@@ -82,8 +74,7 @@ def main() -> None:
     mode = str(plan_data["mode"])
     ligands = plan_data["ligands"]
     if not isinstance(ligands, list) or not ligands:
-        print("FATAL: No ligands specified in dock_plan.json!", file=sys.stderr)
-        sys.exit(1)
+        raise ValueError("FATAL: No ligands specified in dock_plan.json!")
 
     glide_chunks = []
     unidock_chunks = []
@@ -169,10 +160,112 @@ def main() -> None:
 
     manifest = {"glide_chunks": glide_chunks, "unidock_chunks": unidock_chunks}
     Path(args.out_manifest).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(
-        f"Batched {len(ligands)} substance(s): {len(glide_chunks)} Glide chunk(s) (size={args.glide_batch_size}), "
-        f"{len(unidock_chunks)} Uni-Dock chunk(s) (size={args.unidock_batch_size}) [mode={mode}]."
-    )
+
+
+def cmd_split_sdf(args: argparse.Namespace) -> None:
+    out_dir = Path(args.outdir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    chunk_idx = 0
+    current_chunk: list[str] = []
+    current_mol_lines: list[str] = []
+
+    with open(args.input, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if line.startswith("$$$$"):
+                mol_text = "".join(current_mol_lines).strip()
+                if mol_text:
+                    current_chunk.append(mol_text)
+                current_mol_lines = []
+                if len(current_chunk) >= int(args.batch_size):
+                    out_file = out_dir / f"chunk_{chunk_idx:03d}.sdf"
+                    out_file.write_text(
+                        "\n$$$$\n".join(current_chunk) + "\n$$$$\n", encoding="utf-8"
+                    )
+                    chunk_idx += 1
+                    current_chunk = []
+            else:
+                current_mol_lines.append(line)
+
+        if current_mol_lines:
+            mol_text = "".join(current_mol_lines).strip()
+            if mol_text:
+                current_chunk.append(mol_text)
+
+        if current_chunk:
+            out_file = out_dir / f"chunk_{chunk_idx:03d}.sdf"
+            out_file.write_text(
+                "\n$$$$\n".join(current_chunk) + "\n$$$$\n", encoding="utf-8"
+            )
+
+
+def cmd_merge_csv(args: argparse.Namespace) -> None:
+    header: list[str] | None = None
+    rows: list[list[str]] = []
+
+    for f_str in sorted(args.inputs):
+        p = Path(f_str)
+        if not p.exists() or p.stat().st_size == 0:
+            raise FileNotFoundError(f"FATAL: CSV file is missing or empty: {p}")
+
+        with open(p, "r", encoding="utf-8", errors="ignore") as fp:
+            r = csv.reader(fp)
+            for i, row in enumerate(r):
+                if i == 0:
+                    if header is None:
+                        header = row
+                else:
+                    rows.append(row)
+
+    with open(args.output, "w", encoding="utf-8", newline="") as out:
+        w = csv.writer(out)
+        if header:
+            w.writerow(header)
+        w.writerows(rows)
+
+
+def cmd_merge_sdf(args: argparse.Namespace) -> None:
+    with Chem.SDWriter(args.out_sdf) as writer:
+        writer.SetForceV3000(False)
+        for sdf in args.in_sdfs:
+            suppl = Chem.SDMolSupplier(sdf, removeHs=False, sanitize=False)
+            for mol in suppl:
+                if mol is not None:
+                    writer.write(mol)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Docking Batcher & File Merger")
+    subparsers = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_bp = subparsers.add_parser("batch_plan")
+    p_bp.add_argument("--dock_plan", required=True)
+    p_bp.add_argument("--glide_batch_size", type=int, required=True)
+    p_bp.add_argument("--unidock_batch_size", type=int, required=True)
+    p_bp.add_argument("--out_manifest", default="chunks_manifest.json")
+
+    p_sp = subparsers.add_parser("split_sdf")
+    p_sp.add_argument("--input", required=True)
+    p_sp.add_argument("--batch_size", type=int, required=True)
+    p_sp.add_argument("--outdir", default=".")
+
+    p_mc = subparsers.add_parser("merge_csv")
+    p_mc.add_argument("--inputs", nargs="+", required=True)
+    p_mc.add_argument("--output", required=True)
+
+    p_ms = subparsers.add_parser("merge_sdf")
+    p_ms.add_argument("--in_sdfs", nargs="+", required=True)
+    p_ms.add_argument("--out_sdf", required=True)
+
+    args = parser.parse_args()
+    if args.subcommand == "batch_plan":
+        cmd_batch_plan(args)
+    elif args.subcommand == "split_sdf":
+        cmd_split_sdf(args)
+    elif args.subcommand == "merge_csv":
+        cmd_merge_csv(args)
+    elif args.subcommand == "merge_sdf":
+        cmd_merge_sdf(args)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ process GNINA_RESCORE {
 
     script:
     """
-    python3 ${projectDir}/bin/wrap_gnina.py rescore \\
+    python3 ${projectDir}/workers/docking/gnina.py rescore \\
         --receptor ${receptor_pdb} \\
         --ligand ${poses_sdf} \\
         --ref_ligand ${ref_lig_sdf} \\
