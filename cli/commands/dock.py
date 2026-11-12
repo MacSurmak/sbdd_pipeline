@@ -5,191 +5,36 @@ Description: CLI handler for 'sbdd dock'. Reads DB to construct Cross-Docking pl
 
 import csv
 import json
-import math
-import statistics
 from pathlib import Path
 import sys
 from typing import Final
 from rdkit import Chem
 from rich.console import Console
-from rich.table import Table
 from sqlalchemy.orm import Session
-from cli.core.chem import (
+from cli.views.tables import render_redocking_table, render_screening_tables
+from core.chem.formats.sdf import parse_mol_float_property
+from core.chem.isomorphism import (
     compute_pairwise_symmetry_rmsd_matrix,
     compute_symmetry_rmsd,
-    get_microstate_identity,
 )
-from cli.core.config_loader import build_nextflow_args, load_project_configs
-from cli.core.db import (
+from core.config import build_nextflow_args, load_project_configs
+from core.config.schemas.docking import build_screen_config_dict
+from core.db import (
     DockedPose,
     DockingRun,
     Pose,
     ReceptorFrame,
     Substance,
-    SubstanceState,
-    Target,
     get_session,
+    query_ready_structural_frames,
+    resolve_frame_structural_poses,
 )
-from cli.core.runner import execute_nextflow
+from core.runtime.orchestrator import execute_nextflow
 
 type ReceptorPlanEntry = dict[str, str | list[str]]
 type LigandPlanEntry = dict[str, str | int | bool]
-type DockPlanDict = dict[
-    str, str | list[ReceptorPlanEntry] | list[LigandPlanEntry]
-]
 
 console: Final[Console] = Console()
-
-
-def _format_metric(val: float | str | None) -> str:
-    if val is None or val == "" or str(val).lower() == "nan":
-        return "-"
-    f_val = float(val)
-    if not math.isfinite(f_val):
-        return "-"
-    return f"{f_val:.2f}"
-
-
-def _color_rmsd(val: float | None) -> str:
-    if val is None or not math.isfinite(val):
-        return "-"
-    return (
-        f"[bold green]{val:.2f}[/bold green]"
-        if val <= 2.0
-        else (
-            f"[bold yellow]{val:.2f}[/bold yellow]"
-            if val <= 3.0
-            else f"[bold red]{val:.2f}[/bold red]"
-        )
-    )
-
-
-def _resolve_frame_structural_poses(
-    session: Session, frame: ReceptorFrame
-) -> tuple[Pose | None, list[Pose]]:
-    """
-    Deterministically resolves the reference pocket ligand pose and structural cofactor/ion poses
-    strictly from structural origins ('crystal' or 'md_centroid'). Never mistakes docked poses for native.
-    """
-    ref_lig_pose = (
-        session.query(Pose)
-        .join(SubstanceState, Pose.substance_state_id == SubstanceState.id)
-        .join(Substance, SubstanceState.substance_id == Substance.id)
-        .filter(
-            Pose.receptor_frame_id == frame.id,
-            Pose.origin.in_(["crystal", "md_centroid"]),
-            Substance.substance_type == "ligand",
-        )
-        .first()
-    )
-    if not ref_lig_pose and frame.parent_frame_id:
-        ref_lig_pose = (
-            session.query(Pose)
-            .join(SubstanceState, Pose.substance_state_id == SubstanceState.id)
-            .join(Substance, SubstanceState.substance_id == Substance.id)
-            .filter(
-                Pose.receptor_frame_id == frame.parent_frame_id,
-                Pose.origin.in_(["crystal", "md_centroid"]),
-                Substance.substance_type == "ligand",
-            )
-            .first()
-        )
-
-    cofactor_poses = (
-        session.query(Pose)
-        .join(SubstanceState, Pose.substance_state_id == SubstanceState.id)
-        .join(Substance, SubstanceState.substance_id == Substance.id)
-        .filter(
-            Pose.receptor_frame_id == frame.id,
-            Pose.origin.in_(["crystal", "md_centroid"]),
-            Substance.substance_type.in_(["cofactor", "ion"]),
-        )
-        .all()
-    )
-    if not cofactor_poses and frame.parent_frame_id:
-        cofactor_poses = (
-            session.query(Pose)
-            .join(SubstanceState, Pose.substance_state_id == SubstanceState.id)
-            .join(Substance, SubstanceState.substance_id == Substance.id)
-            .filter(
-                Pose.receptor_frame_id == frame.parent_frame_id,
-                Pose.origin.in_(["crystal", "md_centroid"]),
-                Substance.substance_type.in_(["cofactor", "ion"]),
-            )
-            .all()
-        )
-
-    return ref_lig_pose, cofactor_poses
-
-
-def _parse_mol_float_prop(mol: Chem.Mol, candidates: list[str]) -> float | None:
-    prop_map = {p.strip().lower(): p for p in mol.GetPropNames()}
-    for cand in candidates:
-        c_low = cand.lower()
-        if c_low in prop_map:
-            raw = mol.GetProp(prop_map[c_low]).strip()
-            if raw and raw.lower() != "nan":
-                return float(raw)
-    return None
-
-
-def _ensure_substance_state_for_pose(
-    session: Session, cwd: Path, substance: Substance, mol: Chem.Mol
-) -> SubstanceState:
-    _, _, _, state_hash, isomeric_smiles, formal_charge = get_microstate_identity(mol)
-    state_entity = (
-        session.query(SubstanceState)
-        .filter_by(substance_id=substance.id, state_hash=state_hash)
-        .first()
-    )
-    if not state_entity:
-        clean_res = substance.res_name or substance.name[:4].strip().upper()
-        state_dir = cwd / "substances" / substance.inchikey / "states" / state_hash
-        state_dir.mkdir(parents=True, exist_ok=True)
-        state_sdf_file = state_dir / f"{clean_res}_state.sdf"
-        with Chem.SDWriter(str(state_sdf_file)) as writer:
-            writer.write(mol)
-
-        state_entity = SubstanceState(
-            substance_id=substance.id,
-            state_hash=state_hash,
-            isomeric_smiles=isomeric_smiles,
-            formal_charge=formal_charge,
-            state="raw",
-            path_sdf=str(state_sdf_file.resolve()),
-        )
-        session.add(state_entity)
-        session.flush()
-    return state_entity
-
-
-def _query_ready_structural_frames(
-    session: Session, target: str | None, frame_names: list[str] | None
-) -> list[ReceptorFrame]:
-    query = session.query(ReceptorFrame).filter(
-        ReceptorFrame.state == "ready",
-        ReceptorFrame.source_type.in_(
-            ["crystal", "crystal_healed", "nmr", "md_centroid"]
-        ),
-    )
-    if target:
-        target_obj = session.query(Target).filter_by(name=target).first()
-        if not target_obj:
-            session.close()
-            console.print(f"[bold red]FATAL: Target '{target}' not found.[/bold red]")
-            sys.exit(1)
-        query = query.filter(ReceptorFrame.target_id == target_obj.id)
-    elif frame_names:
-        query = query.filter(ReceptorFrame.name.in_(frame_names))
-
-    frames = query.order_by(ReceptorFrame.name).all()
-    if not frames:
-        session.close()
-        console.print(
-            "[bold red]FATAL: No ready ReceptorFrames found. Run 'sbdd prep' first![/bold red]"
-        )
-        sys.exit(1)
-    return frames
 
 
 def _build_receptor_plan_entry(
@@ -376,19 +221,19 @@ def _ingest_docking_receipt(
             m_idx = prev_count + 1
             mode_counters[m_title] = m_idx
 
-            g_score = _parse_mol_float_prop(
-                m, ["r_i_docking_score", "docking_score", "r_i_glide_gscore", "gscore"]
+            g_score = parse_mol_float_property(
+                m, ("r_i_docking_score", "docking_score", "r_i_glide_gscore", "gscore")
             )
             if g_score is None and eng == "glide" and m_title in glide_csv_scores:
                 csv_list = glide_csv_scores[m_title]
                 if m_idx <= len(csv_list):
                     g_score = csv_list[m_idx - 1]
 
-            v_aff = _parse_mol_float_prop(
-                m, ["unidock_vina_score", "minimizedAffinity", "affinity"]
+            v_aff = parse_mol_float_property(
+                m, ("unidock_vina_score", "minimizedAffinity", "affinity")
             )
-            c_score = _parse_mol_float_prop(m, ["CNNscore"])
-            c_aff = _parse_mol_float_prop(m, ["CNNaffinity"])
+            c_score = parse_mol_float_property(m, ("CNNscore",))
+            c_aff = parse_mol_float_property(m, ("CNNaffinity",))
 
             mol_clean = Chem.Mol(m)
             mol_clean.UpdatePropertyCache(strict=False)
@@ -668,8 +513,9 @@ def run_dock(
     """
     cwd = Path.cwd()
     session = get_session()
+    configs = load_project_configs(cwd)
 
-    frames = _query_ready_structural_frames(session, target, frame_names)
+    frames = query_ready_structural_frames(session, target, frame_names)
 
     lig_query = session.query(Substance).filter_by(
         substance_type="ligand", state="ready"
@@ -702,6 +548,7 @@ def run_dock(
             sys.exit(1)
 
     plan = {
+        "config": build_screen_config_dict(configs, cwd),
         "mode": "matrix",
         "receptors": [],
         "ligands": [],
@@ -709,7 +556,7 @@ def run_dock(
     }
 
     for r in frames:
-        pose_obj, cof_poses = _resolve_frame_structural_poses(session, r)
+        pose_obj, cof_poses = resolve_frame_structural_poses(session, r)
         if not pose_obj or not pose_obj.substance:
             session.close()
             console.print(
@@ -790,242 +637,14 @@ def run_dock(
         receptors_plan=plan["receptors"],
         ligands_plan=plan["ligands"],
     )
-
-    has_glide = any(r["g_score"] is not None for r in summary_rows)
-    has_unidock = any(r["u_vina"] is not None for r in summary_rows)
-    dual_engine = has_glide and has_unidock
-
-    # 1. Render Campaign Overview per Receptor Frame
-    overview_table = Table(
-        title=f"📊 Virtual Screening Campaign Overview ('{run_name}')",
-        show_header=True,
-    )
-    overview_table.add_column("Frame", style="bold cyan")
-    if dual_engine:
-        overview_table.add_column("Docked (Glide / UniDock)", justify="center")
-        overview_table.add_column(
-            "Consensus Poses (ΔRMSD ≤ 2.0 Å)", justify="center", style="bold green"
-        )
-        overview_table.add_column("GlideScore (Best / Median)", justify="right")
-        overview_table.add_column("UniDock Vina (Best / Median)", justify="right")
-        overview_table.add_column(
-            "CNNscore (Best / Median)", justify="right", style="magenta"
-        )
-    elif has_unidock:
-        overview_table.add_column("Substances Docked", justify="center")
-        overview_table.add_column(
-            "Converged Basins (≥ 4 poses)", justify="center", style="bold green"
-        )
-        overview_table.add_column("UniDock Vina (Best / Median)", justify="right")
-        overview_table.add_column(
-            "CNNscore (Best / Median)", justify="right", style="magenta"
-        )
-        overview_table.add_column("CNNaffinity (Best / Median)", justify="right")
-    else:
-        overview_table.add_column("Substances Docked", justify="center")
-        overview_table.add_column(
-            "Converged Basins (≥ 4 poses)", justify="center", style="bold green"
-        )
-        overview_table.add_column("GlideScore (Best / Median)", justify="right")
-        overview_table.add_column(
-            "CNNscore (Best / Median)", justify="right", style="magenta"
-        )
-
-    for rec in plan["receptors"]:
-        f_name = rec["name"]
-        f_rows = [r for r in summary_rows if r["frame"] == f_name]
-        g_vals = [float(r["g_score"]) for r in f_rows if r["g_score"] is not None]
-        u_vals = [float(r["u_vina"]) for r in f_rows if r["u_vina"] is not None]
-        rmsd_vals = [
-            float(r["pair_rmsd"]) for r in f_rows if r["pair_rmsd"] is not None
-        ]
-        cnn_sc_vals = [
-            float(v)
-            for r in f_rows
-            for v in (r["g_cnn_sc"], r["u_cnn_sc"])
-            if v is not None
-        ]
-        cnn_aff_vals = [
-            float(v)
-            for r in f_rows
-            for v in (r["g_cnn_aff"], r["u_cnn_aff"])
-            if v is not None
-        ]
-
-        g_stat_str = (
-            f"{min(g_vals):.2f} / {statistics.median(g_vals):.2f}" if g_vals else "-"
-        )
-        u_stat_str = (
-            f"{min(u_vals):.2f} / {statistics.median(u_vals):.2f}" if u_vals else "-"
-        )
-        cnn_stat_str = (
-            f"{max(cnn_sc_vals):.2f} / {statistics.median(cnn_sc_vals):.2f}"
-            if cnn_sc_vals
-            else "-"
-        )
-        aff_stat_str = (
-            f"{max(cnn_aff_vals):.2f} / {statistics.median(cnn_aff_vals):.2f}"
-            if cnn_aff_vals
-            else "-"
-        )
-
-        if dual_engine:
-            consensus_cnt = sum(1 for v in rmsd_vals if v <= 2.0)
-            consensus_pct = (
-                (100.0 * consensus_cnt / len(rmsd_vals)) if rmsd_vals else 0.0
-            )
-            consensus_str = (
-                f"{consensus_cnt}/{len(rmsd_vals)} ({consensus_pct:.1f}%)"
-                if rmsd_vals
-                else "-"
-            )
-            overview_table.add_row(
-                f_name,
-                f"{len(g_vals)} / {len(u_vals)}",
-                consensus_str,
-                g_stat_str,
-                u_stat_str,
-                cnn_stat_str,
-            )
-        elif has_unidock:
-            dense_cnt = sum(1 for r in f_rows if int(r["c_size"]) >= 4)
-            dense_pct = (100.0 * dense_cnt / len(f_rows)) if f_rows else 0.0
-            overview_table.add_row(
-                f_name,
-                str(len(u_vals)),
-                f"{dense_cnt}/{len(f_rows)} ({dense_pct:.1f}%)",
-                u_stat_str,
-                cnn_stat_str,
-                aff_stat_str,
-            )
-        else:
-            dense_cnt = sum(1 for r in f_rows if int(r["c_size"]) >= 4)
-            dense_pct = (100.0 * dense_cnt / len(f_rows)) if f_rows else 0.0
-            overview_table.add_row(
-                f_name,
-                str(len(g_vals)),
-                f"{dense_cnt}/{len(f_rows)} ({dense_pct:.1f}%)",
-                g_stat_str,
-                cnn_stat_str,
-            )
-
-    # 2. Deduplicate across frames: select the single best conformational frame per unique substance
-    best_by_title: dict[str, dict[str, float | int | str | None]] = {}
-    for r in summary_rows:
-        t_str = str(r["title"])
-        u_val = float(r["ult_score"]) if r["ult_score"] is not None else -1.0
-        if t_str not in best_by_title:
-            best_by_title[t_str] = r
-        else:
-            prev_u = (
-                float(best_by_title[t_str]["ult_score"])
-                if best_by_title[t_str]["ult_score"] is not None
-                else -1.0
-            )
-            if u_val > prev_u:
-                best_by_title[t_str] = r
-
-    dedup_rows = sorted(
-        list(best_by_title.values()),
-        key=lambda x: float(x["ult_score"]) if x["ult_score"] is not None else -1.0,
-        reverse=True,
-    )
-
-    top_k = min(25, len(dedup_rows))
-    table = Table(
-        title=f"🎯 Top-{top_k} Unique Substances in Best Frame (Ensemble Clustered | Total DB Records: {total_modes_saved})",
-        show_header=True,
-    )
-    table.add_column("Rank", justify="right", style="bold")
-    table.add_column("Best Frame", style="cyan")
-    table.add_column("Substance", style="bold")
-
-    if dual_engine:
-        table.add_column("Basin Modes (G/U)", justify="center", style="dim")
-        table.add_column("Glide Score", justify="right")
-        table.add_column("Glide CNNscore (aff)", justify="right")
-        table.add_column("UniDock Vina", justify="right")
-        table.add_column("UniDock CNNscore (aff)", justify="right")
-        table.add_column("Basin ΔRMSD (Å)", justify="center")
-        table.add_column("Ultimate Score", justify="right", style="bold magenta")
-
-        for rank_idx, r in enumerate(dedup_rows[:top_k], start=1):
-            g_cnn_str = (
-                f"{float(r['g_cnn_sc']):.2f} ({float(r['g_cnn_aff']):.2f})"
-                if (r["g_cnn_sc"] is not None and r["g_cnn_aff"] is not None)
-                else _format_metric(r["g_cnn_sc"])
-            )
-            u_cnn_str = (
-                f"{float(r['u_cnn_sc']):.2f} ({float(r['u_cnn_aff']):.2f})"
-                if (r["u_cnn_sc"] is not None and r["u_cnn_aff"] is not None)
-                else _format_metric(r["u_cnn_sc"])
-            )
-            pair_rmsd_val = (
-                float(r["pair_rmsd"]) if r["pair_rmsd"] is not None else None
-            )
-            modes_str = (
-                f"#{r['g_mode']}/#{r['u_mode']} ({r['c_size']}p/{r['n_clust']}c)"
-            )
-            table.add_row(
-                str(rank_idx),
-                str(r["frame"]),
-                str(r["title"]),
-                modes_str,
-                _format_metric(r["g_score"]),
-                g_cnn_str,
-                _format_metric(r["u_vina"]),
-                u_cnn_str,
-                _color_rmsd(pair_rmsd_val),
-                _format_metric(r["ult_score"]),
-            )
-    elif has_unidock:
-        table.add_column("Basin Mode", justify="center", style="dim")
-        table.add_column("UniDock Vina (kcal/mol)", justify="right")
-        table.add_column("CNNscore (Validity)", justify="right", style="green")
-        table.add_column("CNNaffinity (pKd)", justify="right")
-        table.add_column("Ultimate Score", justify="right", style="bold magenta")
-
-        for rank_idx, r in enumerate(dedup_rows[:top_k], start=1):
-            modes_str = f"#{r['u_mode']} ({r['c_size']}p/{r['n_clust']}c)"
-            table.add_row(
-                str(rank_idx),
-                str(r["frame"]),
-                str(r["title"]),
-                modes_str,
-                _format_metric(r["u_vina"]),
-                _format_metric(r["u_cnn_sc"]),
-                _format_metric(r["u_cnn_aff"]),
-                _format_metric(r["ult_score"]),
-            )
-    else:
-        table.add_column("Basin Mode", justify="center", style="dim")
-        table.add_column("Glide Score (kcal/mol)", justify="right")
-        table.add_column("CNNscore (Validity)", justify="right", style="green")
-        table.add_column("CNNaffinity (pKd)", justify="right")
-        table.add_column("Ultimate Score", justify="right", style="bold magenta")
-
-        for rank_idx, r in enumerate(dedup_rows[:top_k], start=1):
-            modes_str = f"#{r['g_mode']} ({r['c_size']}p/{r['n_clust']}c)"
-            table.add_row(
-                str(rank_idx),
-                str(r["frame"]),
-                str(r["title"]),
-                modes_str,
-                _format_metric(r["g_score"]),
-                _format_metric(r["g_cnn_sc"]),
-                _format_metric(r["g_cnn_aff"]),
-                _format_metric(r["ult_score"]),
-            )
-
     session.close()
-    console.print(
-        f"\n[bold green]✓ Virtual Screening Run '{run_name}' saved to 3NF DB ({total_modes_saved} records across {len(summary_rows)} pair(s), 0 Systems spammed).[/bold green]\n"
-    )
-    console.print(overview_table)
-    console.print()
-    console.print(table)
-    console.print(
-        f"\n[dim]📄 Full ranked table ({len(summary_rows)} rows): {cwd / 'reports' / 'ranking.csv'}[/dim]"
+
+    render_screening_tables(
+        run_name=run_name,
+        receptors_plan=plan["receptors"],
+        summary_rows=summary_rows,
+        total_modes_saved=total_modes_saved,
+        ranking_csv_path=(cwd / "reports" / "ranking.csv"),
     )
 
 
@@ -1044,12 +663,13 @@ def run_redock(
     """
     cwd = Path.cwd()
     session = get_session()
+    configs = load_project_configs(cwd)
 
-    frames = _query_ready_structural_frames(session, target, frame_names)
+    frames = query_ready_structural_frames(session, target, frame_names)
 
     active_frames = []
     for r in frames:
-        native_pose, cof_poses = _resolve_frame_structural_poses(session, r)
+        native_pose, cof_poses = resolve_frame_structural_poses(session, r)
         if not native_pose or not native_pose.substance:
             continue
         active_frames.append((r, native_pose, native_pose.substance, cof_poses))
@@ -1062,6 +682,7 @@ def run_redock(
         sys.exit(1)
 
     plan = {
+        "config": build_screen_config_dict(configs, cwd),
         "mode": "self",
         "receptors": [],
         "ligands": [],
@@ -1122,7 +743,6 @@ def run_redock(
         json.dump(plan, f, indent=2)
     (cwd / "dock_receipt.tsv").unlink(missing_ok=True)
 
-    configs = load_project_configs(cwd)
     nf_args = build_nextflow_args(configs, cwd, entrypoint="screen")
     nf_args.extend(
         [
@@ -1159,12 +779,11 @@ def run_redock(
         ref_mol_by_frame=ref_mol_by_frame,
     )
 
-    summary_rows = []
+    summary_rows: list[dict[str, float | int | str | None]] = []
     for (frame_name, m_title), eng_dict in parsed_modes.items():
         glide_list = eng_dict["glide"] if "glide" in eng_dict else []
         unidock_list = eng_dict["unidock"] if "unidock" in eng_dict else []
 
-        # Select representative pose strictly by minimum symmetry-aware In-Situ RMSD to native pose
         g_best = (
             min(
                 glide_list,
@@ -1215,72 +834,14 @@ def run_redock(
 
     summary_rows.sort(
         key=lambda r: min(
-            r["g_rmsd"] if r["g_rmsd"] is not None else float("inf"),
-            r["u_rmsd"] if r["u_rmsd"] is not None else float("inf"),
+            float(r["g_rmsd"]) if r["g_rmsd"] is not None else float("inf"),
+            float(r["u_rmsd"]) if r["u_rmsd"] is not None else float("inf"),
         )
     )
-
-    table = Table(
-        title=f"🎯 Redocking Validation Run '{run_name}' Summary (Best In-Situ RMSD Poses | Total Modes in DB: {total_modes_saved})",
-        show_header=True,
-    )
-    table.add_column("Frame", style="cyan")
-    table.add_column("Native Ligand", style="bold")
-    table.add_column("Glide Best Mode", justify="center")
-    table.add_column("Glide Score", justify="right")
-    table.add_column("Glide CNNaff (p)", justify="right")
-    table.add_column("Glide Ref RMSD (Å)", justify="center")
-    table.add_column("UniDock Best Mode", justify="center")
-    table.add_column("UniDock Vina", justify="right")
-    table.add_column("UniDock CNNaff (p)", justify="right")
-    table.add_column("UniDock Ref RMSD (Å)", justify="center")
-    table.add_column("G↔U ΔRMSD (Å)", justify="center")
-    table.add_column("Verdict", justify="center")
-
-    for r in summary_rows:
-        g_mode_str = f"#{r['g_mode']}/{r['n_glide']}" if r["g_mode"] else "-"
-        u_mode_str = f"#{r['u_mode']}/{r['n_unidock']}" if r["u_mode"] else "-"
-        g_cnn_str = (
-            f"{r['g_cnn_aff']:.2f} ({r['g_cnn_sc']:.2f})"
-            if (r["g_cnn_aff"] is not None and r["g_cnn_sc"] is not None)
-            else _format_metric(r["g_cnn_aff"])
-        )
-        u_cnn_str = (
-            f"{r['u_cnn_aff']:.2f} ({r['u_cnn_sc']:.2f})"
-            if (r["u_cnn_aff"] is not None and r["u_cnn_sc"] is not None)
-            else _format_metric(r["u_cnn_aff"])
-        )
-
-        vg = r["g_rmsd"]
-        vu = r["u_rmsd"]
-        best_r = min(
-            vg if vg is not None else float("inf"),
-            vu if vu is not None else float("inf"),
-        )
-        if best_r <= 2.0:
-            verdict = "[bold green]✓ SUCCESS[/bold green]"
-        elif math.isfinite(best_r):
-            verdict = "[bold yellow]⚠ DRIFT[/bold yellow]"
-        else:
-            verdict = "[dim]-[/dim]"
-
-        table.add_row(
-            r["frame"],
-            r["title"],
-            g_mode_str,
-            _format_metric(r["g_score"]),
-            g_cnn_str,
-            _color_rmsd(vg),
-            u_mode_str,
-            _format_metric(r["u_vina"]),
-            u_cnn_str,
-            _color_rmsd(vu),
-            _color_rmsd(r["pair_rmsd"]),
-            verdict,
-        )
 
     session.close()
-    console.print(
-        f"\n[bold green]✓ Redocking Run '{run_name}' saved to 3NF DB ({total_modes_saved} modes across {len(summary_rows)} frame(s), 0 Systems spammed).[/bold green]\n"
+    render_redocking_table(
+        run_name=run_name,
+        summary_rows=summary_rows,
+        total_modes_saved=total_modes_saved,
     )
-    console.print(table)

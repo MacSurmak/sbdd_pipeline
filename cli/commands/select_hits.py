@@ -5,7 +5,7 @@ Description: CLI handler to select top candidate hits from docking and promote t
 
 from typing import Final
 from rich.console import Console
-from cli.core.db import get_session
+from core.db import get_session
 
 console: Final[Console] = Console()
 

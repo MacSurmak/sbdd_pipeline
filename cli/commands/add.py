@@ -22,11 +22,12 @@ from Bio.PDB.Structure import Structure
 from rdkit import Chem
 from rich.console import Console
 from sqlalchemy.orm import Session
-from cli.core.chem import (
-    _format_stereo_tag,
+from core.chem.constants import STANDARD_PROTEIN_RESIDUES
+from core.chem.identity import (
+    format_stereo_tag as _format_stereo_tag,
     get_microstate_identity,
 )
-from cli.core.db import (
+from core.db import (
     Pose,
     ReceptorFrame,
     Substance,
@@ -66,44 +67,6 @@ def _detect_gaps(struct_path: Path) -> bool:
                     prev_ca = coord
                     prev_res = res_seq
     return False
-
-
-STANDARD_PROTEIN_RESIDUES: Final[frozenset[str]] = frozenset(
-    {
-        "ALA",
-        "ARG",
-        "ASN",
-        "ASP",
-        "CYS",
-        "CYX",
-        "GLN",
-        "GLU",
-        "GLY",
-        "HIS",
-        "HID",
-        "HIE",
-        "HIP",
-        "ILE",
-        "LEU",
-        "LYS",
-        "LYN",
-        "MET",
-        "PHE",
-        "PRO",
-        "SER",
-        "THR",
-        "TRP",
-        "TYR",
-        "VAL",
-        "ASH",
-        "GLH",
-        "ACE",
-        "NME",
-        "NMA",
-        "MSE",
-        "CSE",
-    }
-)
 
 
 class CleanStructureSelect:

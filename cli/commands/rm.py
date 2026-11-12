@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 from typing import Final
 from rich.console import Console
-from cli.core.db import (
+from core.db import (
     ClusteringRun,
     DockedPose,
     DockingRun,
