@@ -46,14 +46,16 @@ workflow RUN_CHUNKED_MD {
     take:
     ch_system
     ch_md_protocol
-    total_ns
-    chunk_ns
-    replicates
-    minim_flags
-    eq_flags
-    prod_flags
+    cfg
 
     main:
+    def total_ns = cfg.total_ns
+    def chunk_ns = cfg.chunk_ns
+    def replicates = cfg.replicates
+    def minim_flags = cfg.minim_flags
+    def eq_flags = cfg.eq_flags
+    def prod_flags = cfg.prod_flags
+
     GMX_EQUILIBRATION(ch_system, ch_md_protocol, minim_flags, eq_flags)
 
     def num_reps = replicates as int

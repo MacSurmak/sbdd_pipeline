@@ -401,9 +401,35 @@ def build_md_setup_args(config: ConfigDict) -> list[str]:
     return args
 
 
+def build_dynamics_config_dict(
+    config: ConfigDict, project_dir: Path, max_reps_dispatch: int
+) -> ConfigDict:
+    """
+    Validates production MD parameters and constructs the embedded `config` dictionary
+    written directly into `md_plan.json`.
+    """
+    _ = build_dynamics_args(config, project_dir)
+    md_cfg = require_section(config, "md_simulation", "md.yaml")
+    exec_cfg = require_section(md_cfg, "execution", "md.yaml")
+    prod_cfg = require_section(md_cfg, "production", "md.yaml")
+    protocol_dir = (project_dir / "configs" / "md_protocol").resolve()
+
+    return {
+        "md_protocol": str(protocol_dir),
+        "total_ns": float(str(prod_cfg["total_time_ns"])),
+        "chunk_ns": float(str(prod_cfg["chunk_size_ns"])),
+        "replicates": int(max_reps_dispatch),
+        "minim_flags": str(exec_cfg["minim_flags"]),
+        "eq_flags": str(exec_cfg["eq_flags"]),
+        "prod_flags": str(exec_cfg["prod_flags"]),
+    }
+
+
 def build_dynamics_args(config: ConfigDict, project_dir: Path) -> list[str]:
-    """Validates and builds Nextflow CLI arguments for chunked production MD (`dynamics`)."""
-    args: list[str] = ["--run_md", "true"]
+    """
+    Validates production MD parameters and returns strictly the Slurm hardware resource
+    limits (`md_cpus`, `md_mem_gb`, `md_gres`) required by `conf/modules.config` and `conf/slurm.config`.
+    """
     md_cfg = require_section(config, "md_simulation", "md.yaml")
     exec_cfg = require_section(md_cfg, "execution", "md.yaml")
 
@@ -435,19 +461,6 @@ def build_dynamics_args(config: ConfigDict, project_dir: Path) -> list[str]:
         )
     shards_per_job = total_gpu_shards // jobs_per_gpu
 
-    for k in ("minim_flags", "eq_flags", "prod_flags"):
-        args.extend([f"--{k}", str(exec_cfg[k])])
-    args.extend(
-        [
-            "--md_cpus",
-            str(md_cpus),
-            "--md_mem_gb",
-            str(md_mem_gb),
-            "--md_gres",
-            f"shard:{shards_per_job}",
-        ]
-    )
-
     prod_cfg = require_section(md_cfg, "production", "md.yaml")
     sys_build = require_section(md_cfg, "system_build", "md.yaml")
     if "hmr" not in sys_build or sys_build["hmr"] is None:
@@ -455,17 +468,17 @@ def build_dynamics_args(config: ConfigDict, project_dir: Path) -> list[str]:
             "FATAL: 'md_simulation.system_build.hmr' is required in md.yaml!"
         )
 
-    for yaml_k, nf_k in (
-        ("total_time_ns", "md_total_ns"),
-        ("chunk_size_ns", "md_chunk_ns"),
-        ("replicates", "md_replicates"),
-        ("dt_ps", "md_dt"),
-        ("compressibility", "md_compressibility"),
-        ("tau_p", "md_tau_p"),
+    for yaml_k in (
+        "total_time_ns",
+        "chunk_size_ns",
+        "replicates",
+        "dt_ps",
+        "compressibility",
+        "tau_p",
+        "restraints_fc",
     ):
         if yaml_k not in prod_cfg or prod_cfg[yaml_k] is None:
             raise ValueError(f"FATAL: 'md_simulation.production.{yaml_k}' is required!")
-        args.extend([f"--{nf_k}", str(prod_cfg[yaml_k])])
 
     if float(str(prod_cfg["dt_ps"])) > 0.0025 and not bool(sys_build["hmr"]):
         raise ValueError(
@@ -486,24 +499,17 @@ def build_dynamics_args(config: ConfigDict, project_dir: Path) -> list[str]:
             f"FATAL: Required number of MD chunks ({num_chunks}) exceeds supported static DAG limit (1..20)!"
         )
 
-    if "restraints_fc" not in prod_cfg or prod_cfg["restraints_fc"] is None:
-        raise ValueError(
-            "FATAL: 'md_simulation.production.restraints_fc' is required in md.yaml!"
-        )
-    prod_fc_val = int(float(str(prod_cfg["restraints_fc"])))
-    args.extend(["--prod_restraints_fc", str(prod_fc_val)])
-    if prod_fc_val > 0:
-        if "restraints_group" not in prod_cfg or not prod_cfg["restraints_group"]:
-            raise ValueError(
-                "FATAL: 'md_simulation.production.restraints_group' is required when restraints_fc > 0!"
-            )
-        args.extend(["--prod_restraints_group", str(prod_cfg["restraints_group"])])
-
     protocol_dir = project_dir / "configs" / "md_protocol"
     if not protocol_dir.exists():
         raise FileNotFoundError(
             f"FATAL: MD Protocol directory not found: {protocol_dir}. Run 'sbdd md-init' first."
         )
-    args.extend(["--md_protocol", str(protocol_dir.resolve())])
 
-    return args
+    return [
+        "--md_cpus",
+        str(md_cpus),
+        "--md_mem_gb",
+        str(md_mem_gb),
+        "--md_gres",
+        f"shard:{shards_per_job}",
+    ]

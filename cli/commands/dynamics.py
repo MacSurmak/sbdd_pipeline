@@ -9,9 +9,10 @@ from pathlib import Path
 import sys
 from typing import Final
 from rich.console import Console
-from cli.core.config_loader import build_nextflow_args, load_project_configs
-from cli.core.db import System, Target, Trajectory, get_session
-from cli.core.runner import execute_nextflow
+from core.config import build_nextflow_args, load_project_configs
+from core.config.schemas.md import build_dynamics_config_dict
+from core.db import System, Target, Trajectory, get_session
+from core.runtime.orchestrator import execute_nextflow
 
 console: Final[Console] = Console()
 
@@ -155,25 +156,20 @@ def run_dynamics(
             "You must explicitly run 'sbdd md-init' to configure your simulation protocol before launching dynamics."
         )
 
+    md_plan_payload = {
+        "config": build_dynamics_config_dict(configs, cwd, max_reps_dispatch),
+        "systems": plan_list,
+    }
     plan_file = cwd / "md_plan.json"
-    with open(plan_file, "w") as f:
-        json.dump(plan_list, f, indent=2)
+    with open(plan_file, "w", encoding="utf-8") as f:
+        json.dump(md_plan_payload, f, indent=2)
 
     console.print(
         f"[bold cyan]Dispatched MD for {len(plan_list)} System(s): {[s['id'] for s in plan_list]}[/bold cyan]"
     )
 
-    # 3. Nextflow execution
-    configs = load_project_configs(cwd)
     nf_args = build_nextflow_args(configs, cwd, entrypoint="dynamics")
     nf_args.extend(["--md_plan", str(plan_file.resolve())])
-
-    # Enforce dynamic maximum replicates needed for this specific batch execution
-    if "--md_replicates" in nf_args:
-        idx = nf_args.index("--md_replicates")
-        nf_args[idx + 1] = str(max_reps_dispatch)
-    else:
-        nf_args.extend(["--md_replicates", str(max_reps_dispatch)])
 
     if urgent:
         nf_args.extend(["--queue", "urgent"])

@@ -19,7 +19,7 @@ process GMX_EQUILIBRATION {
 
     script:
     """
-    python3 ${projectDir}/bin/wrap_gromacs.py equilibration \\
+    python3 ${projectDir}/workers/gromacs/equilibrate.py \\
         --input_gro ${input_gro} \\
         --topol ${topol_top} \\
         --ndx ${index_ndx} \\

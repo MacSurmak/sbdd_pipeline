@@ -23,7 +23,7 @@ process NDX_POSRE {
     def prod_fc_arg = (prod_fc.toString().toInteger() > 0) ? "--prod_fc ${prod_fc}" : ""
     def prod_grp_arg = (prod_fc.toString().toInteger() > 0) ? "--prod_group \"${prod_grp}\"" : ""
     """
-    python3 ${projectDir}/bin/wrap_gromacs.py ndx_posre \\
+    python3 ${projectDir}/workers/gromacs/ndx_posre.py \\
         --input_gro ${input_gro} \\
         --topol ${topol_top} \\
         --forces "${restraints_fc}" \\

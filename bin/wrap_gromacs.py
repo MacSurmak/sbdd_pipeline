@@ -14,12 +14,12 @@ SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from gromacs_ndx_fixer import (
+from workers.gromacs.ndx_posre import (
     add_mmpbsa_groups,
     add_thermostat_groups_by_name,
+    ensure_complex_ndx_group,
     generate_posre,
 )
-from utils.gmx_helpers import ensure_complex_ndx_group
 
 
 def run_mdrun(cmd: list[str], _task_name: str) -> None:

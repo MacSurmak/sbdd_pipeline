@@ -24,7 +24,7 @@ process PACKMOL_MEMGEN {
 
     script:
     """
-    python3 ${projectDir}/bin/wrap_membrane.py packmol \\
+    python3 ${projectDir}/workers/membrane/packmol.py \\
         --pdb ${complex_pdb} \\
         --upper_lipids "${upper_lipids}" \\
         --upper_ratio "${upper_ratio}" \\

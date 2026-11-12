@@ -12,15 +12,10 @@ import subprocess
 import sys
 from typing import Final
 from rich.console import Console
-from cli.core.config_loader import EXPECTED_CONFIG_FILES, load_project_configs
-from cli.core.db import init_db
-from cli.core.runner import FRAMEWORK_DIR, clean_shared_scratch
-
-BIN_DIR: Final[Path] = FRAMEWORK_DIR / "bin"
-if str(BIN_DIR) not in sys.path:
-    sys.path.insert(0, str(BIN_DIR))
-
-from generate_mdp import generate_mdp_protocol
+from core.config import EXPECTED_CONFIG_FILES, load_project_configs
+from core.db import FRAMEWORK_DIR, init_db
+from core.runtime.orchestrator import clean_shared_scratch
+from workers.gromacs.mdp import generate_mdp_protocol
 
 console: Final[Console] = Console()
 

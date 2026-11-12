@@ -22,7 +22,7 @@ process RUN_MD_CHUNK {
 
     script:
     """
-    python3 ${projectDir}/bin/wrap_gromacs.py run_chunk \\
+    python3 ${projectDir}/workers/gromacs/prod_chunk.py \\
         --prev_gro ${prev_gro} \\
         --prev_cpt ${prev_cpt} \\
         --prev_tpr ${prev_tpr} \\

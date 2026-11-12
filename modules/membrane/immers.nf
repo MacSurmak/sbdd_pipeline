@@ -21,7 +21,7 @@ process IMMERS {
 
     script:
     """
-    python3 ${projectDir}/bin/wrap_membrane.py immers \\
+    python3 ${projectDir}/workers/membrane/ppm_immers.py \\
         --pdb ${pure_protein_pdb} \\
         --membrane_type ${membrane_type} \\
         --membrane_topo ${membrane_topo} \\
