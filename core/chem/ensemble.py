@@ -17,7 +17,6 @@ import numpy as np
 from rdkit import Chem
 from core.chem.formats.sdf import extract_mol_title, parse_mol_float_property
 
-DEFAULT_POSE_CLUSTER_CUTOFF_A: Final[float] = 2.0
 MAX_ENSEMBLE_MODES_PER_ENGINE: Final[int] = 16
 
 
@@ -30,6 +29,7 @@ class PoseRecord:
     energy: float
     cnn_score: float | None
     cnn_affinity: float | None
+    mmgbsa_dg: float | None
     coords: np.ndarray
 
 
@@ -40,17 +40,16 @@ class SubstanceClusterSummary:
     title: str
     n_glide_modes: int
     n_unidock_modes: int
-    n_clusters: int
-    winning_cluster_size: int
-    is_consensus_basin: bool
     glide_best_mode: int | None
     glide_score: float | None
     glide_cnn_score: float | None
     glide_cnn_affinity: float | None
+    glide_mmgbsa: float | None
     unidock_best_mode: int | None
     unidock_vina: float | None
     unidock_cnn_score: float | None
     unidock_cnn_affinity: float | None
+    unidock_mmgbsa: float | None
     pose_rmsd: float | None
 
 
@@ -121,53 +120,144 @@ def compute_pair_symmetry_rmsd(
     return float(np.sqrt(max(0.0, best_sq)))
 
 
-def _rank_poses_within_substance(poses: list[PoseRecord]) -> list[PoseRecord]:
+def _compute_mean_percentile_order(
+    energies: list[float],
+    cnn_scores: list[float | None],
+    cnn_affs: list[float | None],
+    mmgbsa_dgs: list[float | None],
+) -> list[int]:
     """
-    Ranks poses of a single substance within an engine by the equal-weighted average
-    of fractional ranks across Physical Energy (ascending), CNNscore (descending),
-    and CNNaffinity (descending), with zero arbitrary magic weights.
+    Computes the 0-based sorting permutation of poses within a single substance
+    by the unweighted arithmetic mean of fractional ranks across all available
+    metrics (Physical Energy, CNNscore, CNNaffinity, MM-GBSA dG Bind).
     """
-    n_p = len(poses)
+    n_p = len(energies)
     if n_p <= 1:
-        return poses
-    denom = float(max(1, n_p - 1))
+        return list(range(n_p))
+    denom = float(n_p - 1)
 
-    e_ord = sorted(range(n_p), key=lambda i: poses[i].energy)
+    rank_axes: list[list[float]] = []
+
+    e_ord = sorted(range(n_p), key=lambda i: energies[i])
     e_rnk = [0.0] * n_p
     for pos, idx in enumerate(e_ord):
         e_rnk[idx] = 1.0 - (float(pos) / denom)
+    rank_axes.append(e_rnk)
 
-    has_cnn = any(p.cnn_score is not None for p in poses)
-    if not has_cnn:
-        return [poses[i] for i in e_ord]
+    if any(sc is not None for sc in cnn_scores):
+        sc_ord = sorted(
+            range(n_p),
+            key=lambda i: (
+                cnn_scores[i] if cnn_scores[i] is not None else -float("inf")
+            ),
+            reverse=True,
+        )
+        sc_rnk = [0.0] * n_p
+        for pos, idx in enumerate(sc_ord):
+            sc_rnk[idx] = 1.0 - (float(pos) / denom)
+        rank_axes.append(sc_rnk)
 
-    sc_ord = sorted(
-        range(n_p),
-        key=lambda i: poses[i].cnn_score if poses[i].cnn_score is not None else -1e9,
-        reverse=True,
-    )
-    af_ord = sorted(
-        range(n_p),
-        key=lambda i: (
-            poses[i].cnn_affinity if poses[i].cnn_affinity is not None else -1e9
-        ),
-        reverse=True,
-    )
-    sc_rnk = [0.0] * n_p
-    af_rnk = [0.0] * n_p
-    for pos, idx in enumerate(sc_ord):
-        sc_rnk[idx] = 1.0 - (float(pos) / denom)
-    for pos, idx in enumerate(af_ord):
-        af_rnk[idx] = 1.0 - (float(pos) / denom)
+    if any(af is not None for af in cnn_affs):
+        af_ord = sorted(
+            range(n_p),
+            key=lambda i: (
+                cnn_affs[i] if cnn_affs[i] is not None else -float("inf")
+            ),
+            reverse=True,
+        )
+        af_rnk = [0.0] * n_p
+        for pos, idx in enumerate(af_ord):
+            af_rnk[idx] = 1.0 - (float(pos) / denom)
+        rank_axes.append(af_rnk)
 
-    comb_ord = sorted(
+    if any(dg is not None for dg in mmgbsa_dgs):
+        mm_ord = sorted(
+            range(n_p),
+            key=lambda i: (
+                mmgbsa_dgs[i] if mmgbsa_dgs[i] is not None else float("inf")
+            ),
+        )
+        mm_rnk = [0.0] * n_p
+        for pos, idx in enumerate(mm_ord):
+            mm_rnk[idx] = 1.0 - (float(pos) / denom)
+        rank_axes.append(mm_rnk)
+
+    n_axes = float(len(rank_axes))
+    mean_ranks = [
+        sum(axis[i] for axis in rank_axes) / n_axes for i in range(n_p)
+    ]
+
+    return sorted(
         range(n_p),
-        key=lambda i: (
-            -(0.5 * e_rnk[i] + 0.25 * sc_rnk[i] + 0.25 * af_rnk[i]),
-            poses[i].energy,
-        ),
+        key=lambda i: (-mean_ranks[i], energies[i], i),
     )
-    return [poses[i] for i in comb_ord]
+
+
+def rank_poses_by_percentile(poses: list[PoseRecord]) -> list[PoseRecord]:
+    """
+    Ranks PoseRecord instances of a single substance within an engine by the
+    unweighted mean of fractional ranks across all available metrics.
+    """
+    if len(poses) <= 1:
+        return list(poses)
+    order = _compute_mean_percentile_order(
+        energies=[p.energy for p in poses],
+        cnn_scores=[p.cnn_score for p in poses],
+        cnn_affs=[p.cnn_affinity for p in poses],
+        mmgbsa_dgs=[p.mmgbsa_dg for p in poses],
+    )
+    return [poses[i] for i in order]
+
+
+def rank_and_trim_sdf_mols(
+    mols: list[Chem.Mol], max_poses: int
+) -> list[Chem.Mol]:
+    """
+    Ranks all candidate Chem.Mol conformations of a single substance across its
+    LigPrep protomers by the unweighted mean of fractional ranks across Physical
+    Energy, CNNscore, and CNNaffinity, retains the top `max_poses` conformations,
+    and tags each with `unidock_mode_rank = 1..M`.
+    """
+    n_mols = len(mols)
+    if n_mols == 0:
+        return []
+    if n_mols == 1:
+        mols[0].SetProp("unidock_mode_rank", "1")
+        return mols
+
+    energies: list[float] = []
+    cnn_scores: list[float | None] = []
+    cnn_affs: list[float | None] = []
+
+    for m in mols:
+        e_val = parse_mol_float_property(
+            m,
+            (
+                "r_i_docking_score",
+                "docking_score",
+                "r_i_glide_gscore",
+                "unidock_vina_score",
+                "minimizedAffinity",
+                "affinity",
+            ),
+        )
+        energies.append(e_val if e_val is not None else float("inf"))
+        cnn_scores.append(parse_mol_float_property(m, ("CNNscore",)))
+        cnn_affs.append(parse_mol_float_property(m, ("CNNaffinity",)))
+
+    order = _compute_mean_percentile_order(
+        energies=energies,
+        cnn_scores=cnn_scores,
+        cnn_affs=cnn_affs,
+        mmgbsa_dgs=[None] * n_mols,
+    )
+    limit = max_poses if max_poses > 0 else n_mols
+    selected: list[Chem.Mol] = []
+    for rank_i, idx in enumerate(order[:limit], start=1):
+        mol_item = mols[idx]
+        mol_item.SetProp("unidock_mode_rank", str(rank_i))
+        selected.append(mol_item)
+    return selected
 
 
 def index_engine_poses_from_sdf(
@@ -178,8 +268,9 @@ def index_engine_poses_from_sdf(
 ) -> dict[str, list[PoseRecord]]:
     """
     Streams an engine's pose SDF file, aligns heavy-atom coordinates to a canonical
-    per-substance reference graph, sorts modes by native energy, and retains up to
-    MAX_ENSEMBLE_MODES_PER_ENGINE best poses per substance.
+    per-substance reference graph, ranks modes via `rank_poses_by_percentile` while
+    strictly preserving each pose's physical 1-based SDF index `mode_rank`, and
+    retains up to MAX_ENSEMBLE_MODES_PER_ENGINE poses per substance.
     """
     raw_by_title: dict[str, list[PoseRecord]] = {}
     if not sdf_path.exists() or sdf_path.stat().st_size == 0:
@@ -219,6 +310,9 @@ def index_engine_poses_from_sdf(
 
         cnn_sc = parse_mol_float_property(mol, ("CNNscore",))
         cnn_aff = parse_mol_float_property(mol, ("CNNaffinity",))
+        mmgbsa_val = parse_mol_float_property(
+            mol, ("r_psp_MMGBSA_dG_Bind", "MMGBSA_dG_Bind")
+        )
 
         q_cur = _build_untyped_heavy_graph(mol)
         coords = _extract_heavy_coords(mol)
@@ -249,25 +343,15 @@ def index_engine_poses_from_sdf(
                 energy=energy,
                 cnn_score=cnn_sc,
                 cnn_affinity=cnn_aff,
+                mmgbsa_dg=mmgbsa_val,
                 coords=coords,
             )
         )
 
     trimmed: dict[str, list[PoseRecord]] = {}
     for title, p_list in raw_by_title.items():
-        ranked = _rank_poses_within_substance(p_list)
-        kept = ranked[:MAX_ENSEMBLE_MODES_PER_ENGINE]
-        trimmed[title] = [
-            PoseRecord(
-                engine=p_rec.engine,
-                mode_rank=rank_i,
-                energy=p_rec.energy,
-                cnn_score=p_rec.cnn_score,
-                cnn_affinity=p_rec.cnn_affinity,
-                coords=p_rec.coords,
-            )
-            for rank_i, p_rec in enumerate(kept, start=1)
-        ]
+        ranked = rank_poses_by_percentile(p_list)
+        trimmed[title] = ranked[:MAX_ENSEMBLE_MODES_PER_ENGINE]
 
     return trimmed
 
@@ -277,42 +361,49 @@ def evaluate_substance_pose_ensemble(
     glide_poses: list[PoseRecord],
     unidock_poses: list[PoseRecord],
     automorphisms: list[tuple[int, ...]],
-    cutoff_angstrom: float,
 ) -> SubstanceClusterSummary:
     """
-    Selects the #1 ranked pose for each active engine (Glide and/or Uni-Dock) without
-    clustering or heuristic basin weights. When both engines are present, computes the
-    symmetry-aware heavy-atom RMSD between Glide mode #1 and Uni-Dock mode #1 strictly
-    for informational display.
+    Selects the top-ranked pose for each active engine (Glide and/or Uni-Dock) via
+    `rank_poses_by_percentile` without clustering or arbitrary weights. When both
+    engines are present, computes symmetry-aware heavy-atom RMSD between the best
+    Glide pose and best Uni-Dock pose strictly for informational display.
     """
     n_g = len(glide_poses)
     n_u = len(unidock_poses)
 
-    win_g = glide_poses[0] if n_g > 0 else None
-    win_u = unidock_poses[0] if n_u > 0 else None
+    ranked_g = rank_poses_by_percentile(glide_poses) if n_g > 0 else []
+    ranked_u = rank_poses_by_percentile(unidock_poses) if n_u > 0 else []
+
+    win_g = ranked_g[0] if ranked_g else None
+    win_u = ranked_u[0] if ranked_u else None
 
     pair_rmsd: float | None = None
-    is_converged = False
     if win_g is not None and win_u is not None:
         pair_rmsd = round(
             compute_pair_symmetry_rmsd(win_g.coords, win_u.coords, automorphisms), 3
         )
-        is_converged = pair_rmsd <= cutoff_angstrom
 
     return SubstanceClusterSummary(
         title=title,
         n_glide_modes=n_g,
         n_unidock_modes=n_u,
-        n_clusters=1 if (n_g + n_u) > 0 else 0,
-        winning_cluster_size=n_g + n_u,
-        is_consensus_basin=is_converged,
         glide_best_mode=win_g.mode_rank if win_g is not None else None,
         glide_score=round(win_g.energy, 3) if win_g is not None else None,
         glide_cnn_score=win_g.cnn_score if win_g is not None else None,
         glide_cnn_affinity=win_g.cnn_affinity if win_g is not None else None,
+        glide_mmgbsa=(
+            round(win_g.mmgbsa_dg, 3)
+            if (win_g is not None and win_g.mmgbsa_dg is not None)
+            else None
+        ),
         unidock_best_mode=win_u.mode_rank if win_u is not None else None,
         unidock_vina=round(win_u.energy, 3) if win_u is not None else None,
         unidock_cnn_score=win_u.cnn_score if win_u is not None else None,
         unidock_cnn_affinity=win_u.cnn_affinity if win_u is not None else None,
+        unidock_mmgbsa=(
+            round(win_u.mmgbsa_dg, 3)
+            if (win_u is not None and win_u.mmgbsa_dg is not None)
+            else None
+        ),
         pose_rmsd=pair_rmsd,
     )

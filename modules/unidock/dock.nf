@@ -16,12 +16,14 @@ process UNIDOCK_DOCK {
     val(epik_penalties)
     val(autobox_add)
     val(seed)
+    val(gnina_enabled)
 
     output:
     tuple val(meta), path("unidock_dock.sdf"), emit: docked_sdf
     tuple val(meta), path("unidock_dock.log"), emit: log
 
     script:
+    def gnina_flag = (gnina_enabled.toString() == 'true') ? "true" : "false"
     """
     python3 ${projectDir}/workers/docking/unidock.py \\
         --receptor ${receptor_pdbqt} \\
@@ -35,6 +37,7 @@ process UNIDOCK_DOCK {
         --epik_penalties ${epik_penalties} \\
         --autobox_add ${autobox_add} \\
         --seed ${seed} \\
+        --gnina_enabled ${gnina_flag} \\
         --out_sdf unidock_dock.sdf \\
         --out_log unidock_dock.log
     """

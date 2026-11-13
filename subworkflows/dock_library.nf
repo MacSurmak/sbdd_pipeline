@@ -205,7 +205,8 @@ workflow DOCK_LIBRARY {
             unidock_energy_range,
             unidock_epik_penalties,
             autobox_add,
-            unidock_seed
+            unidock_seed,
+            gnina_enabled
         )
 
         ch_to_merge_unidock = UNIDOCK_DOCK.out.docked_sdf

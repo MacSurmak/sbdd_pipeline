@@ -26,7 +26,6 @@ import numpy as np
 import pandas as pd
 from rdkit import Chem
 from core.chem.ensemble import (
-    DEFAULT_POSE_CLUSTER_CUTOFF_A,
     evaluate_substance_pose_ensemble,
     index_engine_poses_from_sdf,
 )
@@ -241,53 +240,137 @@ def _load_glide_csv_score_lists(csv_path: Path) -> dict[str, list[float]]:
 
 
 def calculate_consensus_score(df: pd.DataFrame) -> pd.DataFrame:
-    """Computes 3-axis Orthogonal Percentile Consensus Score (0-100)."""
-    phys_cols: list[str] = []
-    if "GlideScore" in df.columns and df["GlideScore"].notna().any():
-        df["PR_Glide"] = df["GlideScore"].rank(ascending=False, pct=True)
-        phys_cols.append("PR_Glide")
-    if "UniDock_Vina" in df.columns and df["UniDock_Vina"].notna().any():
-        df["PR_UniDock"] = df["UniDock_Vina"].rank(ascending=False, pct=True)
-        phys_cols.append("PR_UniDock")
-    if "MMGBSA" in df.columns and df["MMGBSA"].notna().any():
+    """
+    Computes the unweighted arithmetic mean of percentile ranks (0-100) across all
+    available physical and neural scoring columns without intermediate sub-buckets
+    or arbitrary coefficients. Pose_RMSD is strictly informational and never enters
+    Ultimate_Score.
+    """
+    pr_cols: list[str] = []
+
+    for col_name, pr_name in (
+        ("GlideScore", "PR_Glide"),
+        ("UniDock_Vina", "PR_UniDock"),
+        ("Glide_MMGBSA", "PR_Glide_MMGBSA"),
+        ("UniDock_MMGBSA", "PR_UniDock_MMGBSA"),
+    ):
+        if col_name in df.columns and df[col_name].notna().any():
+            df[pr_name] = df[col_name].rank(ascending=False, pct=True)
+            pr_cols.append(pr_name)
+
+    if (
+        "PR_Glide_MMGBSA" not in pr_cols
+        and "PR_UniDock_MMGBSA" not in pr_cols
+        and "MMGBSA" in df.columns
+        and df["MMGBSA"].notna().any()
+    ):
         df["PR_MMGBSA"] = df["MMGBSA"].rank(ascending=False, pct=True)
-        phys_cols.append("PR_MMGBSA")
+        pr_cols.append("PR_MMGBSA")
 
-    val_cols: list[str] = []
-    if "Glide_CNNscore" in df.columns and df["Glide_CNNscore"].notna().any():
-        df["PR_Glide_CNNscore"] = df["Glide_CNNscore"].rank(ascending=True, pct=True)
-        val_cols.append("PR_Glide_CNNscore")
-    if "UniDock_CNNscore" in df.columns and df["UniDock_CNNscore"].notna().any():
-        df["PR_UniDock_CNNscore"] = df["UniDock_CNNscore"].rank(ascending=True, pct=True)
-        val_cols.append("PR_UniDock_CNNscore")
+    for col_name, pr_name in (
+        ("Glide_CNNscore", "PR_Glide_CNNscore"),
+        ("Glide_CNNaffinity", "PR_Glide_CNNaff"),
+        ("UniDock_CNNscore", "PR_UniDock_CNNscore"),
+        ("UniDock_CNNaffinity", "PR_UniDock_CNNaff"),
+    ):
+        if col_name in df.columns and df[col_name].notna().any():
+            df[pr_name] = df[col_name].rank(ascending=True, pct=True)
+            pr_cols.append(pr_name)
 
-    if "Glide_CNNaffinity" in df.columns and df["Glide_CNNaffinity"].notna().any():
-        df["PR_Glide_CNNaff"] = df["Glide_CNNaffinity"].rank(ascending=True, pct=True)
-        val_cols.append("PR_Glide_CNNaff")
-    if "UniDock_CNNaffinity" in df.columns and df["UniDock_CNNaffinity"].notna().any():
-        df["PR_UniDock_CNNaff"] = df["UniDock_CNNaffinity"].rank(ascending=True, pct=True)
-        val_cols.append("PR_UniDock_CNNaff")
-
-    axis_cols: list[str] = []
-    if phys_cols:
-        df["PR_Physics"] = df[phys_cols].mean(axis=1, skipna=True)
-        axis_cols.append("PR_Physics")
-    if val_cols:
-        df["PR_Validity"] = df[val_cols].mean(axis=1, skipna=True)
-        axis_cols.append("PR_Validity")
-
-    if not axis_cols:
+    if not pr_cols:
         df["Ultimate_Score"] = 0.0
         return df
 
-    # Pure percentile consensus score on [0, 100] using mean over available evidence.
-    df["Ultimate_Score"] = df[axis_cols].mean(axis=1, skipna=True) * 100.0
+    df["Ultimate_Score"] = df[pr_cols].mean(axis=1, skipna=True) * 100.0
     return df
+
+
+def export_ranking_tables(
+    df: pd.DataFrame,
+    out_dir: Path,
+    native_ligand: str,
+    glide_rmsd_map: dict[tuple[str, str], float],
+    unidock_rmsd_map: dict[tuple[str, str], float],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Single Source of Truth table builder for both `sbdd dock` and `sbdd rescore`.
+    Computes `Ultimate_Score`, writes `docking_combined_raw.csv`, `cross_frame_matrix.csv`,
+    `ranking.csv`, `consensus_ranking.csv`, and `summary.json`, and returns `(df_raw, df_resolved)`.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if df.empty:
+        raise ValueError(
+            "FATAL: No records provided to export_ranking_tables!"
+        )
+
+    df_scored = calculate_consensus_score(df.copy())
+    df_raw = df_scored.sort_values("Ultimate_Score", ascending=False).copy()
+    df_raw.to_csv(out_dir / "docking_combined_raw.csv", index=False)
+
+    if "Ultimate_Score" in df_scored.columns and "Frame" in df_scored.columns:
+        matrix_df = df_scored.pivot_table(
+            index="Title", columns="Frame", values="Ultimate_Score", aggfunc="max"
+        )
+        matrix_df.to_csv(out_dir / "cross_frame_matrix.csv")
+
+    df_resolved = (
+        df_scored.sort_values("Ultimate_Score", ascending=False)
+        .drop_duplicates(subset=["Title"], keep="first")
+        .copy()
+    )
+
+    if glide_rmsd_map or unidock_rmsd_map:
+        glide_rmsds: list[float] = []
+        unidock_rmsds: list[float] = []
+        combined_rmsds: list[float] = []
+
+        for _, row in df_resolved.iterrows():
+            rec_id = str(row["Receptor"]).strip()
+            title = str(row["Title"]).strip()
+            val_glide = (
+                glide_rmsd_map[(rec_id, title)]
+                if (rec_id, title) in glide_rmsd_map
+                else float(np.nan)
+            )
+            val_unidock = (
+                unidock_rmsd_map[(rec_id, title)]
+                if (rec_id, title) in unidock_rmsd_map
+                else float(np.nan)
+            )
+            glide_rmsds.append(val_glide)
+            unidock_rmsds.append(val_unidock)
+            combined_rmsds.append(
+                val_glide if not np.isnan(val_glide) else val_unidock
+            )
+
+        df_resolved["InSitu_RMSD_Glide_A"] = glide_rmsds
+        df_resolved["InSitu_RMSD_UniDock_A"] = unidock_rmsds
+        df_resolved["InSitu_RMSD_A"] = combined_rmsds
+
+    if native_ligand:
+        native_targets = [native_ligand.lower()]
+        native_mask = df_resolved["Title"].str.lower().isin(native_targets)
+        if native_mask.any():
+            native_score = df_resolved.loc[native_mask, "Ultimate_Score"].iloc[0]
+            df_resolved["Delta_to_Native"] = (
+                df_resolved["Ultimate_Score"] - native_score
+            )
+
+    df_resolved.reset_index(drop=True, inplace=True)
+    df_resolved.index += 1
+    df_resolved.index.name = "Rank"
+
+    df_resolved.to_csv(out_dir / "consensus_ranking.csv")
+    df_resolved.to_csv(out_dir / "ranking.csv")
+
+    with open(out_dir / "summary.json", "w", encoding="utf-8") as fj:
+        json.dump(df_resolved.reset_index().to_dict(orient="records"), fj, indent=2)
+
+    return df_raw, df_resolved
 
 
 def cmd_summarize(args: argparse.Namespace) -> None:
     out_dir = Path(args.outdir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     dock_dir = Path(args.docking_dir)
     analysis_dir = Path(args.analysis_dir) if args.analysis_dir else dock_dir
 
@@ -359,7 +442,6 @@ def cmd_summarize(args: argparse.Namespace) -> None:
                 glide_poses=g_list,
                 unidock_poses=u_list,
                 automorphisms=automorphisms,
-                cutoff_angstrom=DEFAULT_POSE_CLUSTER_CUTOFF_A,
             )
 
             r: dict[str, str | int | float | bool | None] = {
@@ -370,15 +452,14 @@ def cmd_summarize(args: argparse.Namespace) -> None:
                 "UniDock_Modes": c_sum.n_unidock_modes,
                 "Glide_Best_Mode": c_sum.glide_best_mode,
                 "UniDock_Best_Mode": c_sum.unidock_best_mode,
-                "Num_Clusters": c_sum.n_clusters,
-                "Cluster_Size": c_sum.winning_cluster_size,
-                "Is_Consensus_Basin": c_sum.is_consensus_basin,
                 "GlideScore": c_sum.glide_score,
                 "Glide_CNNscore": c_sum.glide_cnn_score,
                 "Glide_CNNaffinity": c_sum.glide_cnn_affinity,
+                "Glide_MMGBSA": c_sum.glide_mmgbsa,
                 "UniDock_Vina": c_sum.unidock_vina,
                 "UniDock_CNNscore": c_sum.unidock_cnn_score,
                 "UniDock_CNNaffinity": c_sum.unidock_cnn_affinity,
+                "UniDock_MMGBSA": c_sum.unidock_mmgbsa,
                 "Pose_RMSD": c_sum.pose_rmsd,
             }
             if t in prime_data:
@@ -390,23 +471,6 @@ def cmd_summarize(args: argparse.Namespace) -> None:
         raise ValueError(
             "FATAL: No records found. Docking and/or rescoring failed entirely."
         )
-
-    df = calculate_consensus_score(df)
-
-    df_raw = df.sort_values("Ultimate_Score", ascending=False).copy()
-    df_raw.to_csv(out_dir / "docking_combined_raw.csv", index=False)
-
-    if "Ultimate_Score" in df.columns and "Frame" in df.columns:
-        matrix_df = df.pivot_table(
-            index="Title", columns="Frame", values="Ultimate_Score", aggfunc="max"
-        )
-        matrix_df.to_csv(out_dir / "cross_frame_matrix.csv")
-
-    df_resolved = (
-        df.sort_values("Ultimate_Score", ascending=False)
-        .drop_duplicates(subset=["Title"], keep="first")
-        .copy()
-    )
 
     glide_rmsd_map: dict[tuple[str, str], float] = {}
     unidock_rmsd_map: dict[tuple[str, str], float] = {}
@@ -433,49 +497,13 @@ def cmd_summarize(args: argparse.Namespace) -> None:
                     if col_name in r_row and not pd.isna(r_row[col_name]):
                         target_map[(r_rec, r_title)] = float(r_row[col_name])
 
-    glide_rmsds: list[float] = []
-    unidock_rmsds: list[float] = []
-    combined_rmsds: list[float] = []
-
-    for _, row in df_resolved.iterrows():
-        rec_id = str(row["Receptor"]).strip()
-        title = str(row["Title"]).strip()
-        val_glide = (
-            glide_rmsd_map[(rec_id, title)]
-            if (rec_id, title) in glide_rmsd_map
-            else float(np.nan)
-        )
-        val_unidock = (
-            unidock_rmsd_map[(rec_id, title)]
-            if (rec_id, title) in unidock_rmsd_map
-            else float(np.nan)
-        )
-        glide_rmsds.append(val_glide)
-        unidock_rmsds.append(val_unidock)
-        combined_rmsds.append(val_glide if not np.isnan(val_glide) else val_unidock)
-
-    df_resolved["InSitu_RMSD_Glide_A"] = glide_rmsds
-    df_resolved["InSitu_RMSD_UniDock_A"] = unidock_rmsds
-    df_resolved["InSitu_RMSD_A"] = combined_rmsds
-
-    if args.native_ligand:
-        native_targets = [args.native_ligand.lower()]
-        native_mask = df_resolved["Title"].str.lower().isin(native_targets)
-        if native_mask.any():
-            native_score = df_resolved.loc[native_mask, "Ultimate_Score"].iloc[0]
-            df_resolved["Delta_to_Native"] = (
-                df_resolved["Ultimate_Score"] - native_score
-            )
-
-    df_resolved.reset_index(drop=True, inplace=True)
-    df_resolved.index += 1
-    df_resolved.index.name = "Rank"
-
-    df_resolved.to_csv(out_dir / "consensus_ranking.csv")
-    df_resolved.to_csv(out_dir / "ranking.csv")
-
-    with open(out_dir / "summary.json", "w", encoding="utf-8") as fj:
-        json.dump(df_resolved.reset_index().to_dict(orient="records"), fj, indent=2)
+    export_ranking_tables(
+        df=df,
+        out_dir=out_dir,
+        native_ligand=str(args.native_ligand),
+        glide_rmsd_map=glide_rmsd_map,
+        unidock_rmsd_map=unidock_rmsd_map,
+    )
 
 
 def cmd_funnel(args: argparse.Namespace) -> None:

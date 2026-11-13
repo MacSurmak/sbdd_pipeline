@@ -50,6 +50,7 @@ def main() -> None:
     parser.add_argument("--epik_penalties", required=True, choices=["true", "false"])
     parser.add_argument("--autobox_add", type=float, required=True)
     parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--gnina_enabled", required=True, choices=["true", "false"])
     parser.add_argument("--out_sdf", required=True)
     parser.add_argument("--out_log", required=True)
     args = parser.parse_args()
@@ -223,15 +224,19 @@ def main() -> None:
                 poses_by_title[orig_title] = []
             poses_by_title[orig_title].extend(protomer_pairs[: args.num_modes])
 
-        # Write all per-protomer poses (e.g. 3 protomers x 16 modes = 48 poses) sorted by Vina
-        # so GNINA can evaluate all protomer poses and select the top `num_modes` per substance.
+        # If GNINA rescoring is disabled, trim each substance to `num_modes` here;
+        # if GNINA is enabled, emit all protomer poses so GNINA ranks and trims them to `num_modes`.
+        trim_here = args.gnina_enabled.lower() == "false"
         tmp_out_sdf = f"{args.out_sdf}.tmp"
         total_written = 0
         with Chem.SDWriter(tmp_out_sdf) as writer:
             writer.SetForceV3000(False)
             for pose_list in poses_by_title.values():
                 pose_list.sort(key=lambda x: x[0])
-                for rank_idx, (_, r_mol) in enumerate(pose_list, start=1):
+                selected_pairs = (
+                    pose_list[: args.num_modes] if trim_here else pose_list
+                )
+                for rank_idx, (_, r_mol) in enumerate(selected_pairs, start=1):
                     r_mol.SetProp("unidock_mode_rank", str(rank_idx))
                     writer.write(r_mol)
                     total_written += 1
