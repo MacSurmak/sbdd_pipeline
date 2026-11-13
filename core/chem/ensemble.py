@@ -120,10 +120,8 @@ def compute_pair_symmetry_rmsd(
     return float(np.sqrt(max(0.0, best_sq)))
 
 
-def _compute_mean_percentile_order(
+def select_physical_pose_order(
     energies: list[float],
-    _cnn_scores: list[float | None],
-    _cnn_affs: list[float | None],
     mmgbsa_dgs: list[float | None],
 ) -> list[int]:
     """
@@ -159,10 +157,8 @@ def rank_poses_by_percentile(poses: list[PoseRecord]) -> list[PoseRecord]:
     """
     if len(poses) <= 1:
         return list(poses)
-    order = _compute_mean_percentile_order(
+    order = select_physical_pose_order(
         energies=[p.energy for p in poses],
-        _cnn_scores=[p.cnn_score for p in poses],
-        _cnn_affs=[p.cnn_affinity for p in poses],
         mmgbsa_dgs=[p.mmgbsa_dg for p in poses],
     )
     return [poses[i] for i in order]

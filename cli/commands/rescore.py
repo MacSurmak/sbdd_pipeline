@@ -31,7 +31,7 @@ import pandas as pd
 from rich.console import Console
 from sqlalchemy.orm import Session
 from cli.views.tables import render_redocking_table, render_screening_tables
-from core.chem.ensemble import _compute_mean_percentile_order
+from core.chem.ensemble import select_physical_pose_order
 from core.config import build_nextflow_args, load_project_configs
 from core.config.schemas.docking import build_rescore_config_dict
 from core.db import (
@@ -139,8 +139,8 @@ def _select_frame_poses_for_rescore(
 def _select_best_rescored_pose(dp_list: list[DockedPose]) -> DockedPose:
     """
     Selects the winning pose among the rescored modes (1..K) of a single substance
-    and engine using the canonical unweighted mean of percentile ranks across all
-    available metrics (Physical Energy, CNNscore, CNNaffinity, MM-GBSA dG Bind).
+    and engine strictly by physical energy (`mmgbsa_dg_bind`, tie-broken by
+    docking energy).
     """
     if len(dp_list) == 1:
         return dp_list[0]
@@ -154,10 +154,8 @@ def _select_best_rescored_pose(dp_list: list[DockedPose]) -> DockedPose:
         )
         for p in dp_list
     ]
-    order = _compute_mean_percentile_order(
+    order = select_physical_pose_order(
         energies=energies,
-        cnn_scores=[p.cnn_score for p in dp_list],
-        cnn_affs=[p.cnn_affinity for p in dp_list],
         mmgbsa_dgs=[p.mmgbsa_dg_bind for p in dp_list],
     )
     return dp_list[order[0]]
