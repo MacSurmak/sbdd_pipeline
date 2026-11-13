@@ -29,22 +29,12 @@ def configure_schrodinger_Threading() -> None:
 
 def resolve_schrodinger_jobdb_env() -> dict[str, str]:
     """
-    Creates an isolated per-PID `SCHRODINGER_JOBDB` directory inside node-local
-    `$SLURM_TMPDIR` (or `/tmp`) to prevent Maestro/JobControl lock contention when
-    multiple Schrödinger tasks run concurrently on the same compute node.
+    Configures single-threaded OpenMP/MKL execution for -NOJOBID Schrödinger tasks.
+    Per-process $CONTAINER_HOME isolation in $SLURM_TMPDIR is managed natively by
+    the /opt/containers/bin/schrodinger container wrapper.
     """
     configure_schrodinger_Threading()
-    env = os.environ.copy()
-    tmp_dir = (
-        env["SLURM_TMPDIR"].strip()
-        if ("SLURM_TMPDIR" in env and env["SLURM_TMPDIR"].strip())
-        else "/tmp"
-    )
-    jobdb_path = Path(f"{tmp_dir}/schrodinger_jobdb_{os.getpid()}")
-    jobdb_path.mkdir(parents=True, exist_ok=True)
-    env["SCHRODINGER_JOBDB"] = str(jobdb_path)
-    os.environ["SCHRODINGER_JOBDB"] = str(jobdb_path)
-    return env
+    return os.environ.copy()
 
 
 def collect_scratch_logs() -> str:

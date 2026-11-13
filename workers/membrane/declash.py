@@ -355,14 +355,14 @@ def declash_sequential(
 
     udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     master_ip = (
-        os.environ["MASTER_IP"]
+        os.environ["MASTER_IP"].strip()
         if ("MASTER_IP" in os.environ and os.environ["MASTER_IP"].strip())
-        else "192.168.1.101"
+        else ""
     )
     udp_port = (
-        int(os.environ["UDP_PORT"])
-        if ("UDP_PORT" in os.environ and os.environ["UDP_PORT"].strip())
-        else 8089
+        int(os.environ["UDP_PORT"].strip())
+        if ("UDP_PORT" in os.environ and os.environ["UDP_PORT"].strip().isdigit())
+        else 0
     )
 
     if "SLURM_NODENAME" in os.environ and os.environ["SLURM_NODENAME"].strip():
@@ -412,7 +412,10 @@ def declash_sequential(
                 else "done"
             ),
         }
-        udp_sock.sendto(json.dumps(payload).encode("utf-8"), (master_ip, udp_port))
+        if master_ip and udp_port > 0:
+            udp_sock.sendto(
+                json.dumps(payload).encode("utf-8"), (master_ip, udp_port)
+            )
 
     for it in range(niter):
         clashes = find_clashes(

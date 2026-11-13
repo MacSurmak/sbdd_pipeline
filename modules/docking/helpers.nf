@@ -3,6 +3,8 @@ process ASSEMBLE_DOCKING_RECEPTOR {
 
     input:
     tuple val(meta), path(rec_pdb), path(rec_mae), path(ion_sdfs), path(ion_maes), path(cof_sdfs), path(cof_maes)
+    val(ss_cutoff)
+    val(water_names)
 
     output:
     tuple val(meta), path("${meta.id}_dock_receptor.pdb"), path("${meta.id}_dock_receptor.mae"), path("${meta.id}_dock_receptor.pdbqt"), emit: assembled_receptors
@@ -22,6 +24,8 @@ process ASSEMBLE_DOCKING_RECEPTOR {
     # PDB and PDBQT Assembly (once per frame for GNINA rescoring and Uni-Dock GPU sampling)
     python3 ${projectDir}/workers/amber/complex_assembler.py \\
         --rec_pdb ${rec_pdb} \\
+        --ss_cutoff ${ss_cutoff} \\
+        --water_names "${water_names}" \\
         --out_pdb ${meta.id}_dock_receptor.pdb \\
         --out_pdbqt ${meta.id}_dock_receptor.pdbqt \\
         ${ion_sdfs_arg} \\

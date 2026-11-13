@@ -6,7 +6,6 @@
 include { TRJCONV                   } from '../modules/gromacs/trjconv'
 include { MD_METRICS                } from '../modules/gromacs/md_metrics'
 include { GMX_MMPBSA                } from '../modules/gromacs/mmpbsa'
-include { ANALYZE_MD_TRAJ           } from '../subworkflows/analyze_md_traj'
 include { CLUSTER_ENSEMBLE          } from '../subworkflows/cluster_ensemble'
 include { EXTRACT_MEDOID_COMPLEXES  } from '../modules/analysis/extract_medoids'
 
@@ -174,52 +173,6 @@ workflow ANALYZE_WF {
         }.collectFile(name: 'mmpbsa_receipt.tsv', storeDir: params.outdir, newLine: true)
 
     } else {
-        // MODE 5: Legacy manual analysis
-        if (!params.traj || !params.tpr || !params.topol || !params.ndx) {
-            error "Analysis workflow requires explicitly provided --traj, --tpr, --topol, and --ndx parameters."
-        }
-
-        ch_traj  = Channel.fromPath(params.traj, checkIfExists: true)
-        ch_tpr   = Channel.fromPath(params.tpr, checkIfExists: true)
-        ch_topol = Channel.fromPath(params.topol, checkIfExists: true)
-        ch_ndx   = Channel.fromPath(params.ndx, checkIfExists: true)
-
-        def meta = [id: params.project_name ?: "md_analysis", rep: 1, ligand: params.native_ligand ?: ""]
-
-        ch_trjconv_in = Channel.value(meta)
-            .combine(ch_traj)
-            .combine(ch_tpr)
-            .map { m, traj, tpr -> [m, traj, tpr, []] }
-
-        TRJCONV(
-            ch_trjconv_in,
-            params.pbc_center,
-            params.pbc_extract,
-            params.water_names,
-            params.ion_names,
-            params.lipid_names
-        )
-
-        ch_analyze_in = TRJCONV.out.clean_traj
-            .combine(ch_topol)
-            .combine(ch_ndx)
-            .map { m, clean_xtc, ref_pdb, top, ndx -> [m, clean_xtc, ref_pdb, top, ndx] }
-
-        ANALYZE_MD_TRAJ(
-            ch_analyze_in,
-            file(params.mmpbsa_templates),
-            params.analysis_start_ns,
-            params.analysis_sample_interval_ps,
-            params.md_temperature,
-            params.md_salt_conc,
-            params.membrane,
-            params.membrane_thickness,
-            params.per_residue_decomp,
-            params.mmpbsa_method,
-            params.mmpbsa_gb_model,
-            params.mmpbsa_emem,
-            params.mmpbsa_indi,
-            params.mmpbsa_fillratio
-        )
+        error "FATAL: ANALYZE_WF requires an explicit JSON plan (--clean_plan, --extract_medoids_plan, --cluster_plan, --metrics_plan, or --mmpbsa_plan)."
     }
 }

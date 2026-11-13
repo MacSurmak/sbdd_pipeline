@@ -17,4 +17,7 @@ rescore:
   ranking_metric: "ultimate_score"   # Metric: ultimate_score, unidock_vina, glide, cnn_affinity, cnn_score
   batch_size: 25                     # Poses per distributed Prime MM-GBSA Slurm task
   job_type: "ENERGY"                 # "ENERGY" (rigid receptor) or "REAL_MIN" (local pocket relaxation)
+  resources:
+    cpus: 1                          # Single-core per -NOJOBID Prime MM-GBSA task
+    memory_gb: 4                     # RAM allocation per Prime MM-GBSA task in GB
 

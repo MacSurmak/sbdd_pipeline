@@ -31,6 +31,21 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
     unidock_cfg = require_section(config, "unidock", "unidock.yaml")
     gnina_cfg = require_section(config, "gnina", "gnina.yaml")
     grid_cfg = require_section(glide_cfg, "grid", "glide.yaml")
+    md_cfg = require_section(config, "md_simulation", "md.yaml")
+    sys_build = require_section(md_cfg, "system_build", "md.yaml")
+
+    if "ss_cutoff" not in sys_build or sys_build["ss_cutoff"] is None:
+        raise ValueError(
+            "FATAL: 'md_simulation.system_build.ss_cutoff' is required in md.yaml!"
+        )
+    if (
+        "water_names" not in sys_build
+        or not isinstance(sys_build["water_names"], list)
+        or not sys_build["water_names"]
+    ):
+        raise ValueError(
+            "FATAL: 'md_simulation.system_build.water_names' must be a non-empty list in md.yaml!"
+        )
 
     if "enabled" not in glide_cfg or glide_cfg["enabled"] is None:
         raise ValueError("FATAL: 'glide.enabled' boolean is required in glide.yaml!")
@@ -103,6 +118,8 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
         if n_en
         else "score_only",
         "cnn_model": cnn_raw if cnn_raw else "default",
+        "ss_cutoff": float(str(sys_build["ss_cutoff"])),
+        "water_names": ",".join(str(x) for x in sys_build["water_names"]),
     }
 
 
@@ -169,6 +186,19 @@ def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
             f"FATAL: 'rescore.job_type' must be 'ENERGY' or 'REAL_MIN', got: '{j_type}'!"
         )
 
+    res_block = require_section(rescore_cfg, "resources", "project.yaml")
+    for rk in ("cpus", "memory_gb"):
+        if rk not in res_block or res_block[rk] is None:
+            raise ValueError(
+                f"FATAL: 'rescore.resources.{rk}' is required in project.yaml!"
+            )
+    r_cpus = int(str(res_block["cpus"]))
+    r_mem = int(str(res_block["memory_gb"]))
+    if r_cpus <= 0 or r_mem <= 0:
+        raise ValueError(
+            "FATAL: 'rescore.resources.cpus' and 'memory_gb' must be positive integers!"
+        )
+
     mem_cfg = optional_section(config, "membrane")
     is_mem = (
         bool(mem_cfg["enabled"])
@@ -183,6 +213,8 @@ def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
         "batch_size": b_size,
         "job_type": j_type,
         "membrane": is_mem,
+        "cpus": r_cpus,
+        "memory_gb": r_mem,
     }
 
 
@@ -241,8 +273,13 @@ def build_screen_args(config: ConfigDict, project_dir: Path) -> list[str]:
 
 def build_rescore_args(config: ConfigDict) -> list[str]:
     """
-    Validates rescoring configuration. All parameters travel inside rescore_plan.json["config"].
-    Returns an empty argument list.
+    Validates rescoring configuration and returns Slurm hardware resource limits
+    for PRIME_MMGBSA (`--rescore_cpus`, `--rescore_mem_gb`).
     """
-    _ = build_rescore_config_dict(config)
-    return []
+    res_cfg = build_rescore_config_dict(config)
+    return [
+        "--rescore_cpus",
+        str(int(str(res_cfg["cpus"]))),
+        "--rescore_mem_gb",
+        str(int(str(res_cfg["memory_gb"]))),
+    ]

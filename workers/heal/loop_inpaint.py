@@ -361,7 +361,11 @@ def heal_seams_openmm(stitched_pdb: Path, map_json: Path, out_pdb: Path) -> str:
     restrained = 0
     for atom in fixer.topology.atoms():
         raw_res_id = str(atom.residue.id).strip()
-        res_id = int(raw_res_id) if raw_res_id.lstrip("-").isdigit() else -1
+        if not raw_res_id.lstrip("-").isdigit():
+            raise ValueError(
+                f"FATAL: Non-numeric residue ID '{raw_res_id}' encountered in {stitched_pdb}!"
+            )
+        res_id = int(raw_res_id)
 
         if res_id not in relax_residues and atom.element.symbol != "H":
             pos = fixer.positions[atom.index]

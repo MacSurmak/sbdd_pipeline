@@ -189,12 +189,8 @@ def cmd_prime_mmgbsa(args: argparse.Namespace) -> None:
         "PV",
         "-jobname",
         job_name,
-        "-HOST",
-        "localhost",
-        "-NJOBS",
-        "1",
         "-OVERWRITE",
-        "-WAIT",
+        "-NOJOBID",
     ]
     if args.membrane:
         cmd.append("-membrane")
