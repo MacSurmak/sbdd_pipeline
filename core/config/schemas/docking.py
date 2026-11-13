@@ -123,12 +123,21 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
     }
 
 
+# ARCHITECTURAL NOTE: Uni-Dock is the primary default GPU docking engine of the platform.
+# Glide is strictly an optional legacy engine reserved for <1% of specialized cases.
+
+
 def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
     """
-    Validates the `rescore` section from `project.yaml` and constructs the embedded
-    configuration dictionary for `rescore_plan.json`.
+    Validates the `mmgbsa` (or legacy `rescore`) section from `project.yaml` and
+    constructs the embedded configuration dictionary for `rescore_plan.json`.
     """
-    rescore_cfg = require_section(config, "rescore", "project.yaml")
+    sec_name = (
+        "mmgbsa"
+        if ("mmgbsa" in config and isinstance(config["mmgbsa"], dict))
+        else "rescore"
+    )
+    rescore_cfg = require_section(config, sec_name, "project.yaml")
 
     for req_k in (
         "top_n",
@@ -139,7 +148,7 @@ def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
     ):
         if req_k not in rescore_cfg or rescore_cfg[req_k] is None:
             raise ValueError(
-                f"FATAL: Required parameter 'rescore.{req_k}' is missing in project.yaml!"
+                f"FATAL: Required parameter '{sec_name}.{req_k}' is missing in project.yaml!"
             )
 
     top_n_raw = str(rescore_cfg["top_n"]).strip().lower()

@@ -203,8 +203,36 @@ def _recompute_and_render_docking_run(
             g_list = eng_map["glide"] if "glide" in eng_map else []
             u_list = eng_map["unidock"] if "unidock" in eng_map else []
 
-            g_best = _select_best_rescored_pose(g_list) if g_list else None
-            u_best = _select_best_rescored_pose(u_list) if u_list else None
+            g_best = (
+                min(
+                    g_list,
+                    key=lambda p: (
+                        p.insitu_rmsd
+                        if p.insitu_rmsd is not None
+                        else float("inf"),
+                        p.mmgbsa_dg_bind
+                        if p.mmgbsa_dg_bind is not None
+                        else float("inf"),
+                    ),
+                )
+                if g_list
+                else None
+            )
+            u_best = (
+                min(
+                    u_list,
+                    key=lambda p: (
+                        p.insitu_rmsd
+                        if p.insitu_rmsd is not None
+                        else float("inf"),
+                        p.mmgbsa_dg_bind
+                        if p.mmgbsa_dg_bind is not None
+                        else float("inf"),
+                    ),
+                )
+                if u_list
+                else None
+            )
             summary_rows.append(
                 {
                     "frame": f_name,

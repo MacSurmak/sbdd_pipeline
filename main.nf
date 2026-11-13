@@ -52,7 +52,7 @@ workflow {
         PREPARE_WF()
     } else if (entrypoint == "screen" || entrypoint == "dock") {
         SCREEN_WF()
-    } else if (entrypoint == "rescore") {
+    } else if (entrypoint in ["mmgbsa", "mm-gbsa", "rescore"]) {
         RESCORE_WF()
     } else if (entrypoint == "md-setup") {
         MD_SETUP_WF()

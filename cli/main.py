@@ -293,15 +293,16 @@ def main() -> None:
         help="Prefix for generated Holo systems (default: hit)",
     )
 
-    # 4. rescore
+    # 4. mmgbsa / mm-gbsa
     p_rescore = subparsers.add_parser(
-        "rescore",
-        help="Run standalone Prime MM-GBSA free energy rescoring on docked poses",
+        "mmgbsa",
+        aliases=["mm-gbsa", "rescore"],
+        help="Run standalone Prime MM-GBSA free energy evaluation on docked poses",
     )
     p_rescore.add_argument(
         "--run",
         default=None,
-        help="Specific DockingRun identifier to rescore (defaults to latest)",
+        help="Specific DockingRun identifier to evaluate in Prime MM-GBSA (defaults to latest)",
     )
     add_common_wf_args(p_rescore)
 
@@ -684,7 +685,7 @@ def main() -> None:
             local=args.local,
             resume=not args.no_resume,
         )
-    elif subcmd == "rescore":
+    elif subcmd in ("mmgbsa", "mm-gbsa", "rescore"):
         run_rescore(
             run_name=args.run,
             urgent=args.urgent,

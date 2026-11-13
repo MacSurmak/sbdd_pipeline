@@ -241,10 +241,10 @@ def _load_glide_csv_score_lists(csv_path: Path) -> dict[str, list[float]]:
 
 def calculate_consensus_score(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Computes the unweighted arithmetic mean of percentile ranks (0-100) across all
-    available physical and neural scoring columns without intermediate sub-buckets
-    or arbitrary coefficients. Pose_RMSD is strictly informational and never enters
-    Ultimate_Score.
+    Computes `Ultimate_Score` (0-100) strictly from physical energy percentile ranks
+    (`UniDock_Vina`, `GlideScore`, `MMGBSA`). `CNNscore`, `CNNaffinity`, and `Pose_RMSD`
+    are preserved in the table purely as informational columns and never distort
+    `Ultimate_Score`.
     """
     pr_cols: list[str] = []
 
@@ -266,16 +266,6 @@ def calculate_consensus_score(df: pd.DataFrame) -> pd.DataFrame:
     ):
         df["PR_MMGBSA"] = df["MMGBSA"].rank(ascending=False, pct=True)
         pr_cols.append("PR_MMGBSA")
-
-    for col_name, pr_name in (
-        ("Glide_CNNscore", "PR_Glide_CNNscore"),
-        ("Glide_CNNaffinity", "PR_Glide_CNNaff"),
-        ("UniDock_CNNscore", "PR_UniDock_CNNscore"),
-        ("UniDock_CNNaffinity", "PR_UniDock_CNNaff"),
-    ):
-        if col_name in df.columns and df[col_name].notna().any():
-            df[pr_name] = df[col_name].rank(ascending=True, pct=True)
-            pr_cols.append(pr_name)
 
     if not pr_cols:
         df["Ultimate_Score"] = 0.0

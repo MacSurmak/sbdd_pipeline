@@ -224,19 +224,17 @@ def main() -> None:
                 poses_by_title[orig_title] = []
             poses_by_title[orig_title].extend(protomer_pairs[: args.num_modes])
 
-        # If GNINA rescoring is disabled, trim each substance to `num_modes` here;
-        # if GNINA is enabled, emit all protomer poses so GNINA ranks and trims them to `num_modes`.
-        trim_here = args.gnina_enabled.lower() == "false"
+        # Always sort poses across all LigPrep protomers of a substance strictly by physical
+        # Vina energy (including Epik state penalty) and retain the top `num_modes` poses.
         tmp_out_sdf = f"{args.out_sdf}.tmp"
         total_written = 0
         with Chem.SDWriter(tmp_out_sdf) as writer:
             writer.SetForceV3000(False)
             for pose_list in poses_by_title.values():
                 pose_list.sort(key=lambda x: x[0])
-                selected_pairs = (
-                    pose_list[: args.num_modes] if trim_here else pose_list
-                )
-                for rank_idx, (_, r_mol) in enumerate(selected_pairs, start=1):
+                for rank_idx, (_, r_mol) in enumerate(
+                    pose_list[: args.num_modes], start=1
+                ):
                     r_mol.SetProp("unidock_mode_rank", str(rank_idx))
                     writer.write(r_mol)
                     total_written += 1

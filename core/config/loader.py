@@ -81,6 +81,8 @@ def build_nextflow_args(
         "prepare",
         "screen",
         "dock",
+        "mmgbsa",
+        "mm-gbsa",
         "rescore",
         "md-setup",
         "dynamics",
@@ -108,7 +110,7 @@ def build_nextflow_args(
         args.extend(_b_prep(config))
     elif entrypoint in ("screen", "dock"):
         args.extend(_b_screen(config, project_dir))
-    elif entrypoint == "rescore":
+    elif entrypoint in ("mmgbsa", "mm-gbsa", "rescore"):
         args.extend(_b_rescore(config))
     elif entrypoint == "md-setup":
         _ = _b_md_setup(config)

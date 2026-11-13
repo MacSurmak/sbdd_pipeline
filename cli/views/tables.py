@@ -338,7 +338,15 @@ def render_redocking_table(
     summary_rows: list[dict[str, float | int | str | None]],
     total_modes_saved: int,
 ) -> None:
-    """Renders the 1-to-1 redocking validation table with In-Situ RMSD verdicts and optional MM-GBSA."""
+    """
+    Renders the 1-to-1 redocking validation table with In-Situ RMSD verdicts and
+    optional MM-GBSA.
+    ARCHITECTURAL NOTE: Uni-Dock is the primary default docking engine; Glide is
+    strictly an optional engine (<1% of runs) and its columns are hidden when unused.
+    """
+    has_glide = any(r["g_score"] is not None for r in summary_rows)
+    has_unidock = any(r["u_vina"] is not None for r in summary_rows)
+    dual_engine = has_glide and has_unidock
     has_mmgbsa = any(
         ("g_mmgbsa" in r and r["g_mmgbsa"] is not None)
         or ("u_mmgbsa" in r and r["u_mmgbsa"] is not None)
@@ -350,19 +358,22 @@ def render_redocking_table(
     )
     table.add_column("Frame", style="cyan")
     table.add_column("Native Ligand", style="bold")
-    table.add_column("Glide Best Mode", justify="center")
-    table.add_column("Glide Score", justify="right")
-    table.add_column("Glide CNNaff (p)", justify="right")
-    if has_mmgbsa:
-        table.add_column("Glide MM-GBSA", justify="right", style="bold yellow")
-    table.add_column("Glide Ref RMSD (A)", justify="center")
-    table.add_column("UniDock Best Mode", justify="center")
-    table.add_column("UniDock Vina", justify="right")
-    table.add_column("UniDock CNNaff (p)", justify="right")
-    if has_mmgbsa:
-        table.add_column("UniDock MM-GBSA", justify="right", style="bold yellow")
-    table.add_column("UniDock Ref RMSD (A)", justify="center")
-    table.add_column("G<->U dRMSD (A)", justify="center")
+    if has_glide:
+        table.add_column("Glide Best Mode", justify="center")
+        table.add_column("Glide Score", justify="right")
+        table.add_column("Glide CNNaff (p)", justify="right")
+        if has_mmgbsa:
+            table.add_column("Glide MM-GBSA", justify="right", style="bold yellow")
+        table.add_column("Glide Ref RMSD (A)", justify="center")
+    if has_unidock:
+        table.add_column("UniDock Best Mode", justify="center")
+        table.add_column("UniDock Vina", justify="right")
+        table.add_column("UniDock CNNaff (p)", justify="right")
+        if has_mmgbsa:
+            table.add_column("UniDock MM-GBSA", justify="right", style="bold yellow")
+        table.add_column("UniDock Ref RMSD (A)", justify="center")
+    if dual_engine:
+        table.add_column("G<->U dRMSD (A)", justify="center")
     table.add_column("Verdict", justify="center")
 
     for r in summary_rows:
@@ -392,39 +403,42 @@ def render_redocking_table(
         else:
             verdict = "[dim]-[/dim]"
 
-        pair_rmsd_val = (
-            float(r["pair_rmsd"]) if r["pair_rmsd"] is not None else None
-        )
         row_cells = [
             str(r["frame"]),
             str(r["title"]),
-            g_mode_str,
-            format_metric(r["g_score"]),
-            g_cnn_str,
         ]
-        if has_mmgbsa:
-            row_cells.append(
-                format_metric(r["g_mmgbsa"] if "g_mmgbsa" in r else None)
+        if has_glide:
+            row_cells.extend(
+                [
+                    g_mode_str,
+                    format_metric(r["g_score"]),
+                    g_cnn_str,
+                ]
             )
-        row_cells.extend(
-            [
-                color_rmsd(vg),
-                u_mode_str,
-                format_metric(r["u_vina"]),
-                u_cnn_str,
-            ]
-        )
-        if has_mmgbsa:
-            row_cells.append(
-                format_metric(r["u_mmgbsa"] if "u_mmgbsa" in r else None)
+            if has_mmgbsa:
+                row_cells.append(
+                    format_metric(r["g_mmgbsa"] if "g_mmgbsa" in r else None)
+                )
+            row_cells.append(color_rmsd(vg))
+        if has_unidock:
+            row_cells.extend(
+                [
+                    u_mode_str,
+                    format_metric(r["u_vina"]),
+                    u_cnn_str,
+                ]
             )
-        row_cells.extend(
-            [
-                color_rmsd(vu),
-                color_rmsd(pair_rmsd_val),
-                verdict,
-            ]
-        )
+            if has_mmgbsa:
+                row_cells.append(
+                    format_metric(r["u_mmgbsa"] if "u_mmgbsa" in r else None)
+                )
+            row_cells.append(color_rmsd(vu))
+        if dual_engine:
+            pair_rmsd_val = (
+                float(r["pair_rmsd"]) if r["pair_rmsd"] is not None else None
+            )
+            row_cells.append(color_rmsd(pair_rmsd_val))
+        row_cells.append(verdict)
         table.add_row(*row_cells)
 
     console.print(

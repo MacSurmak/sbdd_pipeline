@@ -122,88 +122,47 @@ def compute_pair_symmetry_rmsd(
 
 def _compute_mean_percentile_order(
     energies: list[float],
-    cnn_scores: list[float | None],
-    cnn_affs: list[float | None],
+    _cnn_scores: list[float | None],
+    _cnn_affs: list[float | None],
     mmgbsa_dgs: list[float | None],
 ) -> list[int]:
     """
     Computes the 0-based sorting permutation of poses within a single substance
-    by the unweighted arithmetic mean of fractional ranks across all available
-    metrics (Physical Energy, CNNscore, CNNaffinity, MM-GBSA dG Bind).
+    strictly by physical energy:
+      - If Prime MM-GBSA energies (`mmgbsa_dgs`) are present, orders by `mmgbsa_dg`
+        (ascending, tie-broken by docking `energy`).
+      - Otherwise, orders strictly by physical docking `energy` (`UniDock_Vina` or
+        `GlideScore`, ascending).
+    CNNscore and CNNaffinity are never used to reorder poses within a substance.
     """
     n_p = len(energies)
     if n_p <= 1:
         return list(range(n_p))
-    denom = float(n_p - 1)
-
-    rank_axes: list[list[float]] = []
-
-    e_ord = sorted(range(n_p), key=lambda i: energies[i])
-    e_rnk = [0.0] * n_p
-    for pos, idx in enumerate(e_ord):
-        e_rnk[idx] = 1.0 - (float(pos) / denom)
-    rank_axes.append(e_rnk)
-
-    if any(sc is not None for sc in cnn_scores):
-        sc_ord = sorted(
-            range(n_p),
-            key=lambda i: (
-                cnn_scores[i] if cnn_scores[i] is not None else -float("inf")
-            ),
-            reverse=True,
-        )
-        sc_rnk = [0.0] * n_p
-        for pos, idx in enumerate(sc_ord):
-            sc_rnk[idx] = 1.0 - (float(pos) / denom)
-        rank_axes.append(sc_rnk)
-
-    if any(af is not None for af in cnn_affs):
-        af_ord = sorted(
-            range(n_p),
-            key=lambda i: (
-                cnn_affs[i] if cnn_affs[i] is not None else -float("inf")
-            ),
-            reverse=True,
-        )
-        af_rnk = [0.0] * n_p
-        for pos, idx in enumerate(af_ord):
-            af_rnk[idx] = 1.0 - (float(pos) / denom)
-        rank_axes.append(af_rnk)
 
     if any(dg is not None for dg in mmgbsa_dgs):
-        mm_ord = sorted(
+        return sorted(
             range(n_p),
             key=lambda i: (
-                mmgbsa_dgs[i] if mmgbsa_dgs[i] is not None else float("inf")
+                mmgbsa_dgs[i] if mmgbsa_dgs[i] is not None else float("inf"),
+                energies[i],
+                i,
             ),
         )
-        mm_rnk = [0.0] * n_p
-        for pos, idx in enumerate(mm_ord):
-            mm_rnk[idx] = 1.0 - (float(pos) / denom)
-        rank_axes.append(mm_rnk)
 
-    n_axes = float(len(rank_axes))
-    mean_ranks = [
-        sum(axis[i] for axis in rank_axes) / n_axes for i in range(n_p)
-    ]
-
-    return sorted(
-        range(n_p),
-        key=lambda i: (-mean_ranks[i], energies[i], i),
-    )
+    return sorted(range(n_p), key=lambda i: (energies[i], i))
 
 
 def rank_poses_by_percentile(poses: list[PoseRecord]) -> list[PoseRecord]:
     """
-    Ranks PoseRecord instances of a single substance within an engine by the
-    unweighted mean of fractional ranks across all available metrics.
+    Orders PoseRecord instances of a single substance within an engine strictly
+    by physical energy (`mmgbsa_dg` when evaluated, otherwise docking `energy`).
     """
     if len(poses) <= 1:
         return list(poses)
     order = _compute_mean_percentile_order(
         energies=[p.energy for p in poses],
-        cnn_scores=[p.cnn_score for p in poses],
-        cnn_affs=[p.cnn_affinity for p in poses],
+        _cnn_scores=[p.cnn_score for p in poses],
+        _cnn_affs=[p.cnn_affinity for p in poses],
         mmgbsa_dgs=[p.mmgbsa_dg for p in poses],
     )
     return [poses[i] for i in order]
@@ -213,10 +172,9 @@ def rank_and_trim_sdf_mols(
     mols: list[Chem.Mol], max_poses: int
 ) -> list[Chem.Mol]:
     """
-    Ranks all candidate Chem.Mol conformations of a single substance across its
-    LigPrep protomers by the unweighted mean of fractional ranks across Physical
-    Energy, CNNscore, and CNNaffinity, retains the top `max_poses` conformations,
-    and tags each with `unidock_mode_rank = 1..M`.
+    Orders candidate Chem.Mol conformations of a single substance strictly by
+    physical docking energy (`UniDock_Vina` / `GlideScore`), retains the top
+    `max_poses` conformations, and tags each with `unidock_mode_rank = 1..M`.
     """
     n_mols = len(mols)
     if n_mols == 0:
@@ -226,9 +184,6 @@ def rank_and_trim_sdf_mols(
         return mols
 
     energies: list[float] = []
-    cnn_scores: list[float | None] = []
-    cnn_affs: list[float | None] = []
-
     for m in mols:
         e_val = parse_mol_float_property(
             m,
@@ -242,15 +197,8 @@ def rank_and_trim_sdf_mols(
             ),
         )
         energies.append(e_val if e_val is not None else float("inf"))
-        cnn_scores.append(parse_mol_float_property(m, ("CNNscore",)))
-        cnn_affs.append(parse_mol_float_property(m, ("CNNaffinity",)))
 
-    order = _compute_mean_percentile_order(
-        energies=energies,
-        cnn_scores=cnn_scores,
-        cnn_affs=cnn_affs,
-        mmgbsa_dgs=[None] * n_mols,
-    )
+    order = sorted(range(n_mols), key=lambda i: (energies[i], i))
     limit = max_poses if max_poses > 0 else n_mols
     selected: list[Chem.Mol] = []
     for rank_i, idx in enumerate(order[:limit], start=1):

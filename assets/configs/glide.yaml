@@ -1,3 +1,5 @@
+# ARCHITECTURAL NOTE: Uni-Dock is the primary default GPU docking engine of the platform.
+# Glide is strictly an optional secondary engine reserved for <1% of specialized cases.
 glide:
   enabled: false
   precision: "SP"                    # HTVS, SP, XP

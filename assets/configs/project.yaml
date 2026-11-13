@@ -11,12 +11,12 @@ preparation:
   minimize_rmsd: 0.3
   cap_termini: true
 
-rescore:
-  top_n: 1000                        # Number of top substances to rescore (positive integer or "all")
-  poses_per_substance: 3             # Number of top poses per substance/engine to rescore (positive integer, "best"=1, or "all")
-  ranking_metric: "ultimate_score"   # Metric: ultimate_score, unidock_vina, glide, cnn_affinity, cnn_score
+mmgbsa:
+  top_n: 1000                        # Number of top substances to evaluate in Prime MM-GBSA (positive integer or "all")
+  poses_per_substance: 3             # Number of top poses per substance/engine to evaluate (positive integer, "best"=1, or "all")
+  ranking_metric: "ultimate_score"   # Metric: ultimate_score, unidock_vina, glide
   batch_size: 25                     # Poses per distributed Prime MM-GBSA Slurm task
-  job_type: "ENERGY"                 # "ENERGY" (rigid receptor) or "REAL_MIN" (local pocket relaxation)
+  job_type: "REAL_MIN"               # "REAL_MIN" (local OPLS4 pocket relaxation for Uni-Dock) or "ENERGY" (rigid)
   resources:
     cpus: 1                          # Single-core per -NOJOBID Prime MM-GBSA task
     memory_gb: 4                     # RAM allocation per Prime MM-GBSA task in GB
