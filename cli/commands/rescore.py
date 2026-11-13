@@ -31,18 +31,20 @@ import pandas as pd
 from rich.console import Console
 from sqlalchemy.orm import Session
 from cli.views.tables import render_redocking_table, render_screening_tables
+from core.chem.ensemble import _compute_mean_percentile_order
 from core.config import build_nextflow_args, load_project_configs
 from core.config.schemas.docking import build_rescore_config_dict
 from core.db import (
     DockedPose,
     DockingRun,
     ReceptorFrame,
+    System,
     get_session,
     resolve_frame_structural_poses,
 )
 from core.runtime.executor import assert_permanent_path
 from core.runtime.orchestrator import execute_nextflow
-from workers.docking.summarize import calculate_consensus_score
+from workers.docking.summarize import export_ranking_tables
 
 console: Final[Console] = Console()
 
@@ -134,24 +136,59 @@ def _select_frame_poses_for_rescore(
     return selected_poses
 
 
+def _select_best_rescored_pose(dp_list: list[DockedPose]) -> DockedPose:
+    """
+    Selects the winning pose among the rescored modes (1..K) of a single substance
+    and engine using the canonical unweighted mean of percentile ranks across all
+    available metrics (Physical Energy, CNNscore, CNNaffinity, MM-GBSA dG Bind).
+    """
+    if len(dp_list) == 1:
+        return dp_list[0]
+    energies = [
+        float(p.glide_score)
+        if p.glide_score is not None
+        else (
+            float(p.vina_affinity)
+            if p.vina_affinity is not None
+            else float("inf")
+        )
+        for p in dp_list
+    ]
+    order = _compute_mean_percentile_order(
+        energies=energies,
+        cnn_scores=[p.cnn_score for p in dp_list],
+        cnn_affs=[p.cnn_affinity for p in dp_list],
+        mmgbsa_dgs=[p.mmgbsa_dg_bind for p in dp_list],
+    )
+    return dp_list[order[0]]
+
+
 def _recompute_and_render_docking_run(
     session: Session, cwd: Path, dock_run: DockingRun
 ) -> None:
     """
-    Recomputes the unified 3-axis percentile consensus ranking across the entire
-    `DockingRun` (incorporating `mmgbsa_dg_bind` alongside `glide_score`, `vina_affinity`,
-    `cnn_score`, and `cnn_affinity`), updates `DockedPose.consensus_score` in 3NF SQLite,
-    writes `reports/ranking.csv`, and renders the unified summary table via `cli.views.tables`.
+    Recomputes the unified percentile consensus ranking strictly over the substances
+    and poses that underwent Prime MM-GBSA rescoring, delegates all table exports
+    (`ranking.csv`, `docking_combined_raw.csv`, `cross_frame_matrix.csv`, `summary.json`)
+    to `workers.docking.summarize.export_ranking_tables`, updates `DockedPose.consensus_score`
+    in 3NF SQLite, and renders the summary table via `cli.views.tables`.
     """
-    all_dps = dock_run.docked_poses
-    frame_ids = sorted(list({dp.receptor_frame_id for dp in all_dps}))
+    rescored_dps = [
+        dp for dp in dock_run.docked_poses if dp.mmgbsa_dg_bind is not None
+    ]
+    if not rescored_dps:
+        raise RuntimeError(
+            f"FATAL: Zero DockedPose records in DockingRun '{dock_run.name}' have MM-GBSA scores!"
+        )
+
+    frame_ids = sorted(list({dp.receptor_frame_id for dp in rescored_dps}))
     receptors_plan: list[dict[str, str | list[str]]] = []
 
     by_pair: dict[tuple[str, str], dict[str, list[DockedPose]]] = {}
     for f_id in frame_ids:
         frame = session.query(ReceptorFrame).filter(ReceptorFrame.id == f_id).one()
         receptors_plan.append({"name": frame.name})
-        f_dps = [dp for dp in all_dps if dp.receptor_frame_id == f_id]
+        f_dps = [dp for dp in rescored_dps if dp.receptor_frame_id == f_id]
         for dp in f_dps:
             pair_key = (frame.name, dp.substance.name)
             if pair_key not in by_pair:
@@ -166,38 +203,8 @@ def _recompute_and_render_docking_run(
             g_list = eng_map["glide"] if "glide" in eng_map else []
             u_list = eng_map["unidock"] if "unidock" in eng_map else []
 
-            g_best = (
-                min(
-                    g_list,
-                    key=lambda p: (
-                        p.mmgbsa_dg_bind
-                        if p.mmgbsa_dg_bind is not None
-                        else float("inf"),
-                        p.insitu_rmsd
-                        if p.insitu_rmsd is not None
-                        else float("inf"),
-                        p.mode_index,
-                    ),
-                )
-                if g_list
-                else None
-            )
-            u_best = (
-                min(
-                    u_list,
-                    key=lambda p: (
-                        p.mmgbsa_dg_bind
-                        if p.mmgbsa_dg_bind is not None
-                        else float("inf"),
-                        p.insitu_rmsd
-                        if p.insitu_rmsd is not None
-                        else float("inf"),
-                        p.mode_index,
-                    ),
-                )
-                if u_list
-                else None
-            )
+            g_best = _select_best_rescored_pose(g_list) if g_list else None
+            u_best = _select_best_rescored_pose(u_list) if u_list else None
             summary_rows.append(
                 {
                     "frame": f_name,
@@ -226,42 +233,25 @@ def _recompute_and_render_docking_run(
         render_redocking_table(
             run_name=dock_run.name,
             summary_rows=summary_rows,
-            total_modes_saved=len(all_dps),
+            total_modes_saved=len(rescored_dps),
         )
         return
 
-    # Matrix Screening Mode: build full library table across all substances and frames
     raw_records: list[dict[str, float | int | str | None]] = []
+    glide_rmsd_map: dict[tuple[str, str], float] = {}
+    unidock_rmsd_map: dict[tuple[str, str], float] = {}
+
     for (f_name, s_name), eng_map in sorted(by_pair.items()):
         g_list = eng_map["glide"] if "glide" in eng_map else []
         u_list = eng_map["unidock"] if "unidock" in eng_map else []
 
-        g_best = (
-            min(
-                g_list,
-                key=lambda p: (
-                    p.mmgbsa_dg_bind
-                    if p.mmgbsa_dg_bind is not None
-                    else float("inf"),
-                    p.mode_index,
-                ),
-            )
-            if g_list
-            else None
-        )
-        u_best = (
-            min(
-                u_list,
-                key=lambda p: (
-                    p.mmgbsa_dg_bind
-                    if p.mmgbsa_dg_bind is not None
-                    else float("inf"),
-                    p.mode_index,
-                ),
-            )
-            if u_list
-            else None
-        )
+        g_best = _select_best_rescored_pose(g_list) if g_list else None
+        u_best = _select_best_rescored_pose(u_list) if u_list else None
+
+        if g_best is not None and g_best.insitu_rmsd is not None:
+            glide_rmsd_map[(f_name, s_name)] = float(g_best.insitu_rmsd)
+        if u_best is not None and u_best.insitu_rmsd is not None:
+            unidock_rmsd_map[(f_name, s_name)] = float(u_best.insitu_rmsd)
 
         best_mmgbsa: float | None = None
         for cand_p in (g_best, u_best):
@@ -271,15 +261,17 @@ def _recompute_and_render_docking_run(
 
         raw_records.append(
             {
-                "Frame": f_name,
-                "Receptor": f_name,
                 "Title": s_name,
+                "Receptor": f_name,
+                "Frame": f_name,
+                "Glide_Modes": len(g_list),
+                "UniDock_Modes": len(u_list),
                 "Glide_Best_Mode": g_best.mode_index if g_best else None,
+                "UniDock_Best_Mode": u_best.mode_index if u_best else None,
                 "GlideScore": g_best.glide_score if g_best else None,
                 "Glide_CNNscore": g_best.cnn_score if g_best else None,
                 "Glide_CNNaffinity": g_best.cnn_affinity if g_best else None,
                 "Glide_MMGBSA": g_best.mmgbsa_dg_bind if g_best else None,
-                "UniDock_Best_Mode": u_best.mode_index if u_best else None,
                 "UniDock_Vina": u_best.vina_affinity if u_best else None,
                 "UniDock_CNNscore": u_best.cnn_score if u_best else None,
                 "UniDock_CNNaffinity": u_best.cnn_affinity if u_best else None,
@@ -293,19 +285,21 @@ def _recompute_and_render_docking_run(
             }
         )
 
-    df = pd.DataFrame(raw_records)
-    df = calculate_consensus_score(df)
-    df_sorted = df.sort_values("Ultimate_Score", ascending=False).copy()
-    reports_dir = cwd / "reports"
-    reports_dir.mkdir(parents=True, exist_ok=True)
-    df_sorted.to_csv(reports_dir / "docking_combined_raw.csv", index=False)
+    native_ligand_name = ""
+    for s in session.query(System).all():
+        if s.pose and s.pose.origin == "crystal" and s.pose.substance:
+            native_ligand_name = s.pose.substance.name
+            break
 
-    df_dedup = df_sorted.drop_duplicates(subset=["Title"], keep="first").copy()
-    df_dedup.reset_index(drop=True, inplace=True)
-    df_dedup.index += 1
-    df_dedup.index.name = "Rank"
-    ranking_csv_path = reports_dir / "ranking.csv"
-    df_dedup.to_csv(ranking_csv_path)
+    reports_dir = cwd / "reports"
+    df_in = pd.DataFrame(raw_records)
+    df_sorted, _ = export_ranking_tables(
+        df=df_in,
+        out_dir=reports_dir,
+        native_ligand=native_ligand_name,
+        glide_rmsd_map=glide_rmsd_map,
+        unidock_rmsd_map=unidock_rmsd_map,
+    )
 
     ult_by_pair: dict[tuple[str, str], float] = {}
     for _, r_row in df_sorted.iterrows():
@@ -390,8 +384,8 @@ def _recompute_and_render_docking_run(
         run_name=dock_run.name,
         receptors_plan=receptors_plan,
         summary_rows=summary_rows_screen,
-        total_modes_saved=len(all_dps),
-        ranking_csv_path=ranking_csv_path,
+        total_modes_saved=len(rescored_dps),
+        ranking_csv_path=(reports_dir / "ranking.csv"),
     )
 
 
@@ -452,7 +446,7 @@ def run_rescore(
     specs_dir.mkdir(parents=True, exist_ok=True)
 
     tasks: list[dict[str, str]] = []
-    total_selected_poses = 0
+    expected_dp_ids: set[int] = set()
 
     for f_id in frame_ids:
         frame = session.query(ReceptorFrame).filter(ReceptorFrame.id == f_id).one()
@@ -501,6 +495,7 @@ def run_rescore(
                     "source_sdf": str(sdf_p),
                 }
             )
+            expected_dp_ids.add(int(dp.id))
 
         spec_payload = {
             "frame_name": frame.name,
@@ -519,9 +514,8 @@ def run_rescore(
                 "spec_json": str(spec_file.resolve()),
             }
         )
-        total_selected_poses += len(poses_spec_entries)
 
-    if not tasks:
+    if not tasks or not expected_dp_ids:
         session.close()
         raise ValueError(
             f"FATAL: Zero poses selected for rescoring in DockingRun '{dock_run.name}'!"
@@ -537,7 +531,7 @@ def run_rescore(
     (cwd / "rescore_receipt.tsv").unlink(missing_ok=True)
 
     console.print(
-        f"[bold cyan]Targeting DockingRun '{dock_run.name}': selected {total_selected_poses} pose(s) across {len(tasks)} frame(s) "
+        f"[bold cyan]Targeting DockingRun '{dock_run.name}': selected {len(expected_dp_ids)} pose(s) across {len(tasks)} frame(s) "
         f"(top_n={top_n_str}, poses_per_substance={pps_int}, metric={metric_str}, batch_size={batch_sz}, membrane={is_membrane}).[/bold cyan]"
     )
 
@@ -568,14 +562,23 @@ def run_rescore(
             f"FATAL: Execution receipt {receipt_file} was not generated by orchestrator!"
         )
 
-    updated_poses_count = 0
+    # Reset previous MM-GBSA scores on this DockingRun so only the current rescored subset is active
+    for dp in dock_run.docked_poses:
+        dp.mmgbsa_dg_bind = None
+        dp.lig_strain_energy = None
+    session.flush()
+
+    updated_dp_ids: set[int] = set()
     for raw_line in receipt_file.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line:
             continue
         parts = line.split("\t")
         if len(parts) < 2:
-            continue
+            session.close()
+            raise ValueError(
+                f"FATAL: Malformed line in {receipt_file}: '{line}'"
+            )
         csv_path = assert_permanent_path(parts[1], "Prime MM-GBSA Merged CSV")
         if not csv_path.exists() or csv_path.stat().st_size == 0:
             session.close()
@@ -585,39 +588,61 @@ def run_rescore(
 
         with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
             reader = csv.DictReader(f)
-            for row in reader:
+            for row_idx, row in enumerate(reader, start=1):
                 raw_t = (
                     row["title"]
                     if ("title" in row and row["title"])
                     else (row["Title"] if ("Title" in row and row["Title"]) else "")
                 )
                 if "__dpid_" not in raw_t:
-                    continue
+                    session.close()
+                    raise ValueError(
+                        f"FATAL: Missing '__dpid_<id>' tag in Prime CSV {csv_path} at row {row_idx}: title='{raw_t}'!"
+                    )
                 dpid_str = raw_t.rsplit("__dpid_", 1)[1].strip()
                 if not dpid_str.isdigit():
-                    continue
+                    session.close()
+                    raise ValueError(
+                        f"FATAL: Non-numeric DockedPose ID '{dpid_str}' in {csv_path} at row {row_idx}!"
+                    )
                 dp_id = int(dpid_str)
                 dp_obj = (
                     session.query(DockedPose).filter(DockedPose.id == dp_id).first()
                 )
                 if not dp_obj:
-                    continue
+                    session.close()
+                    raise KeyError(
+                        f"FATAL: DockedPose ID {dp_id} from {csv_path} not found in 3NF database!"
+                    )
 
                 dg_val = _parse_prime_row_float(
                     row, ("r_psp_MMGBSA_dG_Bind", "MMGBSA dG Bind")
                 )
+                if dg_val is None or not math.isfinite(dg_val):
+                    session.close()
+                    raise RuntimeError(
+                        f"FATAL: Prime MM-GBSA failed to compute valid dG_Bind for DockedPose #{dp_id} "
+                        f"('{raw_t}') in {csv_path}! Execution halted by Fail-Fast law."
+                    )
                 strain_val = _parse_prime_row_float(
                     row, ("r_psp_Lig_Strain_Energy", "Lig Strain Energy")
                 )
-                if dg_val is not None:
-                    dp_obj.mmgbsa_dg_bind = round(dg_val, 3)
-                    updated_poses_count += 1
-                if strain_val is not None:
+                dp_obj.mmgbsa_dg_bind = round(dg_val, 3)
+                if strain_val is not None and math.isfinite(strain_val):
                     dp_obj.lig_strain_energy = round(strain_val, 3)
+                updated_dp_ids.add(dp_id)
+
+    missing_dp_ids = sorted(list(expected_dp_ids - updated_dp_ids))
+    if missing_dp_ids:
+        session.close()
+        raise RuntimeError(
+            f"FATAL: {len(missing_dp_ids)} selected pose(s) are missing from Prime MM-GBSA output CSVs: "
+            f"DockedPose IDs {missing_dp_ids[:20]}! Execution halted by Fail-Fast law."
+        )
 
     session.commit()
     console.print(
-        f"\n[bold green]✓ Prime MM-GBSA rescoring completed! Updated {updated_poses_count} DockedPose record(s) in 3NF SQLite database.[/bold green]"
+        f"\n[bold green]✓ Prime MM-GBSA rescoring completed! Updated {len(updated_dp_ids)}/{len(expected_dp_ids)} DockedPose record(s) in 3NF SQLite database.[/bold green]"
     )
     _recompute_and_render_docking_run(session, cwd, dock_run)
     session.close()

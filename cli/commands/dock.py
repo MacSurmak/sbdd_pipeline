@@ -12,7 +12,7 @@ from rdkit import Chem
 from rich.console import Console
 from sqlalchemy.orm import Session
 from cli.views.tables import render_redocking_table, render_screening_tables
-from core.chem.formats.sdf import parse_mol_float_property
+from core.chem.formats.sdf import extract_mol_title, parse_mol_float_property
 from core.chem.isomorphism import (
     compute_pairwise_symmetry_rmsd_matrix,
     compute_symmetry_rmsd,
@@ -370,7 +370,7 @@ def _ingest_matrix_screening_results(
     session.flush()
 
     summary_rows: list[dict[str, float | int | str | None]] = []
-    dp_objects: list[DockedPose] = []
+    pair_metrics_map: dict[tuple[str, str], tuple[float | None, float | None]] = {}
 
     with open(source_csv, "r", encoding="utf-8") as cf:
         for row in csv.DictReader(cf):
@@ -397,9 +397,6 @@ def _ingest_matrix_screening_results(
                     f"FATAL: ReceptorFrame '{frame_name}' in {source_csv} was not declared in docking plan!"
                 )
 
-            sub_id = substance_id_by_title[m_title]
-            f_id = frame_id_by_name[frame_name]
-
             g_score = _parse_csv_float(row, "GlideScore")
             g_cnn_sc = _parse_csv_float(row, "Glide_CNNscore")
             g_cnn_aff = _parse_csv_float(row, "Glide_CNNaffinity")
@@ -424,51 +421,9 @@ def _ingest_matrix_screening_results(
             )
             u_mode_idx = int(u_best_m) if u_best_m is not None else 1
 
-            c_size_f = _parse_csv_float(row, "Cluster_Size")
-            n_clust_f = _parse_csv_float(row, "Num_Clusters")
-            c_size = int(c_size_f) if c_size_f is not None else 1
-            n_clust = int(n_clust_f) if n_clust_f is not None else 1
-
             pair_rmsd = _parse_csv_float(row, "Pose_RMSD")
             ult_score = _parse_csv_float(row, "Ultimate_Score")
-
-            if g_score is not None and (frame_name, "glide") in receipt_map:
-                dp_objects.append(
-                    DockedPose(
-                        docking_run_id=dock_run.id,
-                        receptor_frame_id=f_id,
-                        substance_id=sub_id,
-                        substance_state_id=None,
-                        engine="glide",
-                        mode_index=g_mode_idx,
-                        glide_score=g_score,
-                        vina_affinity=None,
-                        cnn_score=g_cnn_sc,
-                        cnn_affinity=g_cnn_aff,
-                        cross_engine_rmsd=pair_rmsd,
-                        consensus_score=ult_score,
-                        path_sdf=receipt_map[(frame_name, "glide")],
-                    )
-                )
-
-            if u_vina is not None and (frame_name, "unidock") in receipt_map:
-                dp_objects.append(
-                    DockedPose(
-                        docking_run_id=dock_run.id,
-                        receptor_frame_id=f_id,
-                        substance_id=sub_id,
-                        substance_state_id=None,
-                        engine="unidock",
-                        mode_index=u_mode_idx,
-                        glide_score=None,
-                        vina_affinity=u_vina,
-                        cnn_score=u_cnn_sc,
-                        cnn_affinity=u_cnn_aff,
-                        cross_engine_rmsd=pair_rmsd,
-                        consensus_score=ult_score,
-                        path_sdf=receipt_map[(frame_name, "unidock")],
-                    )
-                )
+            pair_metrics_map[(frame_name, m_title)] = (pair_rmsd, ult_score)
 
             summary_rows.append(
                 {
@@ -478,8 +433,6 @@ def _ingest_matrix_screening_results(
                     "n_unidock": n_unidock,
                     "g_mode": g_mode_idx,
                     "u_mode": u_mode_idx,
-                    "c_size": c_size,
-                    "n_clust": n_clust,
                     "g_score": g_score,
                     "g_cnn_aff": g_cnn_aff,
                     "g_cnn_sc": g_cnn_sc,
@@ -489,6 +442,137 @@ def _ingest_matrix_screening_results(
                     "pair_rmsd": pair_rmsd,
                     "ult_score": ult_score,
                 }
+            )
+
+    dp_objects: list[DockedPose] = []
+    for (frame_name, eng), sdf_path_str in sorted(receipt_map.items()):
+        if frame_name not in frame_id_by_name:
+            session.close()
+            raise KeyError(
+                f"FATAL: Frame '{frame_name}' in receipt not found in docking plan!"
+            )
+        f_id = frame_id_by_name[frame_name]
+        sdf_file = Path(sdf_path_str)
+        frame_dir = sdf_file.parent
+
+        glide_csv_scores: dict[str, list[float]] = {}
+        glide_csv = frame_dir / f"{frame_name}_dock.csv"
+        if eng == "glide" and glide_csv.exists() and glide_csv.stat().st_size > 0:
+            with open(glide_csv, "r", encoding="utf-8", errors="ignore") as gcf:
+                for grow in csv.DictReader(gcf):
+                    t_raw = (
+                        grow["title"]
+                        if ("title" in grow and grow["title"] is not None)
+                        else (
+                            grow["Title"]
+                            if ("Title" in grow and grow["Title"] is not None)
+                            else (
+                                grow["s_m_title"]
+                                if (
+                                    "s_m_title" in grow
+                                    and grow["s_m_title"] is not None
+                                )
+                                else ""
+                            )
+                        )
+                    )
+                    t_str = t_raw.strip()
+                    sc_raw = (
+                        grow["r_i_docking_score"]
+                        if (
+                            "r_i_docking_score" in grow
+                            and grow["r_i_docking_score"] is not None
+                        )
+                        else (
+                            grow["docking_score"]
+                            if (
+                                "docking_score" in grow
+                                and grow["docking_score"] is not None
+                            )
+                            else (
+                                grow["r_i_glide_gscore"]
+                                if (
+                                    "r_i_glide_gscore" in grow
+                                    and grow["r_i_glide_gscore"] is not None
+                                )
+                                else ""
+                            )
+                        )
+                    )
+                    if t_str and sc_raw:
+                        if t_str not in glide_csv_scores:
+                            glide_csv_scores[t_str] = []
+                        glide_csv_scores[t_str].append(float(sc_raw))
+
+        mode_counters: dict[str, int] = {}
+        suppl = Chem.SDMolSupplier(str(sdf_file), removeHs=False, sanitize=False)
+        for rec_idx, mol in enumerate(suppl, start=1):
+            if mol is None:
+                session.close()
+                raise ValueError(
+                    f"FATAL: Corrupted molecule record at index {rec_idx} in {sdf_file}!"
+                )
+            m_title = extract_mol_title(mol)
+            if not m_title:
+                session.close()
+                raise ValueError(
+                    f"FATAL: Unnamed molecule record at index {rec_idx} in {sdf_file}!"
+                )
+            if m_title not in substance_id_by_title:
+                session.close()
+                raise KeyError(
+                    f"FATAL: Substance '{m_title}' in {sdf_file} was not declared in docking plan!"
+                )
+
+            sub_id = substance_id_by_title[m_title]
+            m_idx = (mode_counters[m_title] + 1) if m_title in mode_counters else 1
+            mode_counters[m_title] = m_idx
+
+            g_sc: float | None = None
+            v_sc: float | None = None
+            if eng == "glide":
+                g_sc = parse_mol_float_property(
+                    mol,
+                    (
+                        "r_i_docking_score",
+                        "docking_score",
+                        "r_i_glide_gscore",
+                        "gscore",
+                    ),
+                )
+                if g_sc is None and m_title in glide_csv_scores:
+                    sc_list = glide_csv_scores[m_title]
+                    if m_idx <= len(sc_list):
+                        g_sc = sc_list[m_idx - 1]
+            else:
+                v_sc = parse_mol_float_property(
+                    mol, ("unidock_vina_score", "minimizedAffinity", "affinity")
+                )
+
+            c_sc = parse_mol_float_property(mol, ("CNNscore",))
+            c_aff = parse_mol_float_property(mol, ("CNNaffinity",))
+            p_rmsd, u_score = (
+                pair_metrics_map[(frame_name, m_title)]
+                if (frame_name, m_title) in pair_metrics_map
+                else (None, None)
+            )
+
+            dp_objects.append(
+                DockedPose(
+                    docking_run_id=dock_run.id,
+                    receptor_frame_id=f_id,
+                    substance_id=sub_id,
+                    substance_state_id=None,
+                    engine=eng,
+                    mode_index=m_idx,
+                    glide_score=g_sc,
+                    vina_affinity=v_sc,
+                    cnn_score=c_sc,
+                    cnn_affinity=c_aff,
+                    cross_engine_rmsd=p_rmsd,
+                    consensus_score=u_score,
+                    path_sdf=sdf_path_str,
+                )
             )
 
     session.bulk_save_objects(dp_objects)
