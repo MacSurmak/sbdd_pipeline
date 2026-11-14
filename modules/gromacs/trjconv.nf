@@ -10,9 +10,6 @@ process TRJCONV {
     tuple val(meta), path(xtc_inputs, stageAs: 'inputs/*'), path(tpr), path(dry_top)
     val(pbc_center)
     val(pbc_extract)
-    val(water_names)
-    val(ion_names)
-    val(lipid_names)
 
     output:
     tuple val(meta), path("trajectory_clean.xtc"), path("complex_ref.pdb"), path("complex_clean.ndx"), emit: clean_traj
@@ -30,10 +27,7 @@ process TRJCONV {
         --out_pdb complex_ref.pdb \\
         --out_ndx complex_clean.ndx \\
         ${lig_arg} \\
-        ${dry_arg} \\
-        --water_names "${water_names}" \\
-        --ion_names "${ion_names}" \\
-        --lipid_names "${lipid_names}"
+        ${dry_arg}
     """
 }
 

@@ -92,7 +92,6 @@ def main() -> None:
     parser.add_argument("--cofactor_sdfs", nargs="*", default=[])
     parser.add_argument("--cofactor_resnames", nargs="*", default=[])
     parser.add_argument("--ss_cutoff", type=float, required=True)
-    parser.add_argument("--water_names", required=True)
     parser.add_argument("--out_pdb", required=True, help="Output complex PDB")
     parser.add_argument("--out_pdbqt", default=None, help="Optional receptor PDBQT")
     args = parser.parse_args()
@@ -128,7 +127,7 @@ def main() -> None:
             output_pdb=clean_rec_path,
             bonds_out=None,
             ss_cutoff=float(args.ss_cutoff),
-            water_names=str(args.water_names),
+            strip_water=True,
         )
         rec_lines = clean_rec_path.read_text(errors="ignore").splitlines()
     finally:

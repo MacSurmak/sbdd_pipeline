@@ -14,9 +14,13 @@ ARCHITECTURAL ROLE:
 
 import argparse
 from pathlib import Path
+import parmed as pmd
 from core.chem.constants import WATER_MOLARITY, deduce_atom_element
 from core.runtime.executor import run_isolated_cmd
-from workers.amber.pdb_standardizer import standardize_pdb_for_amber
+from workers.amber.pdb_standardizer import (
+    _is_water_residue,
+    standardize_pdb_for_amber,
+)
 
 
 def parse_mol2_resname(mol2_file: Path) -> str:
@@ -89,6 +93,12 @@ def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
     return "addAtomTypes {\n" + "\n".join(entries) + "\n}\n"
 
 
+def _count_water_residues_in_pdb(pdb_path: Path) -> int:
+    """Counts water molecules topologically via ParmEd without hardcoded residue name lists."""
+    struct = pmd.load_file(str(pdb_path))
+    return sum(1 for r in struct.residues if _is_water_residue(r))
+
+
 def cmd_tleap_dry(args: argparse.Namespace) -> None:
     """Generates pristine, un-solvated AMBER topology of the complex strictly for MM-PBSA."""
     standardize_pdb_for_amber(
@@ -96,7 +106,7 @@ def cmd_tleap_dry(args: argparse.Namespace) -> None:
         output_pdb=Path("complex_clean.pdb"),
         bonds_out=Path("apply_bonds.in"),
         ss_cutoff=float(args.ss_cutoff),
-        water_names=str(args.water_names),
+        strip_water=True,
     )
 
     atom_types_block = build_tleap_atom_types_block(args.mol2s)
@@ -132,13 +142,12 @@ def cmd_tleap_dry(args: argparse.Namespace) -> None:
 
 
 def cmd_tleap(args: argparse.Namespace) -> None:
-    effective_water_strip = "" if args.membrane else str(args.water_names)
     standardize_pdb_for_amber(
         input_pdb=Path(args.complex_pdb).resolve(),
         output_pdb=Path("complex_clean.pdb"),
         bonds_out=Path("apply_bonds.in"),
         ss_cutoff=float(args.ss_cutoff),
-        water_names=effective_water_strip,
+        strip_water=(not bool(args.membrane)),
     )
 
     box = args.water_box
@@ -185,21 +194,10 @@ def cmd_tleap(args: argparse.Namespace) -> None:
     salt_pairs = 0
     salt_conc = float(args.salt_conc) if args.salt_conc is not None else 0.0
     if not args.membrane and salt_conc > 0.0 and Path("complex_solv.pdb").exists():
-        water_residues = {
-            w.strip().upper() for w in args.water_names.split(",") if w.strip()
-        }
-        wat_count = 0
-        current_res_key = None
-        for line in Path("complex_solv.pdb").read_text(errors="ignore").splitlines():
-            if line.startswith(("ATOM", "HETATM")):
-                r_name = line[17:20].strip().upper()
-                r_seq = line[21:26]
-                if r_name in water_residues and r_seq != current_res_key:
-                    current_res_key = r_seq
-                    wat_count += 1
+        wat_count = _count_water_residues_in_pdb(Path("complex_solv.pdb"))
         if wat_count == 0:
             raise ValueError(
-                "FATAL: Solvation failed! Real water count in complex_solv.pdb is zero."
+                "FATAL: Solvation failed! Topological water count in complex_solv.pdb is zero."
             )
         salt_pairs = int(round(wat_count * (salt_conc / WATER_MOLARITY)))
 
@@ -253,7 +251,6 @@ def main() -> None:
     p_tleap.add_argument("--box_type", required=True)
     p_tleap.add_argument("--box_padding", required=True)
     p_tleap.add_argument("--ss_cutoff", required=True)
-    p_tleap.add_argument("--water_names", required=True)
     p_tleap.add_argument("--salt_conc", required=True)
     p_tleap.add_argument("--protein_ff", required=True)
     p_tleap.add_argument("--gaff_ff", required=True)
@@ -266,7 +263,6 @@ def main() -> None:
     p_dry.add_argument("--complex_pdb", required=True)
     p_dry.add_argument("--water_leaprc", required=True)
     p_dry.add_argument("--ss_cutoff", required=True)
-    p_dry.add_argument("--water_names", required=True)
     p_dry.add_argument("--protein_ff", required=True)
     p_dry.add_argument("--gaff_ff", required=True)
     p_dry.add_argument("--lipid_ff", required=True)

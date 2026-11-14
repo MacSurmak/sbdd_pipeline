@@ -35,10 +35,7 @@ workflow ANALYZE_WF {
         TRJCONV(
             ch_clean_in,
             cfg.pbc_center,
-            cfg.pbc_extract,
-            cfg.water_names,
-            cfg.ion_names,
-            cfg.lipid_names
+            cfg.pbc_extract
         )
 
         TRJCONV.out.clean_traj.map { meta, clean_xtc, ref_pdb, clean_ndx ->

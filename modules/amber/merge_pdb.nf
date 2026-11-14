@@ -9,7 +9,6 @@ process MERGE_PDB {
     input:
     tuple val(meta), path(rec_pdb), path(lig_sdf), path(ion_sdfs), path(cofactor_sdfs)
     val(ss_cutoff)
-    val(water_names)
 
     output:
     tuple val(meta), path("complex_dry.pdb"), emit: complex_pdb
@@ -24,7 +23,6 @@ process MERGE_PDB {
     python3 ${projectDir}/workers/amber/complex_assembler.py \\
         --rec_pdb ${rec_pdb} \\
         --ss_cutoff ${ss_cutoff} \\
-        --water_names "${water_names}" \\
         --out_pdb complex_dry.pdb \\
         ${lig_arg} \\
         ${ion_sdfs_arg} \\

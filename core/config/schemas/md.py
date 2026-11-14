@@ -146,16 +146,6 @@ def build_md_setup_config_dict(config: ConfigDict) -> ConfigDict:
     prod_cfg = require_section(md_cfg, "production", "md.yaml")
 
     is_mem = bool(mem_cfg["enabled"])
-    water_list = (
-        [str(x) for x in sys_build["water_names"]]
-        if isinstance(sys_build["water_names"], list)
-        else []
-    )
-    ion_list = (
-        [str(x) for x in sys_build["ion_names"]]
-        if isinstance(sys_build["ion_names"], list)
-        else []
-    )
     rf_list = (
         [str(x) for x in sys_build["restraint_forces"]]
         if isinstance(sys_build["restraint_forces"], list)
@@ -178,10 +168,7 @@ def build_md_setup_config_dict(config: ConfigDict) -> ConfigDict:
         "salt_conc": float(str(sys_build["salt_conc"])),
         "hmr": bool(sys_build["hmr"]),
         "hmr_mass": float(str(sys_build["hmr_mass"])),
-        "water_names": ",".join(water_list),
-        "ion_names": ",".join(ion_list),
         "membrane": is_mem,
-        "lipid_names": "",
         "upper_lipids": "",
         "upper_ratio": "",
         "lower_lipids": "",
@@ -206,12 +193,6 @@ def build_md_setup_config_dict(config: ConfigDict) -> ConfigDict:
         lower = require_section(lipids, "lower_leaflet", "membrane.yaml")
         pad_cfg = require_section(mem_cfg, "padding", "membrane.yaml")
         pack_cfg = require_section(mem_cfg, "packing", "membrane.yaml")
-        lipid_list = (
-            [str(x) for x in mem_cfg["lipid_names"]]
-            if isinstance(mem_cfg["lipid_names"], list)
-            else []
-        )
-        plan_cfg["lipid_names"] = ",".join(lipid_list)
         plan_cfg["upper_lipids"] = str(upper["composition"])
         plan_cfg["upper_ratio"] = str(upper["ratio"])
         plan_cfg["lower_lipids"] = str(lower["composition"])
@@ -257,27 +238,6 @@ def build_md_setup_args(config: ConfigDict) -> list[str]:
             "FATAL: 'md_simulation.system_build.hmr_mass' must be > 1.008 Da!"
         )
     args.extend(["--hmr", "true" if bool(sys_build["hmr"]) else "false"])
-
-    if (
-        "water_names" not in sys_build
-        or not isinstance(sys_build["water_names"], list)
-        or not sys_build["water_names"]
-    ):
-        raise ValueError(
-            "FATAL: 'md_simulation.system_build.water_names' must be a non-empty list in md.yaml!"
-        )
-    if (
-        "ion_names" not in sys_build
-        or not isinstance(sys_build["ion_names"], list)
-        or not sys_build["ion_names"]
-    ):
-        raise ValueError(
-            "FATAL: 'md_simulation.system_build.ion_names' must be a non-empty list in md.yaml!"
-        )
-    args.extend(
-        ["--water_names", ",".join(str(x) for x in sys_build["water_names"])]
-    )
-    args.extend(["--ion_names", ",".join(str(x) for x in sys_build["ion_names"])])
 
     mem_cfg = require_section(config, "membrane", "membrane.yaml")
     if "enabled" not in mem_cfg or mem_cfg["enabled"] is None:
@@ -340,21 +300,8 @@ def build_md_setup_args(config: ConfigDict) -> list[str]:
                 str(nloop_all_val),
             ]
         )
-
-        if (
-            "lipid_names" not in mem_cfg
-            or not isinstance(mem_cfg["lipid_names"], list)
-            or not mem_cfg["lipid_names"]
-        ):
-            raise ValueError(
-                "FATAL: 'membrane.lipid_names' must be a non-empty list in membrane.yaml!"
-            )
-        args.extend(
-            ["--lipid_names", ",".join(str(x) for x in mem_cfg["lipid_names"])]
-        )
     else:
         args.extend(["--membrane", "false"])
-        args.extend(["--lipid_names", ""])
 
     declash = require_section(md_cfg, "declash", "md.yaml")
     for yaml_k, nf_k in (

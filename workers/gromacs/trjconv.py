@@ -42,10 +42,7 @@ def main() -> None:
     parser.add_argument("--out_pdb", required=True)
     parser.add_argument("--out_ndx", default="")
     parser.add_argument("--ligand", default="")
-    parser.add_argument("--dry_top", default="")
-    parser.add_argument("--water_names", required=True)
-    parser.add_argument("--ion_names", required=True)
-    parser.add_argument("--lipid_names", required=True)
+    parser.add_argument("--dry_top", required=True)
     args = parser.parse_args()
 
     gmx_bin = resolve_container_binary("gmx", "/opt/containers/bin/gmx")
@@ -63,17 +60,14 @@ def main() -> None:
         [gmx_bin, "make_ndx", "-f", str(args.tpr), "-o", "index.ndx"],
         input_str="q\n",
     )
-    dry_top_raw = str(args.dry_top).strip() if args.dry_top else ""
-    dry_top_p = (
-        Path(dry_top_raw).resolve()
-        if (dry_top_raw and dry_top_raw != "NO_DRY_TOP")
-        else None
-    )
+    dry_top_raw = str(args.dry_top).strip()
+    if not dry_top_raw or dry_top_raw == "NO_DRY_TOP":
+        raise ValueError(
+            "FATAL: --dry_top (complex_dry.prmtop) is required for topological [ COMPLEX ] extraction!"
+        )
+    dry_top_p = Path(dry_top_raw).resolve()
     ensure_complex_ndx_group(
         ndx_path=Path("index.ndx"),
-        water_names=str(args.water_names),
-        ion_names=str(args.ion_names),
-        lipid_names=str(args.lipid_names),
         dry_top_path=dry_top_p,
     )
     _run_gmx(

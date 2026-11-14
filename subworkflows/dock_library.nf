@@ -74,7 +74,7 @@ workflow DOCK_LIBRARY {
         .join(ch_cof_sdfs, by: 0)
         .join(ch_cof_maes, by: 0)
 
-    ASSEMBLE_DOCKING_RECEPTOR(ch_assemble_in, cfg.ss_cutoff, cfg.water_names)
+    ASSEMBLE_DOCKING_RECEPTOR(ch_assemble_in, cfg.ss_cutoff)
 
     ch_assembled_pdb   = ASSEMBLE_DOCKING_RECEPTOR.out.assembled_receptors.map { meta, pdb, mae, pdbqt -> [meta, pdb] }
     ch_assembled_mae   = ASSEMBLE_DOCKING_RECEPTOR.out.assembled_receptors.map { meta, pdb, mae, pdbqt -> [meta, mae] }

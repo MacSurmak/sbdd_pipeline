@@ -241,9 +241,7 @@ def validate_clustering_config(config: ConfigDict) -> ConfigDict:
 def build_clean_config_dict(config: ConfigDict) -> ConfigDict:
     """Validates and builds the embedded `config` dictionary for `clean_plan.json`."""
     md_cfg = require_section(config, "md_simulation", "md.yaml")
-    sys_build = require_section(md_cfg, "system_build", "md.yaml")
     prod = require_section(md_cfg, "production", "md.yaml")
-    mem_cfg = require_section(config, "membrane", "membrane.yaml")
 
     for pbc_k in ("pbc_center", "pbc_extract"):
         if pbc_k not in md_cfg or not md_cfg[pbc_k]:
@@ -252,40 +250,11 @@ def build_clean_config_dict(config: ConfigDict) -> ConfigDict:
         raise ValueError(
             "FATAL: 'md_simulation.production.chunk_size_ns' is required in md.yaml!"
         )
-    if (
-        "water_names" not in sys_build
-        or not isinstance(sys_build["water_names"], list)
-        or not sys_build["water_names"]
-    ):
-        raise ValueError(
-            "FATAL: 'md_simulation.system_build.water_names' must be a non-empty list in md.yaml!"
-        )
-    if (
-        "ion_names" not in sys_build
-        or not isinstance(sys_build["ion_names"], list)
-        or not sys_build["ion_names"]
-    ):
-        raise ValueError(
-            "FATAL: 'md_simulation.system_build.ion_names' must be a non-empty list in md.yaml!"
-        )
 
-    lipid_list = (
-        [str(x) for x in mem_cfg["lipid_names"]]
-        if (
-            "enabled" in mem_cfg
-            and bool(mem_cfg["enabled"])
-            and "lipid_names" in mem_cfg
-            and isinstance(mem_cfg["lipid_names"], list)
-        )
-        else []
-    )
     return {
         "pbc_center": str(md_cfg["pbc_center"]),
         "pbc_extract": str(md_cfg["pbc_extract"]),
         "chunk_size_ns": float(str(prod["chunk_size_ns"])),
-        "water_names": ",".join(str(x) for x in sys_build["water_names"]),
-        "ion_names": ",".join(str(x) for x in sys_build["ion_names"]),
-        "lipid_names": ",".join(lipid_list),
     }
 
 

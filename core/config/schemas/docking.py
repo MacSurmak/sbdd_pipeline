@@ -38,14 +38,6 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
         raise ValueError(
             "FATAL: 'md_simulation.system_build.ss_cutoff' is required in md.yaml!"
         )
-    if (
-        "water_names" not in sys_build
-        or not isinstance(sys_build["water_names"], list)
-        or not sys_build["water_names"]
-    ):
-        raise ValueError(
-            "FATAL: 'md_simulation.system_build.water_names' must be a non-empty list in md.yaml!"
-        )
 
     if "enabled" not in glide_cfg or glide_cfg["enabled"] is None:
         raise ValueError("FATAL: 'glide.enabled' boolean is required in glide.yaml!")
@@ -119,7 +111,6 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
         else "score_only",
         "cnn_model": cnn_raw if cnn_raw else "default",
         "ss_cutoff": float(str(sys_build["ss_cutoff"])),
-        "water_names": ",".join(str(x) for x in sys_build["water_names"]),
     }
 
 

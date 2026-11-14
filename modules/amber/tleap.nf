@@ -14,7 +14,6 @@ process TLEAP {
     val(is_membrane)
     val(box_padding)
     val(ss_cutoff)
-    val(water_names)
     val(salt_conc)
     val(protein_ff)
     val(gaff_ff)
@@ -36,7 +35,6 @@ process TLEAP {
         --box_type ${box_type} \\
         --box_padding ${box_padding} \\
         --ss_cutoff ${ss_cutoff} \\
-        --water_names "${water_names}" \\
         --salt_conc ${salt_conc} \\
         --protein_ff ${protein_ff} \\
         --gaff_ff ${gaff_ff} \\
@@ -54,7 +52,6 @@ process TLEAP_DRY {
     tuple val(meta), path(complex_dry_pdb), path(mol2s), path(frcmods)
     val(water_leaprc)
     val(ss_cutoff)
-    val(water_names)
     val(protein_ff)
     val(gaff_ff)
     val(lipid_ff)
@@ -70,7 +67,6 @@ process TLEAP_DRY {
         --complex_pdb ${complex_dry_pdb} \\
         --water_leaprc ${water_leaprc} \\
         --ss_cutoff ${ss_cutoff} \\
-        --water_names "${water_names}" \\
         --protein_ff ${protein_ff} \\
         --gaff_ff ${gaff_ff} \\
         --lipid_ff ${lipid_ff} \\

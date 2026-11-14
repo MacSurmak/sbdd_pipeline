@@ -12,14 +12,29 @@ ARCHITECTURAL ROLE:
 """
 
 import argparse
+from dataclasses import dataclass
 import logging
 from pathlib import Path
 from typing import Dict, List, Set, TextIO
 import MDAnalysis as mda
 import parmed as pmd
+from core.chem.constants import STANDARD_BACKBONE_NAMES
 from core.runtime.executor import resolve_container_binary, run_isolated_cmd
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+
+@dataclass(frozen=True)
+class MolTypeTopology:
+    """Topological profile of a GROMACS [ moleculetype ] parsed directly from [ atoms ]."""
+
+    name: str
+    n_atoms: int
+    n_residues: int
+    heavy_atom_nrs: list[str]
+    backbone_atom_nrs: list[str]
+    is_water: bool
+    is_monoatomic_ion: bool
 
 
 def parse_ndx(ndx_path: Path) -> Dict[str, List[int]]:
@@ -58,49 +73,124 @@ def count_dry_top_atoms(dry_top_path: Path) -> int:
     return len(struct.atoms)
 
 
+def _parse_topol_moleculetypes_and_counts(
+    top_file: Path,
+) -> tuple[dict[str, MolTypeTopology], list[tuple[str, int]]]:
+    """
+    Parses `[ moleculetype ]`, `[ atoms ]`, and `[ molecules ]` sections of `topol.top`
+    to classify every molecule species by its atomic masses and residue structure without
+    any hardcoded residue/lipid/water/ion name lists.
+    """
+    lines = top_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+    section = ""
+    current_mol: str | None = None
+
+    raw_atoms: dict[str, list[tuple[str, int, str, float]]] = {}
+    mol_counts: list[tuple[str, int]] = []
+
+    for raw_line in lines:
+        stripped = raw_line.split(";", 1)[0].strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip().lower()
+            if section == "moleculetype":
+                current_mol = "EXPECT_NAME"
+            continue
+
+        if section == "moleculetype" and current_mol == "EXPECT_NAME":
+            current_mol = stripped.split()[0]
+            raw_atoms[current_mol] = []
+        elif (
+            section == "atoms"
+            and current_mol
+            and current_mol != "EXPECT_NAME"
+        ):
+            parts = stripped.split()
+            if len(parts) >= 8:
+                atom_nr = parts[0]
+                res_nr = int(parts[2])
+                atom_name = parts[4].strip().upper()
+                mass = float(parts[7])
+                raw_atoms[current_mol].append(
+                    (atom_nr, res_nr, atom_name, mass)
+                )
+        elif section == "molecules":
+            parts = stripped.split()
+            if len(parts) >= 2:
+                mol_counts.append((parts[0], int(float(parts[1]))))
+
+    mol_profiles: dict[str, MolTypeTopology] = {}
+    for m_name, atom_list in raw_atoms.items():
+        n_atoms = len(atom_list)
+        res_numbers = {r_nr for _, r_nr, _, _ in atom_list}
+        heavy_nrs: list[str] = []
+        bb_nrs: list[str] = []
+        heavy_masses: list[float] = []
+        h_count = 0
+        real_count = 0
+
+        for a_nr, _, a_name, mass in atom_list:
+            if mass < 0.5 or a_name.startswith(("EP", "LP", "MW")):
+                continue
+            real_count += 1
+            if mass > 4.5:
+                heavy_nrs.append(a_nr)
+                heavy_masses.append(mass)
+                if a_name in STANDARD_BACKBONE_NAMES:
+                    bb_nrs.append(a_nr)
+            else:
+                h_count += 1
+
+        is_water = (
+            len(heavy_masses) == 1
+            and 9.5 <= heavy_masses[0] <= 18.0
+            and h_count == 2
+        )
+        is_ion = real_count == 1
+        mol_profiles[m_name] = MolTypeTopology(
+            name=m_name,
+            n_atoms=n_atoms,
+            n_residues=len(res_numbers),
+            heavy_atom_nrs=heavy_nrs,
+            backbone_atom_nrs=bb_nrs,
+            is_water=is_water,
+            is_monoatomic_ion=is_ion,
+        )
+
+    return mol_profiles, mol_counts
+
+
 def ensure_complex_ndx_group(
     ndx_path: Path,
-    water_names: str,
-    ion_names: str,
-    lipid_names: str,
     dry_top_path: Path | None,
 ) -> None:
     """
-    Builds `[ COMPLEX ]` containing Protein + Ligands + all structural Cofactors/Ions.
-    When `dry_top_path` is provided, guarantees exact atom-count parity with `complex_dry.prmtop`.
+    Builds `[ COMPLEX ]` containing Protein + Ligands + all structural Cofactors/Ions
+    by taking the exact atom count $N_{\text{dry}}$ from `complex_dry.prmtop` / `dry_top`.
     """
     if not ndx_path.exists():
         raise FileNotFoundError(f"FATAL: index.ndx not found at {ndx_path}")
+    if dry_top_path is None:
+        raise ValueError(
+            "FATAL: dry_top_path (complex_dry.prmtop / dry_top) is required for topological [ COMPLEX ] construction!"
+        )
 
     groups = parse_ndx(ndx_path)
     if "System" not in groups:
         raise KeyError("Group [ System ] not found in index.ndx")
 
-    if dry_top_path is not None:
-        n_dry = count_dry_top_atoms(dry_top_path)
-        system_atoms_sorted = sorted(groups["System"])
-        if len(system_atoms_sorted) < n_dry:
-            raise ValueError(
-                f"FATAL: System atom count ({len(system_atoms_sorted)}) is smaller than dry topology ({n_dry})!"
-            )
-        complex_atoms = system_atoms_sorted[:n_dry]
-    else:
-        w_set = {x.strip() for x in water_names.split(",") if x.strip()}
-        i_set = {x.strip() for x in ion_names.split(",") if x.strip()}
-        l_set = {x.strip() for x in lipid_names.split(",") if x.strip()}
-        solvent_and_lipid_names = w_set | i_set | l_set
-
-        solvent_atoms: set[int] = set()
-        for name in solvent_and_lipid_names:
-            if name in groups:
-                solvent_atoms.update(groups[name])
-
-        system_atoms = set(groups["System"])
-        complex_atoms = sorted(list(system_atoms - solvent_atoms))
+    n_dry = count_dry_top_atoms(dry_top_path)
+    system_atoms_sorted = sorted(groups["System"])
+    if len(system_atoms_sorted) < n_dry:
+        raise ValueError(
+            f"FATAL: System atom count ({len(system_atoms_sorted)}) is smaller than dry topology ({n_dry})!"
+        )
+    complex_atoms = system_atoms_sorted[:n_dry]
 
     if not complex_atoms:
         raise ValueError(
-            "FATAL: Group [ COMPLEX ] is empty after excluding solvent and lipids!"
+            "FATAL: Group [ COMPLEX ] resolved to zero atoms!"
         )
 
     lines = ndx_path.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -177,42 +267,52 @@ def add_pocket_group(ndx_path: Path, pdb_path: Path, ligand_name: str) -> None:
         write_ndx_group(f, "Pocket", atom_ids)
 
 
-def add_thermostat_groups_by_name(
-    ndx_path: Path, water_names: str, ion_names: str
+def add_thermostat_groups_topological(
+    ndx_path: Path, top_file: Path, n_dry_atoms: int
 ) -> None:
-    """Builds `PROT_LIG` and `SOL_ION` groups strictly by lexical residue name matching."""
+    """
+    Builds `PROT_LIG` (Protein + Ligand + Cofactors + Membrane Lipids) and
+    `SOL_ION` (Water + Bulk Monoatomic Ions) strictly from the topological
+    structure of `[ moleculetype ]` and `[ molecules ]` in `topol.top`, without
+    any hardcoded water, ion, or lipid name lists.
+    """
     groups = parse_ndx(ndx_path)
     if "System" not in groups:
         raise KeyError("Group [ System ] not found in index.ndx")
 
-    water_and_ion_atoms: Set[int] = set()
-    w_set = {x.strip() for x in water_names.split(",") if x.strip()}
-    i_set = {x.strip() for x in ion_names.split(",") if x.strip()}
+    mol_profiles, mol_counts = _parse_topol_moleculetypes_and_counts(top_file)
+    sol_ion_atoms: Set[int] = set()
+    cursor = 0
 
-    matched_water = False
-    for w_name in w_set:
-        if w_name in groups:
-            water_and_ion_atoms.update(groups[w_name])
-            matched_water = True
-
-    if not matched_water:
-        raise KeyError(f"None of the config water names {w_set} found in index.ndx")
-
-    for ion_name in i_set:
-        if ion_name in groups:
-            water_and_ion_atoms.update(groups[ion_name])
+    for m_name, count in mol_counts:
+        if m_name not in mol_profiles:
+            raise KeyError(
+                f"FATAL: Moleculetype '{m_name}' in [ molecules ] not found in topol.top!"
+            )
+        prof = mol_profiles[m_name]
+        for _ in range(count):
+            start_id = cursor + 1
+            end_id = cursor + prof.n_atoms
+            # Water molecules or bulk monoatomic ions outside the dry complex go to SOL_ION
+            if prof.is_water or (prof.is_monoatomic_ion and start_id > n_dry_atoms):
+                sol_ion_atoms.update(range(start_id, end_id + 1))
+            cursor = end_id
 
     system_atoms = set(groups["System"])
-    solute_membrane_atoms = system_atoms - water_and_ion_atoms
+    if cursor != len(system_atoms):
+        raise ValueError(
+            f"FATAL: Topology atom count ({cursor}) does not match System group in index.ndx ({len(system_atoms)})!"
+        )
 
-    if not solute_membrane_atoms or not water_and_ion_atoms:
-        raise ValueError("PROT_LIG or SOL_ION group is empty! Check index.ndx names.")
-    if len(solute_membrane_atoms) + len(water_and_ion_atoms) != len(system_atoms):
-        raise ValueError("Partition mismatch: PROT_LIG + SOL_ION != System!")
+    prot_lig_atoms = system_atoms - sol_ion_atoms
+    if not prot_lig_atoms or not sol_ion_atoms:
+        raise ValueError(
+            "FATAL: Topological partition produced an empty PROT_LIG or SOL_ION group!"
+        )
 
     with open(ndx_path, "a", encoding="utf-8") as f:
-        write_ndx_group(f, "PROT_LIG", sorted(list(solute_membrane_atoms)))
-        write_ndx_group(f, "SOL_ION", sorted(list(water_and_ion_atoms)))
+        write_ndx_group(f, "PROT_LIG", sorted(list(prot_lig_atoms)))
+        write_ndx_group(f, "SOL_ION", sorted(list(sol_ion_atoms)))
 
 
 def generate_native_posre_from_ndx(
@@ -263,17 +363,31 @@ def generate_native_posre_from_ndx(
     )
 
 
+def _write_posre_itp(out_path: Path, atom_nrs: list[str], fc: int) -> None:
+    itp_lines = [
+        "[ position_restraints ]",
+        "; atom  type      fx      fy      fz",
+    ]
+    for nr in atom_nrs:
+        itp_lines.append(f"{nr:>6}     1  {fc:6d}  {fc:6d}  {fc:6d}")
+    out_path.write_text("\n".join(itp_lines) + "\n", encoding="utf-8")
+
+
 def generate_posre(
     top_file: Path,
+    n_dry_atoms: int,
     forces_str: str,
-    water_names: str,
-    ion_names: str,
     ndx_path: Path | None,
     pdb_path: Path | None,
     prod_group: str,
     prod_fc: int,
 ) -> None:
-    """Parses topology and dynamically generates multi-level position restraints."""
+    """
+    Generates multi-level position restraints strictly for `[ moleculetype ]` blocks
+    belonging to the Dry Solute Complex ($1 .. N_{\text{dry}}$).
+    Any molecule outside $1 .. N_{\text{dry}}$ (Packmol membrane lipids, cholesterol,
+    bulk water, bulk ions) is mathematically excluded without hardcoded name lists.
+    """
     if not forces_str or not forces_str.strip():
         raise ValueError("FATAL: --forces argument cannot be empty.")
 
@@ -290,66 +404,49 @@ def generate_posre(
         if fc == max_fc:
             force_levels.append(("", fc))
 
+    mol_profiles, mol_counts = _parse_topol_moleculetypes_and_counts(top_file)
+
+    # Identify which moleculetypes lie strictly within the dry solute complex (1 .. n_dry_atoms)
+    solute_moltypes: set[str] = set()
+    cursor = 0
+    for m_name, count in mol_counts:
+        prof = mol_profiles[m_name]
+        for _ in range(count):
+            end_id = cursor + prof.n_atoms
+            if end_id <= n_dry_atoms:
+                solute_moltypes.add(m_name)
+            cursor = end_id
+
     lines = top_file.read_text(encoding="utf-8").splitlines()
-    current_mol: str | None = None
-    in_atoms = False
-    mols: dict[str, list[str]] = {}
-
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith(";"):
-            continue
-        if stripped.startswith("["):
-            section = stripped.strip("[]").strip()
-            if section == "moleculetype":
-                current_mol = "EXPECT_NAME"
-                in_atoms = False
-            elif section == "atoms":
-                in_atoms = True
-            else:
-                in_atoms = False
-            continue
-
-        if current_mol == "EXPECT_NAME":
-            current_mol = stripped.split()[0]
-            mols[current_mol] = []
-            continue
-
-        if in_atoms and current_mol:
-            parts = stripped.split()
-            if len(parts) >= 8:
-                atom_nr = parts[0]
-                atom_name = parts[4]
-                mass = float(parts[7])
-                if mass > 4.5 and not atom_name.upper().startswith("EP"):
-                    mols[current_mol].append(atom_nr)
-
-    ions = {x.strip() for x in ion_names.split(",") if x.strip()}
-    water = {x.strip() for x in water_names.split(",") if x.strip()}
-
     out_lines: list[str] = []
     state = "NONE"
-    current_mol = None
+    current_mol: str | None = None
 
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("[ moleculetype ]") or stripped.startswith("[ system ]"):
-            if current_mol and current_mol not in ions and current_mol not in water:
-                is_protein = current_mol.startswith(
-                    "system"
-                ) or current_mol.startswith("Protein")
-                prefix = "POSRES" if is_protein else "POSRES_LIG"
-
-                for suffix, fc in force_levels:
-                    macro = f"{prefix}{suffix}"
-                    out_lines.append(
-                        f'#ifdef {macro}\n#include "posre_{current_mol}_{fc}.itp"\n#endif'
-                    )
-
-                if is_protein and prod_fc > 0:
-                    out_lines.append(
-                        f'#ifdef POSRES_PROD_{prod_fc}\n#include "posre_prod_{prod_fc}.itp"\n#endif'
-                    )
+            if current_mol and current_mol in solute_moltypes:
+                prof = mol_profiles[current_mol]
+                if not prof.is_water and not prof.is_monoatomic_ion and prof.heavy_atom_nrs:
+                    is_protein = prof.n_residues > 1
+                    if is_protein:
+                        for suffix, fc in force_levels:
+                            out_lines.append(
+                                f'#ifdef POSRES{suffix}\n#include "posre_{current_mol}_{fc}.itp"\n#endif'
+                            )
+                            if prof.backbone_atom_nrs:
+                                out_lines.append(
+                                    f'#ifdef POSRES_BB{suffix}\n#include "posre_bb_{current_mol}_{fc}.itp"\n#endif'
+                                )
+                        if prod_fc > 0:
+                            out_lines.append(
+                                f'#ifdef POSRES_PROD_{prod_fc}\n#include "posre_prod_{prod_fc}.itp"\n#endif'
+                            )
+                    else:
+                        for suffix, fc in force_levels:
+                            out_lines.append(
+                                f'#ifdef POSRES_LIG{suffix}\n#include "posre_{current_mol}_{fc}.itp"\n#endif'
+                            )
 
             state = "MOL_START" if stripped.startswith("[ moleculetype ]") else "SYSTEM"
             current_mol = None
@@ -361,19 +458,21 @@ def generate_posre(
 
     top_file.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
-    for mol, heavy_atoms in mols.items():
-        if mol in ions or mol in water:
+    for mol_name in sorted(solute_moltypes):
+        prof = mol_profiles[mol_name]
+        if prof.is_water or prof.is_monoatomic_ion or not prof.heavy_atom_nrs:
             continue
+        is_protein = prof.n_residues > 1
         for fc in sorted_forces:
-            itp_lines = [
-                "[ position_restraints ]",
-                "; atom  type      fx      fy      fz",
-            ]
-            for nr in heavy_atoms:
-                itp_lines.append(f"{nr:>6}     1  {fc:6d}  {fc:6d}  {fc:6d}")
-            Path(f"posre_{mol}_{fc}.itp").write_text(
-                "\n".join(itp_lines) + "\n", encoding="utf-8"
+            _write_posre_itp(
+                Path(f"posre_{mol_name}_{fc}.itp"), prof.heavy_atom_nrs, fc
             )
+            if is_protein and prof.backbone_atom_nrs:
+                _write_posre_itp(
+                    Path(f"posre_bb_{mol_name}_{fc}.itp"),
+                    prof.backbone_atom_nrs,
+                    fc,
+                )
 
     if prod_fc > 0 and ndx_path and pdb_path and pdb_path.exists():
         target_group = prod_group if prod_group else "C-alpha"
@@ -388,17 +487,18 @@ def generate_posre(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Build GROMACS index.ndx groups and multi-level position restraints"
+        description="Build GROMACS index.ndx groups and topological position restraints"
     )
     parser.add_argument("--input_gro", required=True)
     parser.add_argument("--topol", required=True)
+    parser.add_argument("--dry_prmtop", required=True)
     parser.add_argument("--forces", required=True)
-    parser.add_argument("--water_names", required=True)
-    parser.add_argument("--ion_names", required=True)
-    parser.add_argument("--lipid_names", default="")
     parser.add_argument("--prod_fc", type=int, default=0)
     parser.add_argument("--prod_group", default="C-alpha")
     args = parser.parse_args()
+
+    dry_prmtop_p = Path(args.dry_prmtop).resolve()
+    n_dry_atoms = count_dry_top_atoms(dry_prmtop_p)
 
     gmx_bin = resolve_container_binary("gmx", "/opt/containers/bin/gmx")
     run_isolated_cmd(
@@ -409,19 +509,19 @@ def main() -> None:
         input_text="q\n",
     )
     ndx_p = Path("index.ndx").resolve()
-    add_thermostat_groups_by_name(
+    top_p = Path(args.topol).resolve()
+    add_thermostat_groups_topological(
         ndx_path=ndx_p,
-        water_names=str(args.water_names),
-        ion_names=str(args.ion_names),
+        top_file=top_p,
+        n_dry_atoms=n_dry_atoms,
     )
     prod_fc_val = int(args.prod_fc) if args.prod_fc else 0
     pdb_p = Path(args.input_gro).resolve() if prod_fc_val > 0 else None
     prod_grp_str = str(args.prod_group).strip() if args.prod_group else "C-alpha"
     generate_posre(
-        top_file=Path(args.topol),
+        top_file=top_p,
+        n_dry_atoms=n_dry_atoms,
         forces_str=str(args.forces),
-        water_names=str(args.water_names),
-        ion_names=str(args.ion_names),
         ndx_path=ndx_p,
         pdb_path=pdb_p,
         prod_group=prod_grp_str,

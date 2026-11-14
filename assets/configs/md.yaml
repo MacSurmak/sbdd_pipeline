@@ -17,8 +17,6 @@ md_simulation:
     hmr_mass: 3.0                      # Repartitioned hydrogen mass in Daltons (Da)
     disp_corr: "EnerPres"              # Long-range analytical dispersion correction (EnerPres or no)
     restraint_forces: [1000, 500, 250, 100, 50, 10]
-    water_names: ["SOL", "Water", "HOH", "WAT", "TIP3", "OPC"]
-    ion_names: ["K+", "Cl-", "NA+", "CL-", "NA", "CL", "K", "POT", "CLA", "SOD", "MG", "ZN", "CA", "CAL", "MG2+", "CA2+", "ZN2+"]
   ligand_parametrization:
     method: "resp"                     # "resp" (ORCA 6 quantum ESP), "ashgc" (OpenFF GNN), or "bcc" (Antechamber AM1-BCC)
     forcefield: "openff-2.3.0"         # Small molecule force field: openff-2.3.0, openff-2.2.1, gaff2, gaff

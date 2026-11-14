@@ -21,7 +21,7 @@ workflow SETUP_MD_SYSTEM {
         [ meta, rec_pdb, lig_sdf, ion_sdfs, cofactor_sdfs ]
     }
 
-    MERGE_PDB(ch_merge_in, cfg.ss_cutoff, cfg.water_names)
+    MERGE_PDB(ch_merge_in, cfg.ss_cutoff)
 
     ch_dry_in = MERGE_PDB.out.complex_pdb
         .join(ch_targets.map { meta, rec_pdb, lig_sdf, ion_sdfs, cofactor_sdfs, mol2s, frcmods -> [meta, mol2s, frcmods] })
@@ -29,7 +29,6 @@ workflow SETUP_MD_SYSTEM {
         ch_dry_in,
         cfg.water_leaprc,
         cfg.ss_cutoff,
-        cfg.water_names,
         cfg.protein_forcefield,
         cfg.gaff_forcefield,
         cfg.lipid_forcefield
@@ -67,7 +66,6 @@ workflow SETUP_MD_SYSTEM {
         cfg.membrane,
         cfg.box_padding,
         cfg.ss_cutoff,
-        cfg.water_names,
         cfg.salt_conc,
         cfg.protein_forcefield,
         cfg.gaff_forcefield,
@@ -94,8 +92,10 @@ workflow SETUP_MD_SYSTEM {
         ch_final_gro = PARMED.out.gmx_system.map { meta, topol, gro -> [ meta, gro ] }
     }
 
-    ch_ndx_in = ch_final_gro.join(PARMED.out.gmx_system.map { meta, topol, gro -> [ meta, topol ] })
-    NDX_POSRE(ch_ndx_in, cfg.restraints_fc, cfg.water_names, cfg.ion_names, cfg.lipid_names)
+    ch_ndx_in = ch_final_gro
+        .join(PARMED.out.gmx_system.map { meta, topol, gro -> [ meta, topol ] })
+        .join(TLEAP_DRY.out.dry_amber.map { meta, dry_prmtop, dry_inpcrd -> [ meta, dry_prmtop ] })
+    NDX_POSRE(ch_ndx_in, cfg.restraints_fc)
 
     ch_system_ready = ch_final_gro
         .join(NDX_POSRE.out.restraints)

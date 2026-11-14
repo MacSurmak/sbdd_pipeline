@@ -17,18 +17,43 @@ import parmed as pmd
 from core.chem.constants import STANDARD_PROTEIN_RESIDUES
 
 
+def _is_water_residue(res: pmd.Residue) -> bool:
+    """
+    Topologically identifies a water molecule without hardcoded residue name lists:
+    strictly 1 heavy atom which is Oxygen (atomic_number == 8 or name starting with O)
+    and at most 2 hydrogen atoms (plus optional virtual sites).
+    """
+    heavy_atoms = []
+    h_count = 0
+    for a in res.atoms:
+        aname = a.name.strip().upper()
+        if aname.startswith(("EP", "LP", "MW")):
+            continue
+        if a.atomic_number == 1 or aname.startswith(("H", "D")):
+            h_count += 1
+        else:
+            heavy_atoms.append(a)
+    if len(heavy_atoms) != 1 or h_count > 2:
+        return False
+    only_heavy = heavy_atoms[0]
+    return bool(
+        only_heavy.atomic_number == 8
+        or only_heavy.name.strip().upper().startswith("O")
+    )
+
+
 def standardize_pdb_for_amber(
     input_pdb: Path,
     output_pdb: Path,
     bonds_out: Path | None,
     ss_cutoff: float,
-    water_names: str,
+    strip_water: bool,
 ) -> None:
     """
     Standardizes a PDB structure for AMBER/tLEaP in-memory via ParmEd:
-    strips crystallographic water, assigns monotonic 1..N residue numbering,
-    detects disulfide bridges, translates protonation states and terminal caps,
-    and saves a clean PDB without chain fragmentation.
+    topologically strips crystallographic water (when strip_water=True), assigns
+    monotonic 1..N residue numbering, detects disulfide bridges, translates
+    protonation states and terminal caps, and saves a clean PDB.
     """
     input_path = input_pdb.resolve()
     raw_lines = input_path.read_text(encoding="utf-8", errors="ignore").splitlines(
@@ -57,16 +82,15 @@ def standardize_pdb_for_amber(
     else:
         struct = pmd.load_file(str(input_path))
 
-    water_residues = [
-        w.strip().upper() for w in water_names.split(",") if w.strip()
-    ]
-    if water_residues:
-        present_water = {r.name.strip().upper() for r in struct.residues} & set(
-            water_residues
-        )
-        if present_water:
-            water_mask = ":" + ",".join(sorted(present_water))
-            struct.strip(water_mask)
+    if strip_water:
+        water_atom_indices = [
+            str(a.idx + 1)
+            for r in struct.residues
+            if _is_water_residue(r)
+            for a in r.atoms
+        ]
+        if water_atom_indices:
+            struct.strip("@" + ",".join(water_atom_indices))
 
     for idx, res in enumerate(struct.residues, start=1):
         res.number = idx
@@ -241,9 +265,9 @@ def main() -> None:
         "--ss_cutoff", type=float, required=True, help="Distance cutoff for SS bonds"
     )
     parser.add_argument(
-        "--water_names",
-        required=True,
-        help="Comma-separated water residue names to strip",
+        "--keep_water",
+        action="store_true",
+        help="Retain water molecules instead of stripping them",
     )
     args = parser.parse_args()
 
@@ -253,7 +277,7 @@ def main() -> None:
         output_pdb=Path(args.output_pdb),
         bonds_out=bonds_path,
         ss_cutoff=float(args.ss_cutoff),
-        water_names=str(args.water_names),
+        strip_water=(not bool(args.keep_water)),
     )
 
 

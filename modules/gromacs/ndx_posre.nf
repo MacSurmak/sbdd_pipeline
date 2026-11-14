@@ -7,11 +7,8 @@ process NDX_POSRE {
     tag "${meta.id}"
 
     input:
-    tuple val(meta), path(input_gro), path(topol_top)
+    tuple val(meta), path(input_gro), path(topol_top), path(dry_prmtop)
     val(restraints_fc)
-    val(water_names)
-    val(ion_names)
-    val(lipid_names)
 
     output:
     tuple val(meta), path("index.ndx"), path("topol.top"), path("posre_*.itp"), emit: restraints
@@ -25,10 +22,8 @@ process NDX_POSRE {
     python3 ${projectDir}/workers/gromacs/ndx_posre.py \\
         --input_gro ${input_gro} \\
         --topol ${topol_top} \\
+        --dry_prmtop ${dry_prmtop} \\
         --forces "${restraints_fc}" \\
-        --water_names "${water_names}" \\
-        --ion_names "${ion_names}" \\
-        --lipid_names "${lipid_names}" \\
         ${prod_fc_arg} \\
         ${prod_grp_arg}
     """
