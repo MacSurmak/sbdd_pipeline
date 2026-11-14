@@ -6,8 +6,8 @@ md_simulation:
     protein_forcefield: "leaprc.protein.ff19SB"
     gaff_forcefield: "leaprc.gaff2"
     lipid_forcefield: "leaprc.lipid21"
-    water_leaprc: "leaprc.water.opc3"
-    water_box: "OPC3BOX"
+    water_leaprc: "leaprc.water.opc"
+    water_box: "OPCBOX"
     box_type: "oct"
     box_padding: 10.0
     ss_cutoff: 3.0
@@ -38,8 +38,8 @@ md_simulation:
     memory_gb: 8
     jobs_per_gpu: 2
     minim_flags: "-nb gpu -ntmpi 1 -pin inherit"
-    eq_flags: "-nb gpu -pme gpu -update gpu -bonded gpu -ntmpi 1 -pin inherit"
-    prod_flags: "-nb gpu -pme gpu -update gpu -bonded gpu -ntmpi 1 -pin inherit"
+    eq_flags: "-nb gpu -pme gpu -ntmpi 1 -pin inherit"
+    prod_flags: "-nb gpu -pme gpu -ntmpi 1 -pin inherit"
   production:
     temperature: 310.15
     total_time_ns: 100

@@ -56,6 +56,7 @@ def main() -> None:
 
     gmx_bin = resolve_container_binary("gmx", "/opt/containers/bin/gmx")
     prev_gro = str(args.input_gro)
+    ref_anchor_gro = str(args.input_gro)
     prev_cpt: str | None = None
     last_stage: str | None = None
 
@@ -74,6 +75,7 @@ def main() -> None:
             stage = Path(mdp).stem
             last_stage = stage
 
+            ref_gro_for_stage = prev_gro if p_type == "minim" else ref_anchor_gro
             grompp_cmd = [
                 gmx_bin,
                 "grompp",
@@ -84,7 +86,7 @@ def main() -> None:
                 "-c",
                 prev_gro,
                 "-r",
-                prev_gro,
+                ref_gro_for_stage,
                 "-p",
                 str(args.topol),
                 "-n",
@@ -119,6 +121,8 @@ def main() -> None:
                     f"FATAL: Stage '{stage}' failed to produce coordinate file {out_gro}!"
                 )
             prev_gro = str(out_gro)
+            if p_type == "minim":
+                ref_anchor_gro = str(out_gro)
 
             out_cpt = Path(f"{stage}.cpt")
             prev_cpt = str(out_cpt) if out_cpt.exists() else None

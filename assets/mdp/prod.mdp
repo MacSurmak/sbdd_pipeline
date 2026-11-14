@@ -5,12 +5,12 @@ dt                       = {DT}
 nsteps                   = {NSTEPS}
 
 nstxout-compressed       = {NSTXOUT}
-nstcalcenergy            = {NSTENERGY}
+nstcalcenergy            = 100
 nstenergy                = {NSTENERGY}
 nstlog                   = {NSTENERGY}
 
 cutoff-scheme            = Verlet
-nstlist                  = 80
+nstlist                  = {NSTLIST}
 verlet-buffer-tolerance  = 0.005
 rlist                    = 1.0
 coulombtype              = PME
@@ -21,12 +21,12 @@ DispCorr                 = {DISPCORR}
 rvdw                     = 1.0
 pbc                      = xyz
 
-tcoupl                   = v-rescale
+tcoupl                   = V-rescale
 tc-grps                  = {TC_GRPS}
-tau-t                    = 0.1 0.1
+tau-t                    = 1.0 1.0
 ref-t                    = {TEMP} {TEMP}
 
-pcoupl                   = Parrinello-Rahman
+pcoupl                   = C-rescale
 pcoupltype               = {PCOUPL_TYPE}
 tau-p                    = {TAU_P}
 ref-p                    = {REF_P}

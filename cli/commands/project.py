@@ -147,12 +147,20 @@ def run_md_init() -> None:
         if ("system_build" in md_cfg and isinstance(md_cfg["system_build"], dict))
         else {}
     )
-    for req_sys_key in ("hmr", "hmr_mass", "disp_corr"):
+    for req_sys_key in ("hmr", "hmr_mass", "disp_corr", "restraint_forces"):
         if req_sys_key not in sys_build or sys_build[req_sys_key] is None:
             console.print(
                 f"[bold red]FATAL: Missing 'md_simulation.system_build.{req_sys_key}' in configs/md.yaml![/bold red]"
             )
             sys.exit(1)
+
+    rf_raw = sys_build["restraint_forces"]
+    if not isinstance(rf_raw, list) or not rf_raw:
+        console.print(
+            "[bold red]FATAL: 'md_simulation.system_build.restraint_forces' must be a non-empty list in configs/md.yaml![/bold red]"
+        )
+        sys.exit(1)
+    restraint_forces = [int(float(str(x))) for x in rf_raw]
 
     for req_prod_key in (
         "chunk_size_ns",
@@ -188,6 +196,7 @@ def run_md_init() -> None:
         disp_corr_val=str(sys_build["disp_corr"]),
         lincs_order=int(str(prod["lincs_order"])),
         lincs_iter=int(str(prod["lincs_iter"])),
+        restraint_forces=restraint_forces,
         prod_restraints_fc=prod_fc_str,
     )
 

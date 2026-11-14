@@ -61,15 +61,17 @@ def run_clean_traj(
 
         clean_dir = raw_dir.parent / "clean"
         lig_code = t.system.pose.res_name if (t.system and t.system.pose) else ""
-        dry_top_str = (
-            str(Path(t.system.path_dry_prmtop).resolve())
-            if (
-                t.system
-                and t.system.path_dry_prmtop
-                and Path(t.system.path_dry_prmtop).exists()
+        if (
+            not t.system
+            or not t.system.path_dry_prmtop
+            or not Path(t.system.path_dry_prmtop).exists()
+        ):
+            session.close()
+            raise FileNotFoundError(
+                f"FATAL: System '{t.system.name if t.system else t.name}' is missing dry topology (path_dry_prmtop)! "
+                "Run 'sbdd md-setup --force' to generate topological metadata."
             )
-            else ""
-        )
+        dry_top_str = str(Path(t.system.path_dry_prmtop).resolve())
         plan_items.append(
             {
                 "name": t.name,

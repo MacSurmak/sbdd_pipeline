@@ -5,11 +5,12 @@ dt                       = {DT}
 nsteps                   = {NSTEPS}
 
 nstxout-compressed       = 5000
+nstcalcenergy            = 100
 nstenergy                = 1000
 nstlog                   = 1000
 
 cutoff-scheme            = Verlet
-nstlist                  = 80
+nstlist                  = {NSTLIST}
 rlist                    = 1.0
 verlet-buffer-tolerance  = 0.005
 coulombtype              = PME
@@ -22,7 +23,7 @@ pbc                      = xyz
 
 tcoupl                   = V-rescale
 tc-grps                  = {TC_GRPS}
-tau-t                    = 0.1 0.1
+tau-t                    = {TAU_T} {TAU_T}
 ref-t                    = {TEMP} {TEMP}
 
 pcoupl                   = {PCOUPL}
