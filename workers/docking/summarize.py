@@ -346,7 +346,7 @@ def export_ranking_tables(
                 df_resolved["Ultimate_Score"] - native_score
             )
 
-    df_resolved.reset_index(drop=True, inplace=True)
+    df_resolved = df_resolved.reset_index(drop=True)
     df_resolved.index += 1
     df_resolved.index.name = "Rank"
 

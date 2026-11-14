@@ -11,7 +11,6 @@ md_simulation:
     box_type: "oct"
     box_padding: 10.0
     ss_cutoff: 3.0
-    neutralize: true
     salt_conc: 0.15
     hmr: true                          # Enable Hydrogen Mass Repartitioning for 4 fs timestep
     hmr_mass: 3.0                      # Repartitioned hydrogen mass in Daltons (Da)
@@ -70,7 +69,6 @@ md_simulation:
     n_clusters: 3                       # Number of physical macro-basins (strictly for kmeans)
     pocket_radius: 5.0                  # Spatial cutoff radius from reference ligand for pocket definition (Å)
     min_cluster_population: 5.0         # Population cutoff percentage (%) for automated basin recommendation
-    temp_k: 310.15                      # Simulation temperature for Delta G free energy landscape calculation (K)
     auto_promote: false                 # Headless non-interactive cluster promotion mode
     plateau_detection:
       enabled: true

@@ -20,7 +20,6 @@ glide:
   grid:
     inner_box: [10, 10, 10]
     outer_box: [26, 26, 26]
-    forcefield: "OPLS4"
   ligprep:
     target_ph: 7.4
     ph_tolerance: 2.0

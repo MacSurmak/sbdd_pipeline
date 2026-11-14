@@ -16,6 +16,4 @@ membrane:
   packing:
     nloop: 30                        # Packmol GENCAN loops per leaflet/component
     nloop_all: 100                   # Packmol global GENCAN optimization loops
-  ions:
-    salt_conc: 0.15                  # Molar salt concentration (KCl)
 

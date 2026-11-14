@@ -67,6 +67,12 @@ def load_project_configs(project_dir: Path) -> ConfigDict:
                         f"FATAL: Failed to parse required YAML file {yf.name}: {e}"
                     ) from e
 
+    if not merged:
+        raise FileNotFoundError(
+            f"FATAL: No SBDD YAML configuration files found in '{config_dir}' or '{project_dir}'! "
+            "Ensure you are executing 'sbdd' from the root directory of an initialized project."
+        )
+
     return merged
 
 

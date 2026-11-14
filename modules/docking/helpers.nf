@@ -11,7 +11,7 @@ process ASSEMBLE_DOCKING_RECEPTOR {
     script:
     def ion_sdfs_arg = (ion_sdfs && ion_sdfs.size() > 0) ? "--ion_sdfs ${ion_sdfs}" : ""
     def ion_res_arg = (meta.ion_resnames && meta.ion_resnames.size() > 0) ? "--ion_resnames ${meta.ion_resnames.join(' ')}" : ""
-    def cof_sdfs_arg = (cof_sdfs && cof_sdfs.size() > 0) ? "--cofactor_sdfs ${cofactor_sdfs}" : ""
+    def cof_sdfs_arg = (cof_sdfs && cof_sdfs.size() > 0) ? "--cofactor_sdfs ${cof_sdfs}" : ""
     def cof_res_arg = (meta.cofactor_resnames && meta.cofactor_resnames.size() > 0) ? "--cofactor_resnames ${meta.cofactor_resnames.join(' ')}" : ""
 
     def all_hetero_maes = []

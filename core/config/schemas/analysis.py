@@ -22,23 +22,8 @@ def validate_analysis_sampling_config(config: ConfigDict) -> dict[str, float]:
     Central Single Source of Truth validation for trajectory sampling stride.
     Guarantees that MM-PBSA, Clustering, and Stratification share an identical time grid.
     """
-    sampling_cfg = optional_section(config, "analysis_sampling")
-    if not sampling_cfg:
-        md_cfg = optional_section(config, "md_simulation")
-        sampling_cfg = optional_section(md_cfg, "analysis_sampling")
-
-    if not sampling_cfg:
-        m_cfg = optional_section(config, "mmpbsa")
-        if "start_ns" in m_cfg and "sample_interval_ps" in m_cfg:
-            sampling_cfg = {
-                "start_ns": m_cfg["start_ns"],
-                "sample_interval_ps": m_cfg["sample_interval_ps"],
-            }
-        else:
-            raise ValueError(
-                "FATAL SSOT VIOLATION: Missing required 'analysis_sampling' configuration block in md.yaml!\n"
-                "Both MM-PBSA and Clustering must derive their sampling stride from this single source of truth."
-            )
+    md_cfg = require_section(config, "md_simulation", "md.yaml")
+    sampling_cfg = require_section(md_cfg, "analysis_sampling", "md.yaml")
 
     for key in ("start_ns", "sample_interval_ps"):
         if (
@@ -69,22 +54,54 @@ def validate_analysis_sampling_config(config: ConfigDict) -> dict[str, float]:
 def validate_mmpbsa_config(config: ConfigDict) -> ConfigDict:
     """Strict Fail-Fast validation of MM-PBSA thermodynamic parameters."""
     mmpbsa_cfg = require_section(config, "mmpbsa", "mmpbsa.yaml")
+    md_cfg = require_section(config, "md_simulation", "md.yaml")
+    prod_cfg = require_section(md_cfg, "production", "md.yaml")
+    sys_build = require_section(md_cfg, "system_build", "md.yaml")
+
+    for dup_key in ("temperature", "salt_conc"):
+        if dup_key in mmpbsa_cfg:
+            raise ValueError(
+                f"FATAL SSOT VIOLATION: Duplicate key 'mmpbsa.{dup_key}' is forbidden in mmpbsa.yaml! "
+                "Specify temperature and salt_conc exclusively in configs/md.yaml."
+            )
 
     sampling = validate_analysis_sampling_config(config)
     mmpbsa_cfg["start_ns"] = sampling["start_ns"]
     mmpbsa_cfg["sample_interval_ps"] = sampling["sample_interval_ps"]
 
-    for key in ("temperature", "salt_conc", "per_residue_decomp"):
-        if key not in mmpbsa_cfg or mmpbsa_cfg[key] is None or mmpbsa_cfg[key] == "":
-            raise ValueError(
-                f"FATAL: Missing required parameter 'mmpbsa.{key}' in mmpbsa.yaml! "
-                "Silent fallbacks and default constants are strictly forbidden by architectural law."
-            )
-
-    if float(str(mmpbsa_cfg["temperature"])) <= 0.0:
+    if (
+        "per_residue_decomp" not in mmpbsa_cfg
+        or mmpbsa_cfg["per_residue_decomp"] is None
+        or mmpbsa_cfg["per_residue_decomp"] == ""
+    ):
         raise ValueError(
-            f"FATAL: 'temperature' must be positive Kelvin, got: {mmpbsa_cfg['temperature']}"
+            "FATAL: Missing required parameter 'mmpbsa.per_residue_decomp' in mmpbsa.yaml!"
         )
+
+    if (
+        "temperature" not in prod_cfg
+        or prod_cfg["temperature"] is None
+        or prod_cfg["temperature"] == ""
+    ):
+        raise ValueError(
+            "FATAL: Missing required parameter 'md_simulation.production.temperature' in md.yaml!"
+        )
+    eff_temp = float(str(prod_cfg["temperature"]))
+    if eff_temp <= 0.0:
+        raise ValueError(
+            f"FATAL: 'md_simulation.production.temperature' must be positive Kelvin, got: {eff_temp}"
+        )
+    mmpbsa_cfg["temperature"] = eff_temp
+
+    if (
+        "salt_conc" not in sys_build
+        or sys_build["salt_conc"] is None
+        or sys_build["salt_conc"] == ""
+    ):
+        raise ValueError(
+            "FATAL: Missing required parameter 'md_simulation.system_build.salt_conc' in md.yaml!"
+        )
+    mmpbsa_cfg["salt_conc"] = float(str(sys_build["salt_conc"]))
 
     if "method" not in mmpbsa_cfg or not mmpbsa_cfg["method"]:
         raise ValueError("FATAL: 'mmpbsa.method' is required in mmpbsa.yaml!")

@@ -11,7 +11,7 @@ preparation:
   minimize_rmsd: 0.3
   cap_termini: true
 
-mmgbsa:
+prime_mmgbsa:
   top_n: 1000                        # Number of top substances to evaluate in Prime MM-GBSA (positive integer or "all")
   poses_per_substance: 3             # Number of top poses per substance/engine to evaluate (positive integer, "best"=1, or "all")
   ranking_metric: "ultimate_score"   # Metric: ultimate_score, unidock_vina, glide

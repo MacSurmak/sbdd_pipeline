@@ -111,36 +111,30 @@ def run_md_init() -> None:
     is_mem = bool(mem_cfg["enabled"]) if "enabled" in mem_cfg else False
     tpl_dir = FRAMEWORK_DIR / "assets" / "mdp"
 
-    md_cfg = (
-        configs["md_simulation"]
-        if ("md_simulation" in configs and isinstance(configs["md_simulation"], dict))
-        else {}
-    )
-    prod = (
-        md_cfg["production"]
-        if ("production" in md_cfg and isinstance(md_cfg["production"], dict))
-        else {}
-    )
-    mmpbsa_cfg = (
-        configs["mmpbsa"]
-        if ("mmpbsa" in configs and isinstance(configs["mmpbsa"], dict))
-        else {}
-    )
-
-    temp_val = (
-        prod["temperature"]
-        if ("temperature" in prod and prod["temperature"] is not None)
-        else (
-            mmpbsa_cfg["temperature"]
-            if ("temperature" in mmpbsa_cfg and mmpbsa_cfg["temperature"] is not None)
-            else None
-        )
-    )
-    if temp_val is None:
+    if (
+        "md_simulation" not in configs
+        or not isinstance(configs["md_simulation"], dict)
+    ):
         console.print(
-            "[bold red]FATAL: Missing simulation temperature in configs (md.yaml or mmpbsa.yaml)![/bold red]"
+            "[bold red]FATAL: Missing 'md_simulation' section in configs/md.yaml![/bold red]"
         )
         sys.exit(1)
+    md_cfg = configs["md_simulation"]
+    if (
+        "production" not in md_cfg
+        or not isinstance(md_cfg["production"], dict)
+    ):
+        console.print(
+            "[bold red]FATAL: Missing 'md_simulation.production' section in configs/md.yaml![/bold red]"
+        )
+        sys.exit(1)
+    prod = md_cfg["production"]
+    if "temperature" not in prod or prod["temperature"] is None:
+        console.print(
+            "[bold red]FATAL: Missing 'md_simulation.production.temperature' in configs/md.yaml![/bold red]"
+        )
+        sys.exit(1)
+    temp_val = prod["temperature"]
 
     sys_build = (
         md_cfg["system_build"]
