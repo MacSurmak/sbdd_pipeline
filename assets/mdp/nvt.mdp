@@ -5,14 +5,14 @@ dt                       = {DT}
 nsteps                   = {NSTEPS}
 
 nstxout-compressed       = 5000
-nstcalcenergy            = 100
+nstcalcenergy            = 20
 nstenergy                = 1000
 nstlog                   = 1000
 
 cutoff-scheme            = Verlet
 nstlist                  = {NSTLIST}
 rlist                    = 1.0
-verlet-buffer-tolerance  = 0.005
+verlet-buffer-tolerance  = {VERLET_BUFFER_TOL}
 coulombtype              = PME
 rcoulomb                 = 1.0
 vdwtype                  = Cut-off

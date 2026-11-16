@@ -161,21 +161,21 @@ def run_md_init() -> None:
         "dt_ps",
         "lincs_order",
         "lincs_iter",
+        "verlet_buffer_tolerance",
+        "tau_t",
         "compressibility",
         "tau_p",
         "restraints_fc",
     ):
         if req_prod_key not in prod or prod[req_prod_key] is None:
-            console.print(
-                f"[bold red]FATAL: Missing 'md_simulation.production.{req_prod_key}' in configs/md.yaml![/bold red]"
+            raise ValueError(
+                f"FATAL: Missing 'md_simulation.production.{req_prod_key}' in configs/md.yaml!"
             )
-            sys.exit(1)
 
     if float(str(prod["dt_ps"])) > 0.0025 and not bool(sys_build["hmr"]):
-        console.print(
-            "[bold red]FATAL: Timestep dt_ps > 0.0025 ps requires 'md_simulation.system_build.hmr: true' in configs/md.yaml![/bold red]"
+        raise ValueError(
+            "FATAL: Timestep dt_ps > 0.0025 ps requires 'md_simulation.system_build.hmr: true' in configs/md.yaml!"
         )
-        sys.exit(1)
 
     prod_fc_str = str(prod["restraints_fc"])
     generate_mdp_protocol(
@@ -185,6 +185,8 @@ def run_md_init() -> None:
         temperature=float(str(temp_val)),
         chunk_ns=float(str(prod["chunk_size_ns"])),
         dt_ps=str(prod["dt_ps"]),
+        verlet_buffer_tol=str(prod["verlet_buffer_tolerance"]),
+        tau_t=str(prod["tau_t"]),
         compressibility_val=str(prod["compressibility"]),
         tau_p=str(prod["tau_p"]),
         disp_corr_val=str(sys_build["disp_corr"]),

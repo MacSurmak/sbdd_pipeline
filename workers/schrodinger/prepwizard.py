@@ -34,6 +34,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from workers.schrodinger.common import (
     get_tool,
+    reorder_structure_for_update_groups,
     resolve_schrodinger_jobdb_env,
     run_schrodinger_cmd,
 )
@@ -191,6 +192,9 @@ def cmd_split_prepared(args: argparse.Namespace) -> None:
             raise ValueError(
                 f"FATAL: Residue '{res_clean}' resolves to {len(pose_st.molecule)} disconnected molecules!"
             )
+
+        if not is_ion:
+            pose_st = reorder_structure_for_update_groups(pose_st)
 
         pose_st.title = res_clean
         pose_dir = Path("substances") / inchikey / "poses" / pose_name

@@ -11,8 +11,103 @@ ARCHITECTURAL ROLE:
 """
 
 import argparse
+from dataclasses import dataclass
 import os
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class MdpCommonParams:
+    temp_str: str
+    verlet_tol: str
+    tau_t: str
+    tau_p: str
+    pcoupl_type: str
+    ref_p: str
+    compressibility: str
+    disp_corr: str
+    lincs_order: str
+    lincs_iter: str
+
+
+def _render_em_stage(
+    em_tpl: str,
+    define_macro: str,
+    emstep: str,
+    nsteps: str,
+    constraints: str,
+    common: MdpCommonParams,
+) -> str:
+    return (
+        em_tpl.replace("{DEFINE}", define_macro)
+        .replace("{EMSTEP}", emstep)
+        .replace("{NSTEPS}", nsteps)
+        .replace("{DISPCORR}", common.disp_corr)
+        .replace("{CONSTRAINTS}", constraints)
+        .replace("{LINCS_ORDER}", common.lincs_order)
+        .replace("{LINCS_ITER}", common.lincs_iter)
+    )
+
+
+def _render_nvt_stage(
+    nvt_tpl: str,
+    define_macro: str,
+    dt_str: str,
+    nsteps: str,
+    tau_t: str,
+    continuation: str,
+    gen_vel: str,
+    gen_temp_block: str,
+    common: MdpCommonParams,
+) -> str:
+    return (
+        nvt_tpl.replace("{DEFINE}", define_macro)
+        .replace("{DT}", dt_str)
+        .replace("{NSTEPS}", nsteps)
+        .replace("{NSTLIST}", "40")
+        .replace("{VERLET_BUFFER_TOL}", common.verlet_tol)
+        .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
+        .replace("{TAU_T}", tau_t)
+        .replace("{TEMP}", common.temp_str)
+        .replace("{DISPCORR}", common.disp_corr)
+        .replace("{LINCS_ORDER}", common.lincs_order)
+        .replace("{LINCS_ITER}", common.lincs_iter)
+        .replace("{CONTINUATION}", continuation)
+        .replace("{GEN_VEL}", gen_vel)
+        .replace("{GEN_TEMP_BLOCK}", gen_temp_block)
+    )
+
+
+def _render_npt_stage(
+    npt_tpl: str,
+    define_macro: str,
+    dt_str: str,
+    nsteps: str,
+    nstlist: str,
+    tau_t: str,
+    tau_p: str,
+    refcoord: str,
+    common: MdpCommonParams,
+) -> str:
+    return (
+        npt_tpl.replace("{DEFINE}", define_macro)
+        .replace("{DT}", dt_str)
+        .replace("{NSTEPS}", nsteps)
+        .replace("{NSTLIST}", nstlist)
+        .replace("{VERLET_BUFFER_TOL}", common.verlet_tol)
+        .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
+        .replace("{TAU_T}", tau_t)
+        .replace("{TEMP}", common.temp_str)
+        .replace("{PCOUPL}", "C-rescale")
+        .replace("{PCOUPL_TYPE}", common.pcoupl_type)
+        .replace("{TAU_P}", tau_p)
+        .replace("{REF_P}", common.ref_p)
+        .replace("{COMPRESSIBILITY}", common.compressibility)
+        .replace("{REFCOORD_SCALING}", refcoord)
+        .replace("{DISPCORR}", common.disp_corr)
+        .replace("{LINCS_ORDER}", common.lincs_order)
+        .replace("{LINCS_ITER}", common.lincs_iter)
+    )
 
 
 def generate_mdp_protocol(
@@ -22,6 +117,8 @@ def generate_mdp_protocol(
     temperature: float,
     chunk_ns: float,
     dt_ps: str,
+    verlet_buffer_tol: str,
+    tau_t: str,
     compressibility_val: str,
     tau_p: str,
     disp_corr_val: str,
@@ -51,186 +148,143 @@ def generate_mdp_protocol(
     max_fc = sorted_forces[0]
     mid_fc = 500 if 500 in sorted_forces else max_fc
 
-    is_mem = is_membrane
-    temp = temperature
     dt_prod = float(dt_ps)
-    nstlist_prod = "25" if dt_prod > 0.0025 else "40"
-    lincs_order_str = str(lincs_order)
-    lincs_iter_str = str(lincs_iter)
-
-    pcoupl_type = "semiisotropic" if is_mem else "isotropic"
-    ref_p = "1.0 1.0" if is_mem else "1.0"
-    compressibility = (
-        f"{compressibility_val} {compressibility_val}"
-        if is_mem
-        else compressibility_val
+    nstlist_prod = "20" if dt_prod > 0.0025 else "40"
+    common = MdpCommonParams(
+        temp_str=str(temperature),
+        verlet_tol=str(verlet_buffer_tol).strip(),
+        tau_t=str(tau_t).strip(),
+        tau_p=str(tau_p).strip(),
+        pcoupl_type="semiisotropic" if is_membrane else "isotropic",
+        ref_p="1.0 1.0" if is_membrane else "1.0",
+        compressibility=(
+            f"{compressibility_val} {compressibility_val}"
+            if is_membrane
+            else compressibility_val
+        ),
+        disp_corr=str(disp_corr_val).strip(),
+        lincs_order=str(lincs_order),
+        lincs_iter=str(lincs_iter),
     )
-    disp_corr = str(disp_corr_val).strip()
 
     em_tpl = (tpl_dir / "em.mdp").read_text(encoding="utf-8")
     nvt_tpl = (tpl_dir / "nvt.mdp").read_text(encoding="utf-8")
     npt_tpl = (tpl_dir / "npt.mdp").read_text(encoding="utf-8")
     prod_tpl = (tpl_dir / "prod.mdp").read_text(encoding="utf-8")
 
-    playlist: list[str] = []
+    playlist: list[str] = ["minim,em_steep.mdp", "minim,em_lincs.mdp", "eq,nvt_heat.mdp"]
 
-    # 1. Stage 1: Unconstrained Steepest Descent Minimization (relieves lipid/solvent contacts)
-    em_steep = (
-        em_tpl.replace("{DEFINE}", f"-DPOSRES_{max_fc} -DPOSRES_LIG_{max_fc}")
-        .replace("{EMSTEP}", "0.005")
-        .replace("{NSTEPS}", "50000")
-        .replace("{DISPCORR}", disp_corr)
-        .replace("{CONSTRAINTS}", "none")
-        .replace("{LINCS_ORDER}", lincs_order_str)
-        .replace("{LINCS_ITER}", lincs_iter_str)
+    (out_dir / "em_steep.mdp").write_text(
+        _render_em_stage(
+            em_tpl, f"-DPOSRES_{max_fc} -DPOSRES_LIG_{max_fc}", "0.005", "50000", "none", common
+        ),
+        encoding="utf-8",
     )
-    (out_dir / "em_steep.mdp").write_text(em_steep, encoding="utf-8")
-    playlist.append("minim,em_steep.mdp")
+    (out_dir / "em_lincs.mdp").write_text(
+        _render_em_stage(
+            em_tpl, f"-DPOSRES_BB_{mid_fc} -DPOSRES_LIG_{mid_fc}", "0.001", "20000", "h-bonds", common
+        ),
+        encoding="utf-8",
+    )
 
-    # 2. Stage 2: Constrained Minimization with Free Sidechains (aligns X-H bonds to LINCS)
-    em_lincs = (
-        em_tpl.replace("{DEFINE}", f"-DPOSRES_BB_{mid_fc} -DPOSRES_LIG_{mid_fc}")
-        .replace("{EMSTEP}", "0.001")
-        .replace("{NSTEPS}", "20000")
-        .replace("{DISPCORR}", disp_corr)
-        .replace("{CONSTRAINTS}", "h-bonds")
-        .replace("{LINCS_ORDER}", lincs_order_str)
-        .replace("{LINCS_ITER}", lincs_iter_str)
+    (out_dir / "nvt_heat.mdp").write_text(
+        _render_nvt_stage(
+            nvt_tpl,
+            f"-DPOSRES_{max_fc} -DPOSRES_LIG_{max_fc}",
+            "0.001",
+            "50000",
+            "0.2",
+            "no",
+            "yes",
+            f"gen_temp                 = {temperature}\ngen_seed                 = -1",
+            common,
+        ),
+        encoding="utf-8",
     )
-    (out_dir / "em_lincs.mdp").write_text(em_lincs, encoding="utf-8")
-    playlist.append("minim,em_lincs.mdp")
-
-    # 3. Stage 3: NVT Soft Heating at dt = 1 fs (50 ps)
-    nvt_heat = (
-        nvt_tpl.replace("{DEFINE}", f"-DPOSRES_{max_fc} -DPOSRES_LIG_{max_fc}")
-        .replace("{DT}", "0.001")
-        .replace("{NSTEPS}", "50000")
-        .replace("{NSTLIST}", "40")
-        .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
-        .replace("{TAU_T}", "0.2")
-        .replace("{TEMP}", str(temp))
-        .replace("{DISPCORR}", disp_corr)
-        .replace("{LINCS_ORDER}", lincs_order_str)
-        .replace("{LINCS_ITER}", lincs_iter_str)
-        .replace("{CONTINUATION}", "no")
-        .replace("{GEN_VEL}", "yes")
-        .replace("{GEN_TEMP_BLOCK}", f"gen_temp                 = {temp}\ngen_seed                 = -1")
+    (out_dir / "nvt_therm.mdp").write_text(
+        _render_nvt_stage(
+            nvt_tpl,
+            f"-DPOSRES_{max_fc} -DPOSRES_LIG_{max_fc}",
+            "0.002",
+            "100000" if is_membrane else "50000",
+            "0.5",
+            "yes",
+            "no",
+            "",
+            common,
+        ),
+        encoding="utf-8",
     )
-    (out_dir / "nvt_heat.mdp").write_text(nvt_heat, encoding="utf-8")
-    playlist.append("eq,nvt_heat.mdp")
-
-    # 4. Stage 4: NVT Thermalization at dt = 2 fs (200 ps membrane / 100 ps water)
-    nvt_therm_steps = "100000" if is_mem else "50000"
-    nvt_therm = (
-        nvt_tpl.replace("{DEFINE}", f"-DPOSRES_{max_fc} -DPOSRES_LIG_{max_fc}")
-        .replace("{DT}", "0.002")
-        .replace("{NSTEPS}", nvt_therm_steps)
-        .replace("{NSTLIST}", "40")
-        .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
-        .replace("{TAU_T}", "0.5")
-        .replace("{TEMP}", str(temp))
-        .replace("{DISPCORR}", disp_corr)
-        .replace("{LINCS_ORDER}", lincs_order_str)
-        .replace("{LINCS_ITER}", lincs_iter_str)
-        .replace("{CONTINUATION}", "yes")
-        .replace("{GEN_VEL}", "no")
-        .replace("{GEN_TEMP_BLOCK}", "")
-    )
-    (out_dir / "nvt_therm.mdp").write_text(nvt_therm, encoding="utf-8")
     playlist.append("eq,nvt_therm.mdp")
 
-    # 5. Multi-stage NPT Restraint Decay at dt = 2 fs across all configured restraint_forces
     for idx, fc in enumerate(sorted_forces):
-        if idx == 0:
-            stage_ps = 500.0 if is_mem else 200.0
-            stage_tau_p = "2.0"
-            stage_tau_t = "0.5"
-        else:
-            stage_ps = 200.0 if is_mem else 100.0
-            stage_tau_p = str(tau_p)
-            stage_tau_t = "1.0"
-
-        stage_steps = str(int(round(stage_ps / 0.002)))
-        # For fc >= 250 hold all protein heavy atoms; for fc < 250 release sidechains and hold only Backbone + Ligand
+        stage_ps = (500.0 if is_membrane else 200.0) if idx == 0 else (200.0 if is_membrane else 100.0)
+        stage_tau_p = "2.0" if idx == 0 else common.tau_p
+        stage_tau_t = "0.5" if idx == 0 else common.tau_t
         define_macro = (
             f"-DPOSRES_{fc} -DPOSRES_LIG_{fc}"
             if fc >= 250
             else f"-DPOSRES_BB_{fc} -DPOSRES_LIG_{fc}"
         )
         stage_fname = f"npt_posres_{fc}.mdp"
-        npt_stage = (
-            npt_tpl.replace("{DEFINE}", define_macro)
-            .replace("{DT}", "0.002")
-            .replace("{NSTEPS}", stage_steps)
-            .replace("{NSTLIST}", "40")
-            .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
-            .replace("{TAU_T}", stage_tau_t)
-            .replace("{TEMP}", str(temp))
-            .replace("{PCOUPL}", "C-rescale")
-            .replace("{PCOUPL_TYPE}", pcoupl_type)
-            .replace("{TAU_P}", stage_tau_p)
-            .replace("{REF_P}", ref_p)
-            .replace("{COMPRESSIBILITY}", compressibility)
-            .replace("{DISPCORR}", disp_corr)
-            .replace("{LINCS_ORDER}", lincs_order_str)
-            .replace("{LINCS_ITER}", lincs_iter_str)
+        (out_dir / stage_fname).write_text(
+            _render_npt_stage(
+                npt_tpl,
+                define_macro,
+                "0.002",
+                str(int(round(stage_ps / 0.002))),
+                "40",
+                stage_tau_t,
+                stage_tau_p,
+                "com",
+                common,
+            ),
+            encoding="utf-8",
         )
-        (out_dir / stage_fname).write_text(npt_stage, encoding="utf-8")
         playlist.append(f"eq,{stage_fname}")
 
-    # 6. Unrestrained NPT Relaxation at dt = 2 fs (250 ps membrane / 200 ps water)
-    free_2fs_steps = "125000" if is_mem else "100000"
-    npt_free_2fs = (
-        npt_tpl.replace("{DEFINE}", "")
-        .replace("{DT}", "0.002")
-        .replace("{NSTEPS}", free_2fs_steps)
-        .replace("{NSTLIST}", "40")
-        .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
-        .replace("{TAU_T}", "1.0")
-        .replace("{TEMP}", str(temp))
-        .replace("{PCOUPL}", "C-rescale")
-        .replace("{PCOUPL_TYPE}", pcoupl_type)
-        .replace("{TAU_P}", str(tau_p))
-        .replace("{REF_P}", ref_p)
-        .replace("{COMPRESSIBILITY}", compressibility)
-        .replace("{DISPCORR}", disp_corr)
-        .replace("{LINCS_ORDER}", lincs_order_str)
-        .replace("{LINCS_ITER}", lincs_iter_str)
+    (out_dir / "npt_free_2fs.mdp").write_text(
+        _render_npt_stage(
+            npt_tpl,
+            "",
+            "0.002",
+            "125000" if is_membrane else "100000",
+            "40",
+            common.tau_t,
+            common.tau_p,
+            "no",
+            common,
+        ),
+        encoding="utf-8",
     )
-    (out_dir / "npt_free_2fs.mdp").write_text(npt_free_2fs, encoding="utf-8")
     playlist.append("eq,npt_free_2fs.mdp")
 
-    # 7. Final Unrestrained NPT Equilibration at target dt_ps (500 ps membrane / 200 ps water)
-    equil_ps = 500.0 if is_mem else 200.0
-    npt_equil_steps = int(round(equil_ps / dt_prod))
-    npt_equil = (
-        npt_tpl.replace("{DEFINE}", "")
-        .replace("{DT}", str(dt_ps))
-        .replace("{NSTEPS}", str(npt_equil_steps))
-        .replace("{NSTLIST}", nstlist_prod)
-        .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
-        .replace("{TAU_T}", "1.0")
-        .replace("{TEMP}", str(temp))
-        .replace("{PCOUPL}", "C-rescale")
-        .replace("{PCOUPL_TYPE}", pcoupl_type)
-        .replace("{TAU_P}", str(tau_p))
-        .replace("{REF_P}", ref_p)
-        .replace("{COMPRESSIBILITY}", compressibility)
-        .replace("{DISPCORR}", disp_corr)
-        .replace("{LINCS_ORDER}", lincs_order_str)
-        .replace("{LINCS_ITER}", lincs_iter_str)
+    equil_ps = 500.0 if is_membrane else 200.0
+    (out_dir / "npt_equil.mdp").write_text(
+        _render_npt_stage(
+            npt_tpl,
+            "",
+            str(dt_ps),
+            str(int(round(equil_ps / dt_prod))),
+            nstlist_prod,
+            common.tau_t,
+            common.tau_p,
+            "no",
+            common,
+        ),
+        encoding="utf-8",
     )
-    (out_dir / "npt_equil.mdp").write_text(npt_equil, encoding="utf-8")
     playlist.append("eq,npt_equil.mdp")
 
-    # 8. Production MD Template
     prod_steps = int(round((chunk_ns * 1000.0) / dt_prod))
     nstxout = max(1, min(int(round(10.0 / dt_prod)), prod_steps // 10))
     nstenergy = max(1, min(int(round(2.0 / dt_prod)), prod_steps // 10))
 
     prod_define = ""
+    prod_refcoord = "no"
     if prod_restraints_fc and float(prod_restraints_fc) > 0:
         prod_define = f"define                   = -DPOSRES_PROD_{int(float(prod_restraints_fc))}"
+        prod_refcoord = "com"
 
     prod_content = (
         prod_tpl.replace("{DEFINE}", prod_define)
@@ -239,15 +293,18 @@ def generate_mdp_protocol(
         .replace("{NSTXOUT}", str(nstxout))
         .replace("{NSTENERGY}", str(nstenergy))
         .replace("{NSTLIST}", nstlist_prod)
+        .replace("{VERLET_BUFFER_TOL}", common.verlet_tol)
         .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
-        .replace("{TEMP}", str(temp))
-        .replace("{PCOUPL_TYPE}", pcoupl_type)
-        .replace("{TAU_P}", str(tau_p))
-        .replace("{REF_P}", ref_p)
-        .replace("{COMPRESSIBILITY}", compressibility)
-        .replace("{DISPCORR}", disp_corr)
-        .replace("{LINCS_ORDER}", lincs_order_str)
-        .replace("{LINCS_ITER}", lincs_iter_str)
+        .replace("{TAU_T}", common.tau_t)
+        .replace("{TEMP}", common.temp_str)
+        .replace("{PCOUPL_TYPE}", common.pcoupl_type)
+        .replace("{TAU_P}", common.tau_p)
+        .replace("{REF_P}", common.ref_p)
+        .replace("{COMPRESSIBILITY}", common.compressibility)
+        .replace("{REFCOORD_SCALING}", prod_refcoord)
+        .replace("{DISPCORR}", common.disp_corr)
+        .replace("{LINCS_ORDER}", common.lincs_order)
+        .replace("{LINCS_ITER}", common.lincs_iter)
     )
     (out_dir / "prod.mdp").write_text(prod_content, encoding="utf-8")
     (out_dir / "protocol.txt").write_text("\n".join(playlist) + "\n", encoding="utf-8")
@@ -263,6 +320,8 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, required=True)
     parser.add_argument("--chunk_ns", type=float, required=True)
     parser.add_argument("--dt_ps", required=True)
+    parser.add_argument("--verlet_buffer_tol", required=True)
+    parser.add_argument("--tau_t", required=True)
     parser.add_argument("--compressibility", required=True)
     parser.add_argument("--tau_p", required=True)
     parser.add_argument("--disp_corr", required=True)
@@ -285,6 +344,8 @@ def main() -> None:
         temperature=float(args.temperature),
         chunk_ns=float(args.chunk_ns),
         dt_ps=str(args.dt_ps),
+        verlet_buffer_tol=str(args.verlet_buffer_tol),
+        tau_t=str(args.tau_t),
         compressibility_val=str(args.compressibility),
         tau_p=str(args.tau_p),
         disp_corr_val=str(args.disp_corr),

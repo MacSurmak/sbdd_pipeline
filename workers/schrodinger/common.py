@@ -15,6 +15,45 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from schrodinger import structure
+from schrodinger.structutils import build
+
+
+def reorder_structure_for_update_groups(
+    st: structure.Structure,
+) -> structure.Structure:
+    """
+    Reorders atoms of a small-molecule Schrödinger Structure so that every heavy atom
+    is immediately followed by its covalently bonded hydrogen atoms.
+    Guarantees contiguous X-H constraint groups (Update Groups) in GROMACS topologies
+    from the moment .mae and .sdf deliverables are born.
+    """
+    new_order: list[int] = []
+    visited: set[int] = set()
+    for atom in st.atom:
+        idx = int(atom.index)
+        if idx in visited or int(atom.atomic_number) == 1:
+            continue
+        new_order.append(idx)
+        visited.add(idx)
+        bonded_h = sorted(
+            int(nbr.index)
+            for nbr in atom.bonded_atoms
+            if int(nbr.atomic_number) == 1 and int(nbr.index) not in visited
+        )
+        for h_idx in bonded_h:
+            new_order.append(h_idx)
+            visited.add(h_idx)
+
+    for atom in st.atom:
+        idx = int(atom.index)
+        if idx not in visited:
+            new_order.append(idx)
+            visited.add(idx)
+
+    if new_order == list(range(1, st.atom_total + 1)):
+        return st
+    return build.reorder_atoms(st, new_order)
 
 
 def configure_schrodinger_Threading() -> None:

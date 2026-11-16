@@ -420,12 +420,23 @@ def build_dynamics_args(config: ConfigDict, project_dir: Path) -> list[str]:
         "chunk_size_ns",
         "replicates",
         "dt_ps",
+        "lincs_order",
+        "lincs_iter",
+        "verlet_buffer_tolerance",
+        "tau_t",
         "compressibility",
         "tau_p",
         "restraints_fc",
     ):
         if yaml_k not in prod_cfg or prod_cfg[yaml_k] is None:
             raise ValueError(f"FATAL: 'md_simulation.production.{yaml_k}' is required!")
+
+    if float(str(prod_cfg["verlet_buffer_tolerance"])) <= 0.0:
+        raise ValueError(
+            "FATAL: 'md_simulation.production.verlet_buffer_tolerance' must be positive!"
+        )
+    if float(str(prod_cfg["tau_t"])) <= 0.0:
+        raise ValueError("FATAL: 'md_simulation.production.tau_t' must be positive!")
 
     if float(str(prod_cfg["dt_ps"])) > 0.0025 and not bool(sys_build["hmr"]):
         raise ValueError(

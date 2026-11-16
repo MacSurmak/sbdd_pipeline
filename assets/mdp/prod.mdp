@@ -5,13 +5,13 @@ dt                       = {DT}
 nsteps                   = {NSTEPS}
 
 nstxout-compressed       = {NSTXOUT}
-nstcalcenergy            = 100
+nstcalcenergy            = 20
 nstenergy                = {NSTENERGY}
 nstlog                   = {NSTENERGY}
 
 cutoff-scheme            = Verlet
 nstlist                  = {NSTLIST}
-verlet-buffer-tolerance  = 0.005
+verlet-buffer-tolerance  = {VERLET_BUFFER_TOL}
 rlist                    = 1.0
 coulombtype              = PME
 rcoulomb                 = 1.0
@@ -23,7 +23,7 @@ pbc                      = xyz
 
 tcoupl                   = V-rescale
 tc-grps                  = {TC_GRPS}
-tau-t                    = 1.0 1.0
+tau-t                    = {TAU_T} {TAU_T}
 ref-t                    = {TEMP} {TEMP}
 
 pcoupl                   = C-rescale
@@ -31,7 +31,7 @@ pcoupltype               = {PCOUPL_TYPE}
 tau-p                    = {TAU_P}
 ref-p                    = {REF_P}
 compressibility          = {COMPRESSIBILITY}
-refcoord-scaling         = com
+refcoord-scaling         = {REFCOORD_SCALING}
 
 constraints              = h-bonds
 constraint-algorithm     = LINCS

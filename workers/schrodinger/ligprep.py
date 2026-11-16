@@ -27,6 +27,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from workers.schrodinger.common import (
     collect_scratch_logs,
     get_tool,
+    reorder_structure_for_update_groups,
     resolve_schrodinger_jobdb_env,
     run_schrodinger_cmd,
 )
@@ -111,7 +112,9 @@ def main() -> None:
             if t_name:
                 if t_name not in grouped_sts:
                     grouped_sts[t_name] = []
-                grouped_sts[t_name].append(st.copy())
+                grouped_sts[t_name].append(
+                    reorder_structure_for_update_groups(st.copy())
+                )
 
     receipt_lines: list[str] = []
     outdir_abs = Path(args.outdir).resolve()
