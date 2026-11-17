@@ -43,4 +43,4 @@ gen_vel                  = no
 
 nstcomm                  = 100
 comm-mode                = Linear
-comm-grps                = System
+comm-grps                = {TC_GRPS}

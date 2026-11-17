@@ -11,26 +11,20 @@ ARCHITECTURAL ROLE:
 """
 
 import argparse
+import math
 from pathlib import Path
-from typing import Final
 import parmed as pmd
 from parmed.tools import HMassRepartition
-from core.chem.constants import WATER_RESIDUES
-
-MASS_TO_ATOMIC_NUMBER: Final[tuple[tuple[float, int], ...]] = (
-    (0.5, 0),
-    (2.501, 1),
-    (13.0, 6),
-    (15.0, 7),
-    (17.5, 8),
-    (20.0, 9),
-    (23.5, 11),
-    (25.5, 12),
-    (31.5, 15),
-    (33.5, 16),
-    (37.0, 17),
-    (41.0, 19),
-    (85.0, 35),
+from parmed.topologyobjects import (
+    DihedralType,
+    DihedralTypeList,
+    NonbondedException,
+    NonbondedExceptionType,
+)
+from core.chem.constants import (
+    MASS_TO_ATOMIC_NUMBER,
+    SIGMA_TO_RMIN_FACTOR,
+    WATER_RESIDUES,
 )
 
 
@@ -143,6 +137,83 @@ def _verify_no_detached_caps(topol_text: str) -> None:
         )
 
 
+def _extract_dihedral_14_scaling(
+    dtype: DihedralType | DihedralTypeList,
+) -> tuple[float, float]:
+    """Extracts and validates positive (scnb, scee) 1-4 scaling factors from a dihedral type."""
+    terms: list[DihedralType] = (
+        list(dtype) if isinstance(dtype, DihedralTypeList) else [dtype]
+    )
+    scnb_vals: set[float] = set()
+    scee_vals: set[float] = set()
+    for dt in terms:
+        scnb_f = float(dt.scnb)
+        scee_f = float(dt.scee)
+        if scnb_f <= 0.0 or scee_f <= 0.0:
+            raise ValueError(
+                f"FATAL: Non-positive 1-4 scaling factor (SCNB={scnb_f}, SCEE={scee_f}) in dihedral type {dt}!"
+            )
+        scnb_vals.add(round(scnb_f, 6))
+        scee_vals.add(round(scee_f, 6))
+
+    if len(scnb_vals) != 1 or len(scee_vals) != 1:
+        raise ValueError(
+            f"FATAL: Inconsistent 1-4 scaling factors within multi-term dihedral: SCNB={scnb_vals}, SCEE={scee_vals}!"
+        )
+    return next(iter(scnb_vals)), next(iter(scee_vals))
+
+
+def _populate_explicit_14_adjusts(struct: pmd.Structure) -> None:
+    """
+    Populates `struct.adjusts` and `struct.adjust_types` directly from active 1-4
+    dihedrals (`not d.ignore_end and not d.improper`) using exact per-dihedral SCNB
+    and SCEE scaling factors so ParmEd natively exports explicit 1-4 pairs (`gen-pairs = no`).
+    """
+    if struct.adjusts:
+        return
+
+    seen_pairs: dict[tuple[int, int], tuple[float, float]] = {}
+    exc_type_cache: dict[tuple[float, float, float], NonbondedExceptionType] = {}
+
+    for d in struct.dihedrals:
+        if d.ignore_end or d.improper or d.type is None:
+            continue
+        a1 = d.atom1
+        a4 = d.atom4
+        if a1 in a4.bond_partners or a1 in a4.angle_partners:
+            continue
+
+        scnb, scee = _extract_dihedral_14_scaling(d.type)
+        i1 = int(a1.idx)
+        i4 = int(a4.idx)
+        pair_key = (i1, i4) if i1 < i4 else (i4, i1)
+
+        if pair_key in seen_pairs:
+            prev_scnb, prev_scee = seen_pairs[pair_key]
+            if abs(prev_scnb - scnb) > 1e-4 or abs(prev_scee - scee) > 1e-4:
+                raise ValueError(
+                    f"FATAL: Conflicting 1-4 scaling factors on atom pair {pair_key}: "
+                    f"({prev_scnb}, {prev_scee}) vs ({scnb}, {scee})!"
+                )
+            continue
+
+        seen_pairs[pair_key] = (scnb, scee)
+        sig_comb = 0.5 * (float(a1.sigma_14) + float(a4.sigma_14))
+        rmin_comb = sig_comb * SIGMA_TO_RMIN_FACTOR
+        eps_comb = math.sqrt(float(a1.epsilon_14) * float(a4.epsilon_14)) / scnb
+        chgscale = 1.0 / scee
+
+        cache_key = (round(rmin_comb, 8), round(eps_comb, 8), round(chgscale, 8))
+        if cache_key not in exc_type_cache:
+            nbet = NonbondedExceptionType(
+                rmin_comb, eps_comb, chgscale, list=struct.adjust_types
+            )
+            struct.adjust_types.append(nbet)
+            exc_type_cache[cache_key] = nbet
+
+        struct.adjusts.append(NonbondedException(a1, a4, exc_type_cache[cache_key]))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Convert Amber Topology to GROMACS via ParmEd"
@@ -179,6 +250,7 @@ def main() -> None:
             _apply_and_verify_hmr(struct, args.hmr_mass)
         _verify_and_neutralize_charges(struct)
 
+    _populate_explicit_14_adjusts(struct)
     struct.save(args.out_top, format="gromacs", overwrite=True)
     topol_text = Path(args.out_top).read_text(encoding="utf-8", errors="ignore")
     _verify_no_detached_caps(topol_text)

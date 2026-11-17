@@ -160,6 +160,28 @@ WATER_MOLARITY: Final[float] = 55.5084
 # Boltzmann constant in kcal / (mol * K) for Free Energy Surface (FES) and MM-PBSA weighting.
 BOLTZMANN_KCAL_MOL_K: Final[float] = 0.001987204
 
+# Geometric conversion factors between Lennard-Jones sigma and AMBER Rmin parameters.
+NM_TO_ANGSTROM: Final[float] = 10.0
+SIGMA_TO_RMIN_FACTOR: Final[float] = 2.0 ** (1.0 / 6.0)
+SIGMA_TO_RMIN_HALF_FACTOR: Final[float] = (2.0 ** (1.0 / 6.0)) / 2.0
+
+# Upper mass bounds (Da) to IUPAC atomic numbers (Z) for pre-HMR topology perception.
+MASS_TO_ATOMIC_NUMBER: Final[tuple[tuple[float, int], ...]] = (
+    (0.5, 0),
+    (2.501, 1),
+    (13.0, 6),
+    (15.0, 7),
+    (17.5, 8),
+    (20.0, 9),
+    (23.5, 11),
+    (25.5, 12),
+    (31.5, 15),
+    (33.5, 16),
+    (37.0, 17),
+    (41.0, 19),
+    (85.0, 35),
+)
+
 
 def deduce_atom_element(atom_name: str, explicit_element: str) -> str:
     """

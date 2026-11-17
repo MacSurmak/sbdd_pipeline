@@ -15,12 +15,19 @@ import argparse
 import math
 from pathlib import Path
 from typing import List
+from openff.interchange import Interchange
 from openff.toolkit import ForceField, Molecule
 from openff.toolkit.utils.nagl_wrapper import NAGLToolkitWrapper
 from openff.toolkit.utils.toolkits import GLOBAL_TOOLKIT_REGISTRY
 from openff.units import unit
 from rdkit import Chem
-from core.chem.constants import ALPHANUMERIC, AMBER_RESERVED_TYPES, SAFE_PREFIXES
+from core.chem.constants import (
+    ALPHANUMERIC,
+    AMBER_RESERVED_TYPES,
+    NM_TO_ANGSTROM,
+    SAFE_PREFIXES,
+    SIGMA_TO_RMIN_HALF_FACTOR,
+)
 from core.chem.formats.sdf import read_first_sdf_mol
 
 
@@ -83,6 +90,69 @@ def load_external_crg_charges(charges_path: Path, expected_atoms: int) -> List[f
             f"FATAL: Charge count mismatch in {charges_path.name}: expected {expected_atoms}, found {len(charges)}"
         )
     return charges
+
+
+def _extract_amber_improper_params(
+    mol: Molecule,
+    interchange: Interchange,
+    atom_types: list[str],
+) -> dict[tuple[str, str, str, str], tuple[float, float, int]]:
+    """
+    Reduces 3-fold SMIRNOFF trefoil improper torsions into canonical single-path AMBER
+    IMPROPER parameters by summing the barrier heights of all trefoil permutations
+    sharing the same central hub and peripheral atom quartet.
+    """
+    if "ImproperTorsions" not in interchange.collections:
+        return {}
+
+    impr_coll = interchange.collections["ImproperTorsions"]
+    adjacency: dict[int, set[int]] = {idx: set() for idx in range(mol.n_atoms)}
+    for bond in mol.bonds:
+        adjacency[bond.atom1_index].add(bond.atom2_index)
+        adjacency[bond.atom2_index].add(bond.atom1_index)
+
+    quartet_accum: dict[tuple[int, int, int, int], tuple[float, float, int]] = {}
+    for top_key, pot_key in impr_coll.key_map.items():
+        quartet = list(top_key.atom_indices)
+        pot = impr_coll.potentials[pot_key]
+        k_val = float(pot.parameters["k"].m_as("kilocalorie / mole"))
+        period = int(pot.parameters["periodicity"])
+        phase = float(pot.parameters["phase"].m_as("degree"))
+
+        central_cands = [
+            a
+            for a in quartet
+            if sum(bool(other in adjacency[a]) for other in quartet if other != a) == 3
+        ]
+        cent_atom = central_cands[0] if len(central_cands) == 1 else quartet[1]
+        periph = sorted([a for a in quartet if a != cent_atom])
+        if len(periph) != 3:
+            raise ValueError(
+                f"FATAL: Invalid improper torsion quartet {quartet} around central atom {cent_atom}!"
+            )
+
+        canon_atoms = (periph[0], periph[1], cent_atom, periph[2])
+        if canon_atoms not in quartet_accum:
+            quartet_accum[canon_atoms] = (k_val, phase, period)
+        else:
+            prev_k, prev_phase, prev_period = quartet_accum[canon_atoms]
+            if abs(prev_phase - phase) > 1e-4 or prev_period != period:
+                raise ValueError(
+                    f"FATAL: Inconsistent phase or periodicity across SMIRNOFF trefoil impropers for atoms {canon_atoms}!"
+                )
+            quartet_accum[canon_atoms] = (prev_k + k_val, phase, period)
+
+    impr_params: dict[tuple[str, str, str, str], tuple[float, float, int]] = {}
+    for (p0, p1, cent, p2), (k_sum, phase, period) in quartet_accum.items():
+        type_key = (
+            atom_types[p0],
+            atom_types[p1],
+            atom_types[cent],
+            atom_types[p2],
+        )
+        impr_params[type_key] = (k_sum, phase, period)
+
+    return impr_params
 
 
 def main() -> None:
@@ -187,7 +257,7 @@ def main() -> None:
         sig_nm = float(pot.parameters["sigma"].m_as("nanometer"))
         eps_kcal = float(pot.parameters["epsilon"].m_as("kilocalorie / mole"))
         mass = float(mol.atoms[idx].mass.m_as("dalton"))
-        r_star_ang = (sig_nm * 10.0) * (2.0 ** (1.0 / 6.0)) / 2.0
+        r_star_ang = (sig_nm * NM_TO_ANGSTROM) * SIGMA_TO_RMIN_HALF_FACTOR
         type_params[t_name] = {
             "mass": mass,
             "r_star": r_star_ang,
@@ -234,36 +304,7 @@ def main() -> None:
             dihe_params[d_key] = []
         dihe_params[d_key].append((idivf, k_val, phase, period))
 
-    impr_params: dict[tuple[str, str, str, str], tuple[float, float, int]] = {}
-    if "ImproperTorsions" in interchange.collections:
-        impr_coll = interchange.collections["ImproperTorsions"]
-        adjacency: dict[int, set[int]] = {idx: set() for idx in range(mol.n_atoms)}
-        for bond in mol.bonds:
-            adjacency[bond.atom1_index].add(bond.atom2_index)
-            adjacency[bond.atom2_index].add(bond.atom1_index)
-
-        for top_key, pot_key in impr_coll.key_map.items():
-            quartet = list(top_key.atom_indices)
-            pot = impr_coll.potentials[pot_key]
-            k_val = float(pot.parameters["k"].m_as("kilocalorie / mole"))
-            period = int(pot.parameters["periodicity"])
-            phase = float(pot.parameters["phase"].m_as("degree"))
-
-            central_cands = [
-                a
-                for a in quartet
-                if sum(bool(other in adjacency[a]) for other in quartet if other != a)
-                == 3
-            ]
-            cent_atom = central_cands[0] if len(central_cands) == 1 else quartet[1]
-            periph = sorted([a for a in quartet if a != cent_atom])
-            t1, t2, t3, t4 = (
-                atom_types[periph[0]],
-                atom_types[periph[1]],
-                atom_types[cent_atom],
-                atom_types[periph[2]],
-            )
-            impr_params[(t1, t2, t3, t4)] = (k_val * 2.0, phase, period)
+    impr_params = _extract_amber_improper_params(mol, interchange, atom_types)
 
     clean_res = args.res_name[:4].upper()
     conf = mol.conformers[0]

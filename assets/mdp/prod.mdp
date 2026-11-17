@@ -41,5 +41,5 @@ lincs-iter               = {LINCS_ITER}
 
 nstcomm                  = 100
 comm-mode                = Linear
-comm-grps                = System
+comm-grps                = {TC_GRPS}
 gen_vel                  = no
