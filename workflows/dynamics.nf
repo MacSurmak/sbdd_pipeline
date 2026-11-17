@@ -16,22 +16,25 @@ workflow DYNAMICS_WF {
     ch_systems_to_simulate = Channel.fromList(systemsList).map { target ->
         def meta = [
             id: target.id,
-            project: params.project_name,
-            replicates: target.reps_to_run
+            project: params.project_name
         ]
         def gro = file(target.gro).toAbsolutePath()
         def top = file(target.top).toAbsolutePath()
         def ndx = file(target.ndx).toAbsolutePath()
         def posre_files = target.posre_files.collect { file(it).toAbsolutePath() }
 
-        [ meta, gro, top, ndx, posre_files ]
+        [ meta, target.reps_to_run, gro, top, ndx, posre_files ]
     }
 
-    ch_md_protocol = Channel.fromPath("${cfg.md_protocol}/*", checkIfExists: true).collect()
+    ch_eq_protocol = Channel.fromPath("${cfg.md_protocol}/*", checkIfExists: true)
+        .filter { it.name != 'prod.mdp' }
+        .toSortedList { a, b -> a.name <=> b.name }
+    ch_prod_protocol = Channel.value(file("${cfg.md_protocol}/prod.mdp", checkIfExists: true))
 
     RUN_CHUNKED_MD(
         ch_systems_to_simulate,
-        ch_md_protocol,
+        ch_eq_protocol,
+        ch_prod_protocol,
         cfg
     )
 }
