@@ -107,6 +107,13 @@ def migrate_schema(engine: Engine) -> None:
                 "ALTER TABLE systems ADD COLUMN path_dry_prmtop VARCHAR"
             )
 
+        cursor_sub = conn.exec_driver_sql("PRAGMA table_info(substances)")
+        existing_sub_cols = {row[1] for row in cursor_sub.fetchall()}
+        if existing_sub_cols and "batch_id" not in existing_sub_cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE substances ADD COLUMN batch_id VARCHAR"
+            )
+
         cursor_st = conn.exec_driver_sql("PRAGMA table_info(substance_states)")
         existing_st_cols = {row[1] for row in cursor_st.fetchall()}
         if existing_st_cols:
@@ -149,8 +156,17 @@ def migrate_schema(engine: Engine) -> None:
         if "substance_state_id" in dp_cols and dp_cols["substance_state_id"] == 1:
             conn.exec_driver_sql("DROP TABLE docked_poses")
             DockedPose.__table__.create(bind=conn)
-        elif "mol_block" in dp_cols:
-            conn.exec_driver_sql("ALTER TABLE docked_poses DROP COLUMN mol_block")
+        else:
+            if "mol_block" in dp_cols:
+                conn.exec_driver_sql("ALTER TABLE docked_poses DROP COLUMN mol_block")
+            if dp_cols and "cnn_affinity" not in dp_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE docked_poses ADD COLUMN cnn_affinity FLOAT"
+                )
+            if dp_cols and "consensus_score" not in dp_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE docked_poses ADD COLUMN consensus_score FLOAT"
+                )
         if dp_cols:
             conn.exec_driver_sql(
                 "UPDATE docked_poses SET substance_state_id = NULL WHERE substance_state_id IN ("

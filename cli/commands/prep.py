@@ -299,28 +299,40 @@ def run_prep(
                 sub_obj = session.query(Substance).filter_by(inchikey=inchikey).first()
 
             if sub_obj:
+                state_dir = (
+                    cwd / "substances" / sub_obj.inchikey / "states" / state_hash
+                )
+                state_dir.mkdir(parents=True, exist_ok=True)
+                state_sdf_file = state_dir / f"{res_clean}_state.sdf"
+                state_sdf_resolved = str(state_sdf_file.resolve())
+
                 state_entity = (
                     session.query(SubstanceState)
                     .filter_by(substance_id=sub_obj.id, state_hash=state_hash)
                     .first()
                 )
                 if not state_entity:
-                    state_dir = (
-                        cwd / "substances" / sub_obj.inchikey / "states" / state_hash
-                    )
-                    state_dir.mkdir(parents=True, exist_ok=True)
-                    state_sdf_file = state_dir / f"{res_clean}_state.sdf"
                     shutil.copy2(str(sdf_path), str(state_sdf_file))
-
                     state_entity = SubstanceState(
                         substance_id=sub_obj.id,
                         state_hash=state_hash,
                         isomeric_smiles=isomeric_smiles,
                         formal_charge=formal_charge,
                         state="ready",
-                        path_sdf=str(state_sdf_file.resolve()),
+                        path_sdf=state_sdf_resolved,
                     )
                     session.add(state_entity)
+                    session.flush()
+                elif (
+                    state_entity.state == "raw"
+                    or state_entity.path_sdf != state_sdf_resolved
+                    or not state_sdf_file.exists()
+                ):
+                    shutil.copy2(str(sdf_path), str(state_sdf_file))
+                    state_entity.isomeric_smiles = isomeric_smiles
+                    state_entity.formal_charge = formal_charge
+                    state_entity.path_sdf = state_sdf_resolved
+                    state_entity.state = "ready"
                     session.flush()
 
                 pose_obj = session.query(Pose).filter_by(name=p_name).first()

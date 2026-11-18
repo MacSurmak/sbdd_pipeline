@@ -21,6 +21,7 @@ WHY THIS MODULE IS CRITICAL:
 =========================================================================================
 """
 
+import itertools
 import math
 from pathlib import Path
 import re
@@ -152,6 +153,71 @@ def transfer_array_to_template(
     return res_mol
 
 
+def _match_attached_hydrogens(
+    tmpl_mol: Chem.Mol,
+    tmpl_conf: Chem.Conformer,
+    src_conf: Chem.Conformer,
+    orig_t: int,
+    orig_s: int,
+    tmpl_hs: list[int],
+    src_hs: list[int],
+    heavy_map: dict[int, int],
+) -> list[tuple[int, int]]:
+    """
+    Deterministically pairs template hydrogen indices (`tmpl_hs`) with source hydrogen
+    indices (`src_hs`) attached to mapped heavy atoms (`orig_t` -> `orig_s`), preserving
+    tetrahedral stereochemical handedness (`signed_chiral_volume`) and minimizing 3D distance.
+    """
+    n_h = len(tmpl_hs)
+    if n_h == 1:
+        return [(tmpl_hs[0], src_hs[0])]
+
+    perms: list[tuple[int, ...]] = list(itertools.permutations(src_hs))
+    valid_perms: list[tuple[int, ...]] = []
+
+    if n_h == 2:
+        heavy_nbrs_t = [
+            nbr.GetIdx()
+            for nbr in tmpl_mol.GetAtomWithIdx(orig_t).GetNeighbors()
+            if nbr.GetAtomicNum() > 1 and nbr.GetIdx() in heavy_map
+        ]
+        if len(heavy_nbrs_t) == 2:
+            ref_vol = signed_chiral_volume(
+                tmpl_conf, orig_t, [heavy_nbrs_t[0], heavy_nbrs_t[1], tmpl_hs[0]]
+            )
+            if abs(ref_vol) > 0.01:
+                s_hv0 = heavy_map[heavy_nbrs_t[0]]
+                s_hv1 = heavy_map[heavy_nbrs_t[1]]
+                for p in perms:
+                    cand_vol = signed_chiral_volume(
+                        src_conf, orig_s, [s_hv0, s_hv1, p[0]]
+                    )
+                    if float(np.sign(cand_vol)) == float(np.sign(ref_vol)):
+                        valid_perms.append(p)
+    elif n_h == 3:
+        ref_vol = signed_chiral_volume(tmpl_conf, orig_t, tmpl_hs[:3])
+        if abs(ref_vol) > 0.01:
+            for p in perms:
+                cand_vol = signed_chiral_volume(src_conf, orig_s, list(p[:3]))
+                if float(np.sign(cand_vol)) == float(np.sign(ref_vol)):
+                    valid_perms.append(p)
+
+    candidates = valid_perms if valid_perms else perms
+    best_perm = candidates[0]
+    best_d2 = float("inf")
+    for p in candidates:
+        d2 = 0.0
+        for th_i, sh_i in zip(tmpl_hs, p):
+            pt = tmpl_conf.GetAtomPosition(th_i)
+            ps = src_conf.GetAtomPosition(sh_i)
+            d2 += (pt.x - ps.x) ** 2 + (pt.y - ps.y) ** 2 + (pt.z - ps.z) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_perm = p
+
+    return list(zip(tmpl_hs, best_perm))
+
+
 def transfer_coordinates_to_template(
     template_mol: Chem.Mol,
     source_mol: Chem.Mol,
@@ -161,7 +227,8 @@ def transfer_coordinates_to_template(
     Single Source of Truth for Chemical Topology Restoration & Coordinate Transfer
     between RDKit Chem.Mol conformations (Glide, Uni-Dock, GNINA, tLEaP).
     Evaluates all symmetry automorphisms, enforces chiral volume parity, selects minimal
-    in-situ RMSD, and reconstructs missing non-polar hydrogens when requested.
+    in-situ RMSD, transfers explicit hydrogens, and reconstructs missing non-polar
+    hydrogens when requested.
     """
     if template_mol is None or source_mol is None:
         raise ValueError(
@@ -169,16 +236,30 @@ def transfer_coordinates_to_template(
         )
 
     tmpl = Chem.Mol(template_mol)
+    tmpl_conf = tmpl.GetConformer()
     tmpl_n_atoms = tmpl.GetNumAtoms()
     res_mol = Chem.Mol(tmpl)
     res_conf = res_mol.GetConformer()
 
-    src_conf = source_mol.GetConformer()
-    src_n_atoms = source_mol.GetNumAtoms()
+    src = Chem.Mol(source_mol)
+    src_conf = src.GetConformer()
+    src_n_atoms = src.GetNumAtoms()
 
     tmpl_elements = [a.GetSymbol().upper() for a in tmpl.GetAtoms()]
-    src_elements = [a.GetSymbol().upper() for a in source_mol.GetAtoms()]
-    direct_possible = src_n_atoms == tmpl_n_atoms and tmpl_elements == src_elements
+    src_elements = [a.GetSymbol().upper() for a in src.GetAtoms()]
+    tmpl_edges = {
+        (min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()), max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()))
+        for b in tmpl.GetBonds()
+    }
+    src_edges = {
+        (min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()), max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()))
+        for b in src.GetBonds()
+    }
+    direct_possible = (
+        src_n_atoms == tmpl_n_atoms
+        and tmpl_elements == src_elements
+        and tmpl_edges == src_edges
+    )
 
     if direct_possible and not relax_missing_hydrogens:
         for i in range(tmpl_n_atoms):
@@ -187,9 +268,11 @@ def transfer_coordinates_to_template(
     else:
         for idx, a in enumerate(tmpl.GetAtoms()):
             a.SetIntProp("_orig_idx", idx)
+        for idx, a in enumerate(src.GetAtoms()):
+            a.SetIntProp("_orig_src_idx", idx)
 
         tmpl_heavy = Chem.RemoveHs(tmpl, sanitize=False)
-        src_heavy = Chem.RemoveHs(source_mol, sanitize=False)
+        src_heavy = Chem.RemoveHs(src, sanitize=False)
 
         n_tmpl_h = tmpl_heavy.GetNumAtoms()
         n_src_h = src_heavy.GetNumAtoms()
@@ -257,29 +340,76 @@ def transfer_coordinates_to_template(
         heavy_map: dict[int, int] = {}
         for t_idx, s_idx in enumerate(best_match):
             orig_t = tmpl_heavy.GetAtomWithIdx(t_idx).GetIntProp("_orig_idx")
-            heavy_map[orig_t] = s_idx
-            pos = src_h_conf.GetAtomPosition(s_idx)
+            orig_s = src_heavy.GetAtomWithIdx(s_idx).GetIntProp("_orig_src_idx")
+            heavy_map[orig_t] = orig_s
+            pos = src_conf.GetAtomPosition(orig_s)
             res_conf.SetAtomPosition(orig_t, pos)
 
-        if src_n_atoms < tmpl_n_atoms and relax_missing_hydrogens:
-            temp_h = Chem.RemoveHs(res_mol)
-            temp_h = Chem.AddHs(temp_h, addCoords=True)
-            temp_c = temp_h.GetConformer()
-            for orig_t in heavy_map:
-                tmpl_hs = [
+        rebuilt_mol: Chem.Mol | None = None
+        rebuilt_conf: Chem.Conformer | None = None
+        heavy_orig_to_rebuilt: dict[int, int] = {}
+        if relax_missing_hydrogens:
+            added_h_mol = Chem.AddHs(Chem.RemoveHs(res_mol), addCoords=True)
+            if added_h_mol is None:
+                raise ValueError(
+                    "FATAL: Chem.AddHs failed to reconstruct explicit hydrogens!"
+                )
+            rebuilt_mol = added_h_mol
+            rebuilt_conf = added_h_mol.GetConformer()
+            for r_idx, r_atom in enumerate(added_h_mol.GetAtoms()):
+                if r_atom.HasProp("_orig_idx"):
+                    heavy_orig_to_rebuilt[r_atom.GetIntProp("_orig_idx")] = r_idx
+
+        for orig_t, orig_s in heavy_map.items():
+            tmpl_hs = [
+                nbr.GetIdx()
+                for nbr in tmpl.GetAtomWithIdx(orig_t).GetNeighbors()
+                if nbr.GetAtomicNum() == 1
+            ]
+            if not tmpl_hs:
+                continue
+            src_hs = [
+                nbr.GetIdx()
+                for nbr in src.GetAtomWithIdx(orig_s).GetNeighbors()
+                if nbr.GetAtomicNum() == 1
+            ]
+            if len(src_hs) == len(tmpl_hs):
+                h_pairs = _match_attached_hydrogens(
+                    tmpl,
+                    tmpl_conf,
+                    src_conf,
+                    orig_t,
+                    orig_s,
+                    tmpl_hs,
+                    src_hs,
+                    heavy_map,
+                )
+                for th_i, sh_i in h_pairs:
+                    res_conf.SetAtomPosition(th_i, src_conf.GetAtomPosition(sh_i))
+            elif (
+                relax_missing_hydrogens
+                and rebuilt_mol is not None
+                and rebuilt_conf is not None
+            ):
+                r_parent_idx = heavy_orig_to_rebuilt[orig_t]
+                r_hs = [
                     nbr.GetIdx()
-                    for nbr in tmpl.GetAtomWithIdx(orig_t).GetNeighbors()
+                    for nbr in rebuilt_mol.GetAtomWithIdx(r_parent_idx).GetNeighbors()
                     if nbr.GetAtomicNum() == 1
                 ]
-                temp_hs = [
-                    nbr.GetIdx()
-                    for nbr in temp_h.GetAtomWithIdx(orig_t).GetNeighbors()
-                    if nbr.GetAtomicNum() == 1
-                ]
-                for k in range(min(len(tmpl_hs), len(temp_hs))):
-                    res_conf.SetAtomPosition(
-                        tmpl_hs[k], temp_c.GetAtomPosition(temp_hs[k])
+                if len(r_hs) < len(tmpl_hs):
+                    raise ValueError(
+                        f"FATAL: Reconstructed heavy atom {orig_t + 1} has {len(r_hs)} H atoms, expected {len(tmpl_hs)}!"
                     )
+                for k, th_i in enumerate(tmpl_hs):
+                    res_conf.SetAtomPosition(
+                        th_i, rebuilt_conf.GetAtomPosition(r_hs[k])
+                    )
+            else:
+                raise ValueError(
+                    f"FATAL: Heavy atom {orig_t + 1} in source molecule has {len(src_hs)} hydrogen(s), "
+                    f"expected {len(tmpl_hs)} (and relax_missing_hydrogens=False)!"
+                )
 
     for prop in source_mol.GetPropNames():
         res_mol.SetProp(prop, source_mol.GetProp(prop))

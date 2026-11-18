@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-MODULE: workers.param.openff
+MODULE: workers.param.openff_param
 =========================================================================================
 ARCHITECTURAL ROLE:
   Translates OpenFF Sage SMIRNOFF potentials into AMBER `mol2` and `frcmod` formats.

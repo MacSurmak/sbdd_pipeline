@@ -16,7 +16,7 @@ process PARAMETRIZE_SUBSTANCE_OPENFF {
     def charges_arg = (charges_crg && charges_crg.name != 'NO_CHARGES') ? "--charges ${charges_crg}" : ""
     def ff_file = meta.forcefield.endsWith('.offxml') ? meta.forcefield : "${meta.forcefield}.offxml"
     """
-    python3 ${projectDir}/workers/param/openff.py \\
+    python3 ${projectDir}/workers/param/openff_param.py \\
         --sdf ${base_sdf} \\
         --charge ${meta.charge} \\
         --res_name "${meta.res_name}" \\
