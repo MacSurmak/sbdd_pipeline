@@ -95,14 +95,19 @@ def cmd_prepwizard(args: argparse.Namespace) -> None:
         st.extend(next_st)
 
     for idx, item in enumerate(poses_spec):
-        is_ion = bool(item["is_ion"]) if "is_ion" in item else False
+        for req_k in ("res_name", "pose_name", "chain_id", "resnum", "is_ion"):
+            if req_k not in item:
+                raise KeyError(
+                    f"FATAL: Required key '{req_k}' missing in {spec_path} entry {idx}!"
+                )
+        is_ion = bool(item["is_ion"])
         if is_ion:
             continue
 
         res_clean = str(item["res_name"]).strip().upper()
         pose_name = str(item["pose_name"])
-        req_chain = item["chain_id"] if "chain_id" in item else None
-        req_resnum = item["resnum"] if "resnum" in item else None
+        req_chain = item["chain_id"]
+        req_resnum = item["resnum"]
 
         candidate_residues = [
             r for r in st.residue if r.pdbres.strip().upper() == res_clean
@@ -117,11 +122,19 @@ def cmd_prepwizard(args: argparse.Namespace) -> None:
         if req_resnum is not None:
             for r in candidate_residues:
                 if r.resnum == int(req_resnum) and (
-                    not req_chain or r.chain.strip() == req_chain
+                    not req_chain or r.chain.strip() == str(req_chain).strip()
                 ):
                     matched_res = r
                     break
-        if matched_res is None:
+            if matched_res is None:
+                raise ValueError(
+                    f"FATAL: Residue '{res_clean}' at {req_chain}:{req_resnum} for pose '{pose_name}' not found in {complex_path.name}!"
+                )
+        else:
+            if len(candidate_residues) != 1:
+                raise ValueError(
+                    f"FATAL: Ambiguous residue '{res_clean}' ({len(candidate_residues)} copies) without resnum for pose '{pose_name}'!"
+                )
             matched_res = candidate_residues[0]
 
         orig_chain = matched_res.chain
@@ -164,7 +177,17 @@ def cmd_prepwizard(args: argparse.Namespace) -> None:
                 f"FATAL: Aqueous Epik failed to produce protonated structure for '{res_clean}' ({pose_name}): {het_out_mae}"
             )
 
-        epik_het = structure.StructureReader.read(str(het_out_mae))
+        with structure.StructureReader(str(het_out_mae)) as epik_reader:
+            epik_sts = list(epik_reader)
+        if not epik_sts:
+            raise ValueError(
+                f"FATAL: Epik returned zero structures for '{res_clean}' ({pose_name}) in {het_out_mae}!"
+            )
+        epik_het = epik_sts[0]
+        if len(epik_het.molecule) != 1:
+            raise ValueError(
+                f"FATAL: Epik output for '{res_clean}' ({pose_name}) resolved to {len(epik_het.molecule)} molecules!"
+            )
         for atom_obj in epik_het.atom:
             atom_obj.chain = orig_chain
             atom_obj.resnum = orig_resnum

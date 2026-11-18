@@ -201,6 +201,7 @@ def run_prep(
 
     # Execute Nextflow (Purge stale receipts to prevent cross-run pollution)
     (cwd / "prep_receipt.tsv").unlink(missing_ok=True)
+    (cwd / "prep_poses_receipt.tsv").unlink(missing_ok=True)
     (cwd / "prep_ligand_receipt.tsv").unlink(missing_ok=True)
 
     nf_args.extend(["--plan", str(plan_file.resolve())])
@@ -262,13 +263,15 @@ def run_prep(
     # Synchronize microstates and poses prepared by PrepWizard
     poses_receipt = cwd / "prep_poses_receipt.tsv"
     if rec_plan and poses_receipt.exists() and poses_receipt.stat().st_size > 0:
-        for line in poses_receipt.read_text().strip().splitlines():
+        for line in poses_receipt.read_text(encoding="utf-8").strip().splitlines():
             if not line.strip():
                 continue
             parts = line.split("\t")
             if len(parts) < 6:
-                continue
-            p_name, inchikey, res_clean, charge_str, rel_sdf, rel_mae = parts
+                raise ValueError(
+                    f"FATAL: Corrupted line in {poses_receipt}: '{line}'. Expected 6 tab-separated fields."
+                )
+            p_name, inchikey, res_clean, _charge_str, rel_sdf, rel_mae = parts
             sdf_path = (
                 (cwd / rel_sdf).resolve()
                 if not Path(rel_sdf).is_absolute()
@@ -281,12 +284,18 @@ def run_prep(
             )
 
             if not sdf_path.exists() or sdf_path.stat().st_size == 0:
-                continue
+                raise FileNotFoundError(
+                    f"FATAL: Prepared pose SDF missing or empty for '{p_name}': {sdf_path}"
+                )
+            if not mae_path.exists() or mae_path.stat().st_size == 0:
+                raise FileNotFoundError(
+                    f"FATAL: Prepared pose MAE missing or empty for '{p_name}': {mae_path}"
+                )
 
             (
                 parent_inchikey,
-                parent_smiles,
-                mol_name,
+                _parent_smiles,
+                _mol_name,
                 state_hash,
                 isomeric_smiles,
                 formal_charge,
@@ -297,52 +306,57 @@ def run_prep(
             )
             if not sub_obj:
                 sub_obj = session.query(Substance).filter_by(inchikey=inchikey).first()
-
-            if sub_obj:
-                state_dir = (
-                    cwd / "substances" / sub_obj.inchikey / "states" / state_hash
+            if not sub_obj:
+                raise KeyError(
+                    f"FATAL: Prepared pose '{p_name}' references unknown Substance InChIKey '{parent_inchikey}' / '{inchikey}'!"
                 )
-                state_dir.mkdir(parents=True, exist_ok=True)
-                state_sdf_file = state_dir / f"{res_clean}_state.sdf"
-                state_sdf_resolved = str(state_sdf_file.resolve())
 
-                state_entity = (
-                    session.query(SubstanceState)
-                    .filter_by(substance_id=sub_obj.id, state_hash=state_hash)
-                    .first()
+            state_dir = (
+                cwd / "substances" / sub_obj.inchikey / "states" / state_hash
+            )
+            state_dir.mkdir(parents=True, exist_ok=True)
+            state_sdf_file = state_dir / f"{res_clean}_state.sdf"
+            state_sdf_resolved = str(state_sdf_file.resolve())
+
+            state_entity = (
+                session.query(SubstanceState)
+                .filter_by(substance_id=sub_obj.id, state_hash=state_hash)
+                .first()
+            )
+            if not state_entity:
+                shutil.copy2(str(sdf_path), str(state_sdf_file))
+                state_entity = SubstanceState(
+                    substance_id=sub_obj.id,
+                    state_hash=state_hash,
+                    isomeric_smiles=isomeric_smiles,
+                    formal_charge=formal_charge,
+                    state="ready",
+                    path_sdf=state_sdf_resolved,
                 )
-                if not state_entity:
-                    shutil.copy2(str(sdf_path), str(state_sdf_file))
-                    state_entity = SubstanceState(
-                        substance_id=sub_obj.id,
-                        state_hash=state_hash,
-                        isomeric_smiles=isomeric_smiles,
-                        formal_charge=formal_charge,
-                        state="ready",
-                        path_sdf=state_sdf_resolved,
-                    )
-                    session.add(state_entity)
-                    session.flush()
-                elif (
-                    state_entity.state == "raw"
-                    or state_entity.path_sdf != state_sdf_resolved
-                    or not state_sdf_file.exists()
-                ):
-                    shutil.copy2(str(sdf_path), str(state_sdf_file))
-                    state_entity.isomeric_smiles = isomeric_smiles
-                    state_entity.formal_charge = formal_charge
-                    state_entity.path_sdf = state_sdf_resolved
-                    state_entity.state = "ready"
-                    session.flush()
+                session.add(state_entity)
+                session.flush()
+            elif (
+                state_entity.state == "raw"
+                or state_entity.path_sdf != state_sdf_resolved
+                or not state_sdf_file.exists()
+            ):
+                shutil.copy2(str(sdf_path), str(state_sdf_file))
+                state_entity.isomeric_smiles = isomeric_smiles
+                state_entity.formal_charge = formal_charge
+                state_entity.path_sdf = state_sdf_resolved
+                state_entity.state = "ready"
+                session.flush()
 
-                pose_obj = session.query(Pose).filter_by(name=p_name).first()
-                if pose_obj:
-                    pose_obj.substance_state_id = state_entity.id
-                    pose_obj.path_sdf = str(sdf_path)
-                    pose_obj.path = str(sdf_path)
-                    if mae_path and mae_path.exists():
-                        pose_obj.path_mae = str(mae_path)
-                    pose_obj.state = "ready"
+            pose_obj = session.query(Pose).filter_by(name=p_name).first()
+            if not pose_obj:
+                raise KeyError(
+                    f"FATAL: Prepared pose '{p_name}' in {poses_receipt} is not registered in 3NF database!"
+                )
+            pose_obj.substance_state_id = state_entity.id
+            pose_obj.path_sdf = str(sdf_path)
+            pose_obj.path = str(sdf_path)
+            pose_obj.path_mae = str(mae_path)
+            pose_obj.state = "ready"
 
         session.flush()
         for raw_st in session.query(SubstanceState).filter_by(state="raw").all():

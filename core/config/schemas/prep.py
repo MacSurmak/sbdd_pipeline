@@ -49,6 +49,12 @@ def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
     for yaml_k in ("target_ph", "ph_tolerance", "minimize_rmsd", "cap_termini"):
         if yaml_k not in prep_cfg or prep_cfg[yaml_k] is None:
             raise ValueError(f"FATAL: 'preparation.{yaml_k}' is required!")
+    if float(str(prep_cfg["ph_tolerance"])) <= 0.0:
+        raise ValueError(
+            f"FATAL: 'preparation.ph_tolerance' must be strictly positive (e.g. 1.0 or 2.0), "
+            f"got {prep_cfg['ph_tolerance']}! Epik interprets -pht as an energy window (pHt * 1.36 kcal/mol); "
+            f"0.0 drops dominant physiological microstates."
+        )
 
     glide_cfg = require_section(config, "glide", "glide.yaml")
     lp_cfg = require_section(glide_cfg, "ligprep", "glide.yaml")
