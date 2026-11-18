@@ -35,10 +35,10 @@ md_simulation:
   execution:
     cpus: 6
     memory_gb: 8
-    jobs_per_gpu: 2
+    jobs_per_gpu: 1
     minim_flags: "-nb gpu -ntmpi 1 -pin inherit"
-    eq_flags: "-nb gpu -pme gpu -ntmpi 1 -pin inherit"
-    prod_flags: "-nb gpu -pme gpu -ntmpi 1 -pin inherit"
+    eq_flags: "-nb gpu -pme gpu -bonded gpu -ntmpi 1 -pin inherit"
+    prod_flags: "-nb gpu -pme gpu -bonded gpu -ntmpi 1 -pin inherit"
   production:
     temperature: 310.15
     total_time_ns: 100
@@ -46,13 +46,13 @@ md_simulation:
     replicates: 3
     dt_ps: 0.004
     lincs_order: 6
-    lincs_iter: 4
+    lincs_iter: 2
     verlet_buffer_tolerance: "0.0005"
-    tau_t: 0.5
+    tau_t: 1.0
     compressibility: "4.5e-5"
     tau_p: 5.0
     restraints_group: "C-alpha"
-    restraints_fc: 50
+    restraints_fc: 0
   metrics:
     heavy_cutoff: 3.5
     hyd_cutoff: 4.0
