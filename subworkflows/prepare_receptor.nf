@@ -63,8 +63,12 @@ workflow PREPARE_RECEPTOR {
         ch_mem_txt  = Channel.empty()
     }
 
+    ch_prep_with_spec = ch_prep_in.map { meta, complex_mae ->
+        [ meta, complex_mae, file(meta.spec_json) ]
+    }
+
     PREPWIZARD(
-        ch_prep_in,
+        ch_prep_with_spec,
         target_ph,
         ph_tol,
         min_rmsd,

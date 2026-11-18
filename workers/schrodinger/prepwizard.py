@@ -25,7 +25,7 @@ from pathlib import Path
 import sys
 from typing import Final
 from schrodinger import structure
-from schrodinger.structutils import analyze, rmsd, transform
+from schrodinger.structutils import analyze, assignbondorders, build, rmsd, transform
 
 SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
 PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent
@@ -77,17 +77,112 @@ def cmd_orient_complex(args: argparse.Namespace) -> None:
 def cmd_prepwizard(args: argparse.Namespace) -> None:
     env = resolve_schrodinger_jobdb_env()
     complex_path = Path(args.complex_mae).resolve()
+    spec_path = Path(args.poses_spec_json).resolve()
     out_path = Path(args.out_mae).resolve()
+
+    if not spec_path.exists():
+        raise FileNotFoundError(
+            f"FATAL: Pose specification manifest not found: {spec_path}"
+        )
+
+    poses_spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    with structure.StructureReader(str(complex_path)) as reader:
+        sts = list(reader)
+    if not sts:
+        raise ValueError(f"FATAL: No structures found in {complex_path}")
+    st = sts[0]
+    for next_st in sts[1:]:
+        st.extend(next_st)
+
+    for idx, item in enumerate(poses_spec):
+        is_ion = bool(item["is_ion"]) if "is_ion" in item else False
+        if is_ion:
+            continue
+
+        res_clean = str(item["res_name"]).strip().upper()
+        pose_name = str(item["pose_name"])
+        req_chain = item["chain_id"] if "chain_id" in item else None
+        req_resnum = item["resnum"] if "resnum" in item else None
+
+        candidate_residues = [
+            r for r in st.residue if r.pdbres.strip().upper() == res_clean
+        ]
+        if not candidate_residues:
+            avail = sorted(list(set(r.pdbres.strip().upper() for r in st.residue)))
+            raise ValueError(
+                f"FATAL: Residue '{res_clean}' for pose '{pose_name}' not found in {complex_path.name}! Available: {avail}"
+            )
+
+        matched_res = None
+        if req_resnum is not None:
+            for r in candidate_residues:
+                if r.resnum == int(req_resnum) and (
+                    not req_chain or r.chain.strip() == req_chain
+                ):
+                    matched_res = r
+                    break
+        if matched_res is None:
+            matched_res = candidate_residues[0]
+
+        orig_chain = matched_res.chain
+        orig_resnum = matched_res.resnum
+        orig_pdbres = matched_res.pdbres
+        atoms = [a.index for a in matched_res.atom]
+        het_st = st.extract(atoms)
+        if len(het_st.molecule) > 1:
+            raise ValueError(
+                f"FATAL: Residue '{res_clean}' resolves to {len(het_st.molecule)} disconnected molecules!"
+            )
+
+        assignbondorders.assign_st(het_st, use_ccd=True)
+        build.add_hydrogens(het_st)
+
+        het_in_mae = Path(f"het_{idx}_{res_clean}_in.mae").resolve()
+        het_out_mae = Path(f"het_{idx}_{res_clean}_epik.mae").resolve()
+        het_st.write(str(het_in_mae))
+
+        run_schrodinger_cmd(
+            get_tool("epik")
+            + [
+                "-ph",
+                str(float(args.target_ph)),
+                "-pht",
+                str(float(args.ph_tolerance)),
+                "-ms",
+                "1",
+                "-imae",
+                str(het_in_mae),
+                "-omae",
+                str(het_out_mae),
+                "-NOJOBID",
+            ],
+            env=env,
+            job_name=f"epik_{idx}_{res_clean}",
+        )
+        if not het_out_mae.exists() or het_out_mae.stat().st_size == 0:
+            raise FileNotFoundError(
+                f"FATAL: Aqueous Epik failed to produce protonated structure for '{res_clean}' ({pose_name}): {het_out_mae}"
+            )
+
+        epik_het = structure.StructureReader.read(str(het_out_mae))
+        for atom_obj in epik_het.atom:
+            atom_obj.chain = orig_chain
+            atom_obj.resnum = orig_resnum
+            atom_obj.pdbres = orig_pdbres
+
+        st.deleteAtoms(atoms)
+        st.extend(epik_het)
+
+    prepped_in_path = Path("complex_epik_ready.mae").resolve()
+    st.write(str(prepped_in_path))
 
     prep_cmd = get_tool("prepwizard") + [
         "-fix",
         "-fillsidechains",
+        "-rehtreat",
+        "-noepik",
         "-propka_pH",
         str(float(args.target_ph)),
-        "-epik_pH",
-        str(float(args.target_ph)),
-        "-epik_pHt",
-        str(float(args.ph_tolerance)),
         "-rmsd",
         str(float(args.min_rmsd)),
         "-preserve_st_titles",
@@ -96,7 +191,7 @@ def cmd_prepwizard(args: argparse.Namespace) -> None:
     if args.cap_termini:
         prep_cmd.append("-captermini")
 
-    prep_cmd.extend([str(complex_path), str(out_path)])
+    prep_cmd.extend([str(prepped_in_path), str(out_path)])
     run_schrodinger_cmd(prep_cmd, env=env, job_name="prepwizard")
 
     if not out_path.exists() or out_path.stat().st_size == 0:
@@ -251,6 +346,7 @@ def main() -> None:
 
     p_pw = subparsers.add_parser("prepwizard")
     p_pw.add_argument("--complex_mae", required=True)
+    p_pw.add_argument("--poses_spec_json", required=True)
     p_pw.add_argument("--out_mae", required=True)
     p_pw.add_argument("--target_ph", required=True)
     p_pw.add_argument("--ph_tolerance", required=True)

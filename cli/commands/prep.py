@@ -344,6 +344,11 @@ def run_prep(
                         pose_obj.path_mae = str(mae_path)
                     pose_obj.state = "ready"
 
+        session.flush()
+        for raw_st in session.query(SubstanceState).filter_by(state="raw").all():
+            if len(raw_st.poses) == 0 and len(raw_st.docked_poses) == 0:
+                session.delete(raw_st)
+
     sub_receipt = cwd / "prep_ligand_receipt.tsv"
     if sub_plan and sub_receipt.exists() and sub_receipt.stat().st_size > 0:
         for line in sub_receipt.read_text().strip().splitlines():

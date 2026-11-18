@@ -7,7 +7,7 @@ process PREPWIZARD {
     tag "${meta.id}"
 
     input:
-    tuple val(meta), path(complex_mae)
+    tuple val(meta), path(complex_mae), path(poses_spec_json)
     val(target_ph)
     val(ph_tolerance)
     val(min_rmsd)
@@ -21,6 +21,7 @@ process PREPWIZARD {
     """
     schrodinger run python3 ${projectDir}/workers/schrodinger/prepwizard.py prepwizard \\
         --complex_mae ${complex_mae} \\
+        --poses_spec_json ${poses_spec_json} \\
         --out_mae receptor.mae \\
         --target_ph ${target_ph} \\
         --ph_tolerance ${ph_tolerance} \\
