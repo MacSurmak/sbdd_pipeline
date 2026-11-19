@@ -19,9 +19,9 @@ process MD_METRICS {
     tuple val(meta), path("*.png"), emit: plots, optional: true
 
     script:
-    def lig_arg = meta.ligand ? "--ligand ${meta.ligand}" : ""
-    def cof_list = meta.cofactors ? (meta.cofactors instanceof List ? meta.cofactors.join(' ') : meta.cofactors) : ""
-    def cof_arg = cof_list ? "--cofactors ${cof_list}" : ""
+    def lig_arg = meta.ligand ? "--ligand \"${meta.ligand}\"" : ""
+    def cof_tokens = meta.cofactors ? (meta.cofactors instanceof List ? meta.cofactors.collect { "\"${it}\"" }.join(' ') : "\"${meta.cofactors}\"") : ""
+    def cof_arg = cof_tokens ? "--cofactors ${cof_tokens}" : ""
     """
     python3 ${projectDir}/workers/analysis/metrics.py \\
         --struct ${ref_pdb} \\

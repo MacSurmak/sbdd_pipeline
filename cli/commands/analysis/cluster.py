@@ -204,6 +204,7 @@ def run_extract_medoids(
         all_trajs = (
             session.query(Trajectory)
             .filter_by(system_id=sys_obj.id, status="cleaned")
+            .order_by(Trajectory.replicate, Trajectory.id)
             .all()
         )
         if not all_trajs:
@@ -212,8 +213,9 @@ def run_extract_medoids(
                 f"FATAL: No cleaned trajectories found for system '{sys_obj.name}'!"
             )
 
-        ref_pdb_path = Path(all_trajs[0].path_ref_pdb).resolve()
-        clean_xtcs = [str(Path(t.path_clean_xtc).resolve()) for t in all_trajs]
+        ref_pdb_path = Path(str(all_trajs[0].path_ref_pdb)).resolve()
+        clean_xtcs = [str(Path(str(t.path_clean_xtc)).resolve()) for t in all_trajs]
+        rep_names = [f"rep_{t.replicate}" for t in all_trajs]
 
         clusters_spec = [
             {
@@ -233,7 +235,7 @@ def run_extract_medoids(
                 "res_name": parent_pose.res_name,
                 "inchikey": parent_pose.substance.inchikey,
                 "template_sdf": str(
-                    Path(parent_pose.substance_state.path_sdf).resolve()
+                    Path(str(parent_pose.substance_state.path_sdf)).resolve()
                 ),
                 "state_id": parent_pose.substance_state_id,
             }
@@ -242,7 +244,7 @@ def run_extract_medoids(
             {
                 "res_name": c.res_name,
                 "inchikey": c.substance.inchikey,
-                "template_sdf": str(Path(c.substance_state.path_sdf).resolve()),
+                "template_sdf": str(Path(str(c.substance_state.path_sdf)).resolve()),
                 "state_id": c.substance_state_id,
                 "is_ion": (c.substance.substance_type == "ion"),
             }
@@ -252,16 +254,17 @@ def run_extract_medoids(
         task_id = f"{sys_obj.name}_{c_run.name}"
         task_payload = {
             "task_id": task_id,
-            "system_name": sys_obj.name,
-            "target_name": target_obj.name,
-            "clustering_name": c_run.name,
-            "parent_frame_name": parent_frame.name,
+            "system_name": str(sys_obj.name),
+            "target_name": str(target_obj.name),
+            "clustering_name": str(c_run.name),
+            "parent_frame_name": str(parent_frame.name),
             "parent_frame_id": parent_frame.id,
-            "feature_group": c_run.feature_group,
-            "align_group": c_run.align_group,
-            "dim_reduction": c_run.dim_reduction,
+            "feature_group": str(c_run.feature_group),
+            "align_group": str(c_run.align_group),
+            "dim_reduction": str(c_run.dim_reduction),
             "ref_pdb": str(ref_pdb_path),
             "clean_xtcs": clean_xtcs,
+            "replicate_names": rep_names,
             "clusters": clusters_spec,
             "ligand": lig_spec,
             "cofactors": cofactors_spec,
@@ -310,8 +313,9 @@ def run_extract_medoids(
     )
     if ret_code != 0:
         session.close()
-        console.print("[bold red]Nextflow extraction failed on cluster.[/bold red]")
-        sys.exit(ret_code)
+        raise RuntimeError(
+            f"FATAL: Nextflow medoid extraction failed on cluster with exit code {ret_code}."
+        )
 
     if not receipt_file.exists() or receipt_file.stat().st_size == 0:
         session.close()
@@ -584,26 +588,32 @@ def run_cluster(
         else float(str(cluster_cfg["min_cluster_population"]))
     )
 
-    if "md_simulation" not in configs or not isinstance(
-        configs["md_simulation"], dict
-    ):
-        configs["md_simulation"] = {}
-    md_sim_dict = configs["md_simulation"]
-    if "clustering" not in md_sim_dict or not isinstance(
-        md_sim_dict["clustering"], dict
-    ):
-        md_sim_dict["clustering"] = {}
-    md_clust_dict = md_sim_dict["clustering"]
-    md_clust_dict["align_group"] = eff_align
-    md_clust_dict["cluster_group"] = eff_cluster
-    md_clust_dict["dim_reduction"] = eff_dim
-    md_clust_dict["algorithm"] = eff_algo
-    md_clust_dict["rmsd_cutoff"] = eff_cutoff
-    md_clust_dict["n_clusters"] = eff_k
-    md_clust_dict["min_cluster_population"] = eff_min_pop
+    md_sim_raw = configs["md_simulation"]
+    if not isinstance(md_sim_raw, dict):
+        session.close()
+        raise ValueError("FATAL: 'md_simulation' section missing in configs/md.yaml!")
+    md_clust_raw = md_sim_raw["clustering"]
+    if not isinstance(md_clust_raw, dict):
+        session.close()
+        raise ValueError(
+            "FATAL: 'md_simulation.clustering' section missing in configs/md.yaml!"
+        )
+    eff_clust_dict = dict(md_clust_raw)
+    eff_clust_dict["align_group"] = eff_align
+    eff_clust_dict["cluster_group"] = eff_cluster
+    eff_clust_dict["dim_reduction"] = eff_dim
+    eff_clust_dict["algorithm"] = eff_algo
+    eff_clust_dict["rmsd_cutoff"] = eff_cutoff
+    eff_clust_dict["n_clusters"] = eff_k
+    eff_clust_dict["min_cluster_population"] = eff_min_pop
+
+    eff_md_sim = dict(md_sim_raw)
+    eff_md_sim["clustering"] = eff_clust_dict
+    eff_configs = dict(configs)
+    eff_configs["md_simulation"] = eff_md_sim
 
     trajs = query_trajectories(
-        session, systems, target, traj_names, target_status="cleaned"
+        session, systems, target, traj_names, target_statuses=("cleaned",)
     )
     if not trajs:
         console.print(
@@ -614,35 +624,36 @@ def run_cluster(
 
     by_sys: dict[int, list[Trajectory]] = {}
     for t in trajs:
-        if t.system_id not in by_sys:
-            by_sys[t.system_id] = []
-        by_sys[t.system_id].append(t)
+        t_sys_id = int(str(t.system_id))
+        if t_sys_id not in by_sys:
+            by_sys[t_sys_id] = []
+        by_sys[t_sys_id].append(t)
 
     plan_items = []
     for sys_id, t_list in by_sys.items():
         sys_obj = session.query(System).filter(System.id == sys_id).one()
-        clean_xtcs = [str(Path(t.path_clean_xtc).resolve()) for t in t_list]
+        clean_xtcs = [str(Path(str(t.path_clean_xtc)).resolve()) for t in t_list]
         rep_names = [f"rep_{t.replicate}" for t in t_list]
-        ref_pdb = str(Path(t_list[0].path_ref_pdb).resolve())
+        ref_pdb = str(Path(str(t_list[0].path_ref_pdb)).resolve())
+        ndx_raw = str(sys_obj.path_ndx) if sys_obj.path_ndx is not None else ""
         ndx_path = (
-            str(Path(sys_obj.path_ndx).resolve())
-            if sys_obj.path_ndx and Path(sys_obj.path_ndx).exists()
+            str(Path(ndx_raw).resolve())
+            if ndx_raw and Path(ndx_raw).exists()
             else ""
         )
-        lig_code = sys_obj.pose.res_name if sys_obj.pose else ""
+        lig_code = str(sys_obj.pose.res_name) if sys_obj.pose else ""
 
         if eff_cluster.lower() == "pocket" and not lig_code:
-            console.print(
-                f"[bold red]FATAL: System '{sys_obj.name}' has no registered ligand pose! "
-                "Cannot resolve pocket without reference ligand.[/bold red]"
-            )
             session.close()
-            sys.exit(1)
+            raise ValueError(
+                f"FATAL: System '{sys_obj.name}' has no registered ligand pose! "
+                "Cannot resolve pocket without reference ligand."
+            )
 
         plan_items.append(
             {
                 "task_id": f"{sys_obj.name}_{eff_align}_{eff_cluster}",
-                "system": sys_obj.name,
+                "system": str(sys_obj.name),
                 "clean_xtcs": clean_xtcs,
                 "replicate_names": rep_names,
                 "ref_pdb": ref_pdb,
@@ -654,7 +665,7 @@ def run_cluster(
         )
 
     plan_payload = {
-        "config": build_cluster_config_dict(configs),
+        "config": build_cluster_config_dict(eff_configs),
         "items": plan_items,
     }
     plan_file = cwd / "cluster_plan.json"

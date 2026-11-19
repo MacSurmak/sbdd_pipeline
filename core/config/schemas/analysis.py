@@ -52,7 +52,7 @@ def validate_analysis_sampling_config(config: ConfigDict) -> dict[str, float]:
 
 
 def validate_mmpbsa_config(config: ConfigDict) -> ConfigDict:
-    """Strict Fail-Fast validation of MM-PBSA thermodynamic parameters."""
+    """Strict non-mutating Fail-Fast validation of MM-PBSA thermodynamic parameters."""
     mmpbsa_cfg = require_section(config, "mmpbsa", "mmpbsa.yaml")
     md_cfg = require_section(config, "md_simulation", "md.yaml")
     prod_cfg = require_section(md_cfg, "production", "md.yaml")
@@ -66,8 +66,9 @@ def validate_mmpbsa_config(config: ConfigDict) -> ConfigDict:
             )
 
     sampling = validate_analysis_sampling_config(config)
-    mmpbsa_cfg["start_ns"] = sampling["start_ns"]
-    mmpbsa_cfg["sample_interval_ps"] = sampling["sample_interval_ps"]
+    mmpbsa_out: ConfigDict = dict(mmpbsa_cfg)
+    mmpbsa_out["start_ns"] = sampling["start_ns"]
+    mmpbsa_out["sample_interval_ps"] = sampling["sample_interval_ps"]
 
     if (
         "per_residue_decomp" not in mmpbsa_cfg
@@ -91,7 +92,7 @@ def validate_mmpbsa_config(config: ConfigDict) -> ConfigDict:
         raise ValueError(
             f"FATAL: 'md_simulation.production.temperature' must be positive Kelvin, got: {eff_temp}"
         )
-    mmpbsa_cfg["temperature"] = eff_temp
+    mmpbsa_out["temperature"] = eff_temp
 
     if (
         "salt_conc" not in sys_build
@@ -101,7 +102,7 @@ def validate_mmpbsa_config(config: ConfigDict) -> ConfigDict:
         raise ValueError(
             "FATAL: Missing required parameter 'md_simulation.system_build.salt_conc' in md.yaml!"
         )
-    mmpbsa_cfg["salt_conc"] = float(str(sys_build["salt_conc"]))
+    mmpbsa_out["salt_conc"] = float(str(sys_build["salt_conc"]))
 
     if "method" not in mmpbsa_cfg or not mmpbsa_cfg["method"]:
         raise ValueError("FATAL: 'mmpbsa.method' is required in mmpbsa.yaml!")
@@ -123,8 +124,8 @@ def validate_mmpbsa_config(config: ConfigDict) -> ConfigDict:
         raise ValueError(
             "FATAL: 'mmpbsa.resources.cpus' and 'memory_gb' must be positive integers!"
         )
-    mmpbsa_cfg["cpus"] = cpus_val
-    mmpbsa_cfg["memory_gb"] = mem_val
+    mmpbsa_out["cpus"] = cpus_val
+    mmpbsa_out["memory_gb"] = mem_val
 
     solv = require_section(mmpbsa_cfg, "solvation", "mmpbsa.yaml")
     for s_key in ("gb_model", "pb_fillratio", "emem", "indi"):
@@ -133,22 +134,45 @@ def validate_mmpbsa_config(config: ConfigDict) -> ConfigDict:
                 f"FATAL: 'mmpbsa.solvation.{s_key}' is required in mmpbsa.yaml!"
             )
 
-    mmpbsa_cfg["gb_model"] = int(str(solv["gb_model"]))
-    mmpbsa_cfg["pb_fillratio"] = float(str(solv["pb_fillratio"]))
-    mmpbsa_cfg["emem"] = float(str(solv["emem"]))
-    mmpbsa_cfg["indi"] = float(str(solv["indi"]))
+    mmpbsa_out["gb_model"] = int(str(solv["gb_model"]))
+    mmpbsa_out["pb_fillratio"] = float(str(solv["pb_fillratio"]))
+    mmpbsa_out["emem"] = float(str(solv["emem"]))
+    mmpbsa_out["indi"] = float(str(solv["indi"]))
 
-    return mmpbsa_cfg
+    return mmpbsa_out
 
 
 def validate_clustering_config(config: ConfigDict) -> ConfigDict:
-    """Strict Fail-Fast validation of conformational landscape clustering parameters."""
+    """Strict non-mutating Fail-Fast validation of conformational landscape clustering parameters."""
     md_cfg = require_section(config, "md_simulation", "md.yaml")
+    prod_cfg = require_section(md_cfg, "production", "md.yaml")
     cluster_cfg = require_section(md_cfg, "clustering", "md.yaml")
 
+    if "temp_k" in cluster_cfg:
+        raise ValueError(
+            "FATAL SSOT VIOLATION: Duplicate key 'md_simulation.clustering.temp_k' is forbidden in md.yaml! "
+            "Specify simulation temperature exclusively in md_simulation.production.temperature."
+        )
+
+    if (
+        "temperature" not in prod_cfg
+        or prod_cfg["temperature"] is None
+        or prod_cfg["temperature"] == ""
+    ):
+        raise ValueError(
+            "FATAL: Missing required parameter 'md_simulation.production.temperature' in md.yaml!"
+        )
+    eff_temp = float(str(prod_cfg["temperature"]))
+    if eff_temp <= 0.0:
+        raise ValueError(
+            f"FATAL: 'md_simulation.production.temperature' must be positive Kelvin, got: {eff_temp}"
+        )
+
     sampling = validate_analysis_sampling_config(config)
-    cluster_cfg["start_ns"] = sampling["start_ns"]
-    cluster_cfg["sample_interval_ps"] = sampling["sample_interval_ps"]
+    cluster_out: ConfigDict = dict(cluster_cfg)
+    cluster_out["start_ns"] = sampling["start_ns"]
+    cluster_out["sample_interval_ps"] = sampling["sample_interval_ps"]
+    cluster_out["temp_k"] = eff_temp
 
     for key in (
         "align_group",
@@ -159,7 +183,6 @@ def validate_clustering_config(config: ConfigDict) -> ConfigDict:
         "variance_cutoff",
         "pocket_radius",
         "min_cluster_population",
-        "temp_k",
         "auto_promote",
     ):
         if key not in cluster_cfg or cluster_cfg[key] is None or cluster_cfg[key] == "":
@@ -202,11 +225,6 @@ def validate_clustering_config(config: ConfigDict) -> ConfigDict:
     if var_cut <= 0.0 or var_cut > 1.0:
         raise ValueError(
             f"FATAL: 'variance_cutoff' must be a fraction within (0.0, 1.0], got: {cluster_cfg['variance_cutoff']}"
-        )
-
-    if float(str(cluster_cfg["temp_k"])) <= 0.0:
-        raise ValueError(
-            f"FATAL: 'temp_k' must be a positive absolute temperature in Kelvin, got: {cluster_cfg['temp_k']}"
         )
 
     plateau_cfg = require_section(
@@ -252,7 +270,7 @@ def validate_clustering_config(config: ConfigDict) -> ConfigDict:
     if float(str(plateau_cfg["min_dwell_ns"])) <= 0.0:
         raise ValueError("FATAL: plateau_detection.min_dwell_ns must be positive!")
 
-    return cluster_cfg
+    return cluster_out
 
 
 def build_clean_config_dict(config: ConfigDict) -> ConfigDict:
@@ -314,7 +332,7 @@ def build_cluster_config_dict(config: ConfigDict) -> ConfigDict:
 def build_mmpbsa_config_dict(config: ConfigDict) -> ConfigDict:
     """Validates and builds the embedded `config` dictionary for `mmpbsa_plan.json`."""
     val_m = validate_mmpbsa_config(config)
-    mem_cfg = require_section(config, "membrane", "membrane.yaml")
+    mem_cfg = optional_section(config, "membrane")
     return {
         "start_ns": float(str(val_m["start_ns"])),
         "sample_interval_ps": float(str(val_m["sample_interval_ps"])),
@@ -341,7 +359,7 @@ def build_analyze_args(config: ConfigDict) -> list[str]:
     args: list[str] = []
 
     mmpbsa_cfg = optional_section(config, "mmpbsa")
-    if "enabled" in mmpbsa_cfg and bool(mmpbsa_cfg["enabled"]):
+    if mmpbsa_cfg:
         val_m = validate_mmpbsa_config(config)
         args.extend(
             [

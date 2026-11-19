@@ -254,6 +254,7 @@ def main() -> None:
             frame_time_map.append(
                 {
                     "global_frame": global_frame,
+                    "raw_frame": int(ts.frame),
                     "replicate": rep_name,
                     "time_ns": round(float(ts.time) / 1000.0, 4),
                 }
@@ -281,7 +282,7 @@ def main() -> None:
         n_jobs=1,
         random_state=42,
     )
-    umap_2d = reducer.fit_transform(proj)
+    umap_2d = np.asarray(reducer.fit_transform(proj), dtype=np.float64)
 
     np.save(outdir / "projections.npy", proj)
     np.save(outdir / "umap_2d.npy", umap_2d)

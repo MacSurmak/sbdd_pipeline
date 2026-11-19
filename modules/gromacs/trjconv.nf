@@ -15,14 +15,14 @@ process TRJCONV {
     tuple val(meta), path("trajectory_clean.xtc"), path("complex_ref.pdb"), path("complex_clean.ndx"), emit: clean_traj
 
     script:
-    def lig_arg = meta.ligand ? "--ligand ${meta.ligand}" : ""
+    def lig_arg = meta.ligand ? "--ligand \"${meta.ligand}\"" : ""
     def dry_arg = (dry_top && dry_top.name != 'NO_DRY_TOP') ? "--dry_top ${dry_top}" : ""
     """
     python3 ${projectDir}/workers/gromacs/trjconv.py \\
-        --xtcs inputs/*.xtc \\
+        --xtcs ${xtc_inputs} \\
         --tpr ${tpr} \\
-        --pbc_center ${pbc_center} \\
-        --pbc_extract ${pbc_extract} \\
+        --pbc_center "${pbc_center}" \\
+        --pbc_extract "${pbc_extract}" \\
         --out_xtc trajectory_clean.xtc \\
         --out_pdb complex_ref.pdb \\
         --out_ndx complex_clean.ndx \\

@@ -235,6 +235,20 @@ def stratify_system_mmpbsa(
     df_coords["cluster_id"] = labels
     df_coords["rep_frame"] = df_coords.groupby("replicate").cumcount() + 1
 
+    rep_rows_map: dict[str, list[tuple[float, int]]] = {}
+    for tm_item, lbl_val in zip(time_map, labels):
+        r_name = str(tm_item["replicate"])
+        if r_name not in rep_rows_map:
+            rep_rows_map[r_name] = []
+        rep_rows_map[r_name].append((float(tm_item["time_ns"]), int(lbl_val)))
+    rep_coords_arrays: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for r_name, pairs in rep_rows_map.items():
+        pairs.sort(key=lambda x: x[0])
+        rep_coords_arrays[r_name] = (
+            np.asarray([p[0] for p in pairs], dtype=np.float64),
+            np.asarray([p[1] for p in pairs], dtype=np.int64),
+        )
+
     rep_energies = load_replicate_mmpbsa_from_manifest(manifest_records)
     rmsd_by_rep = {
         rec["replicate"]: Path(rec["rmsd_csv"]).resolve() for rec in manifest_records
@@ -271,12 +285,10 @@ def stratify_system_mmpbsa(
             .reset_index(drop=True)
         )
 
-        r_times = df_r_clean["Time_ns"].values
-        r_vals = df_r_clean["RMSD"].values
+        r_times = np.asarray(df_r_clean["Time_ns"].to_numpy(), dtype=np.float64)
+        r_vals = np.asarray(df_r_clean["RMSD"].to_numpy(), dtype=np.float64)
 
-        df_c_r = df_coords[df_coords["replicate"] == rep_key].sort_values("time_ns")
-        c_times = df_c_r["time_ns"].values
-        c_labels = df_c_r["cluster_id"].values
+        c_times, c_labels = rep_coords_arrays[rep_key]
         nearest_idx = np.clip(
             np.searchsorted(c_times, r_times, side="left"), 0, len(c_labels) - 1
         )
@@ -314,13 +326,14 @@ def stratify_system_mmpbsa(
                 f"but clustering evaluated {len(df_c_rep)} frames!"
             )
 
-        df_c_sorted = df_c_rep.sort_values("time_ns").reset_index(drop=True)
+        c_times_rep, c_ids_rep = rep_coords_arrays[rep_key]
+        e_dg_rep = np.asarray(df_e_rep["delta_g"].to_numpy(), dtype=np.float64)
         r_times_full, p_mask_full = replicate_plateau_masks[rep_key]
 
         for idx in range(len(df_e_rep)):
-            t_sample = float(df_c_sorted.at[idx, "time_ns"])
-            c_id = int(df_c_sorted.at[idx, "cluster_id"])
-            d_g = float(df_e_rep.iloc[idx]["delta_g"])
+            t_sample = float(c_times_rep[idx])
+            c_id = int(c_ids_rep[idx])
+            d_g = float(e_dg_rep[idx])
 
             n_pos = np.clip(
                 np.searchsorted(r_times_full, t_sample, side="left"),
@@ -352,31 +365,49 @@ def stratify_system_mmpbsa(
     cluster_results: list[StratifyClusterStat] = []
     boltzmann_terms: list[float] = []
 
-    total_plateau_points = int(df_strat["is_plateau"].sum())
-    total_samples_all = len(df_strat)
-
-    for cid in unique_clusters:
-        sub_all = df_strat[df_strat["cluster_id"] == cid]
-        sub_plat = sub_all[sub_all["is_plateau"] == True]
-
-        n_all = len(sub_all)
-        n_plat = len(sub_plat)
-        pop_fraction = (
-            (n_plat / total_plateau_points)
-            if total_plateau_points > 0
-            else (n_all / total_samples_all)
+    total_plateau_points = sum(
+        1 for row in stratified_samples if bool(row["is_plateau"])
+    )
+    if total_plateau_points == 0:
+        raise ValueError(
+            f"FATAL: Zero equilibrium plateau samples detected across entire system '{system_name}'!"
         )
 
-        eval_data = sub_plat if n_plat > 0 else sub_all
-        mean_dg = float(eval_data["delta_g"].mean())
-        std_dg = float(eval_data["delta_g"].std(ddof=1)) if len(eval_data) > 1 else 0.0
+    for cid in unique_clusters:
+        all_rows = [
+            row for row in stratified_samples if int(row["cluster_id"]) == cid
+        ]
+        plat_rows = [row for row in all_rows if bool(row["is_plateau"])]
 
-        rep_means = eval_data.groupby("replicate")["delta_g"].mean().values
+        n_all = len(all_rows)
+        n_plat = len(plat_rows)
+        if n_plat == 0:
+            raise ValueError(
+                f"FATAL: Conformational basin #{cid} in system '{system_name}' contains 0 equilibrium "
+                f"plateau samples (out of {n_all} total frames); refusing to fall back to non-equilibrium data!"
+            )
+        pop_fraction = n_plat / total_plateau_points
+        dg_vals = np.asarray(
+            [float(row["delta_g"]) for row in plat_rows], dtype=np.float64
+        )
+        mean_dg = float(np.mean(dg_vals))
+        std_dg = float(np.std(dg_vals, ddof=1)) if len(dg_vals) > 1 else 0.0
+
+        by_rep_dg: dict[str, list[float]] = {}
+        for row in plat_rows:
+            r_lbl = str(row["replicate"])
+            if r_lbl not in by_rep_dg:
+                by_rep_dg[r_lbl] = []
+            by_rep_dg[r_lbl].append(float(row["delta_g"]))
+        rep_means = np.asarray(
+            [sum(vals) / float(len(vals)) for vals in by_rep_dg.values()],
+            dtype=np.float64,
+        )
         if len(rep_means) > 1:
             sem_dg = float(np.std(rep_means, ddof=1) / np.sqrt(len(rep_means)))
         else:
             sem_dg = (
-                float(std_dg / np.sqrt(len(eval_data))) if len(eval_data) > 1 else 0.0
+                float(std_dg / np.sqrt(len(dg_vals))) if len(dg_vals) > 1 else 0.0
             )
 
         if pop_fraction > 0.0:
@@ -397,11 +428,14 @@ def stratify_system_mmpbsa(
             }
         )
 
+    all_dg_vals = np.asarray(
+        [float(row["delta_g"]) for row in stratified_samples], dtype=np.float64
+    )
     sum_weights = sum(boltzmann_terms)
     boltzmann_total_dg = (
         float(-BOLTZMANN_KCAL_MOL_K * temp_k * np.log(sum_weights))
         if sum_weights > 0
-        else float(df_strat["delta_g"].mean())
+        else float(np.mean(all_dg_vals))
     )
 
     summary_manifest: StratifySummary = {
@@ -454,9 +488,7 @@ def stratify_system_mmpbsa(
         _, sm_vals_f = replicate_smoothed[r_key]
         _, p_mask_f = replicate_plateau_masks[r_key]
 
-        df_c_r = df_coords[df_coords["replicate"] == r_key].sort_values("time_ns")
-        c_times = df_c_r["time_ns"].values
-        c_labels = df_c_r["cluster_id"].values
+        c_times, c_labels = rep_coords_arrays[r_key]
         nearest_idx = np.clip(
             np.searchsorted(c_times, r_times_f, side="left"), 0, len(c_labels) - 1
         )
@@ -554,7 +586,7 @@ def stratify_system_mmpbsa(
         fontsize=11,
         fontweight="bold",
     )
-    plt.tight_layout(rect=[0.03, 0.03, 0.98, 0.95])
+    plt.tight_layout(rect=(0.03, 0.03, 0.98, 0.95))
     plt.savefig(out_plot)
     plt.close()
 

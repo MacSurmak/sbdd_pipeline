@@ -11,7 +11,6 @@ ARCHITECTURAL ROLE:
 
 import json
 from pathlib import Path
-import sys
 from typing import Final
 import numpy as np
 import pandas as pd
@@ -71,7 +70,7 @@ def _resolve_system_membrane_thickness(
         visited.add(curr_frame.id)
         if curr_frame.path_mae:
             thick = extract_mae_ct_float_property(
-                Path(curr_frame.path_mae).resolve(),
+                Path(str(curr_frame.path_mae)).resolve(),
                 "r_psp_Prime_Membrane_Thickness",
             )
             if thick is not None and thick > 0.0:
@@ -102,7 +101,7 @@ def run_mmpbsa(
     session = get_session()
     configs = load_project_configs(cwd)
     trajs = query_trajectories(
-        session, systems, target, traj_names, target_status="cleaned"
+        session, systems, target, traj_names, target_statuses=("cleaned",)
     )
 
     if not trajs:
@@ -112,10 +111,14 @@ def run_mmpbsa(
         session.close()
         return
 
-    plan_items = []
+    plan_items: list[dict[str, str | int | float | None]] = []
+    expected_pairs: set[tuple[str, int]] = set()
     for t in trajs:
-        if not t.path_clean_xtc or not t.path_ref_pdb:
-            continue
+        if t.path_clean_xtc is None or t.path_ref_pdb is None:
+            session.close()
+            raise FileNotFoundError(
+                f"FATAL: Cleaned trajectory '{t.name}' is missing path_clean_xtc or path_ref_pdb in 3NF DB!"
+            )
 
         sys_obj = t.system
         if not sys_obj.pose:
@@ -125,14 +128,19 @@ def run_mmpbsa(
                 "MM-PBSA binding free energy requires a Holo system with a bound ligand!"
             )
 
-        if not sys_obj.path_dry_prmtop or not Path(sys_obj.path_dry_prmtop).exists():
+        if (
+            not sys_obj.path_dry_prmtop
+            or not Path(str(sys_obj.path_dry_prmtop)).exists()
+        ):
             session.close()
             raise FileNotFoundError(
                 f"FATAL: System '{sys_obj.name}' is missing dry AMBER topology (path_dry_prmtop)!"
             )
 
-        dry_prmtop_path = Path(sys_obj.path_dry_prmtop).resolve()
-        clean_dir = Path(t.path_clean_xtc).parent
+        dry_prmtop_path = Path(str(sys_obj.path_dry_prmtop)).resolve()
+        clean_xtc_p = Path(str(t.path_clean_xtc)).resolve()
+        ref_pdb_p = Path(str(t.path_ref_pdb)).resolve()
+        clean_dir = clean_xtc_p.parent
         clean_ndx_path = clean_dir / "complex_clean.ndx"
 
         if not clean_ndx_path.exists():
@@ -142,17 +150,20 @@ def run_mmpbsa(
             )
 
         mem_thick = _resolve_system_membrane_thickness(sys_obj, configs)
+        rec_name_str = str(sys_obj.name)
+        rep_int = int(str(t.replicate))
+        expected_pairs.add((rec_name_str, rep_int))
 
         plan_items.append(
             {
-                "name": t.name,
-                "rec_id": sys_obj.name,
-                "rep": t.replicate,
-                "clean_xtc": str(Path(t.path_clean_xtc).resolve()),
-                "ref_pdb": str(Path(t.path_ref_pdb).resolve()),
+                "name": str(t.name),
+                "rec_id": rec_name_str,
+                "rep": rep_int,
+                "clean_xtc": str(clean_xtc_p),
+                "ref_pdb": str(ref_pdb_p),
                 "clean_ndx": str(clean_ndx_path.resolve()),
                 "dry_prmtop": str(dry_prmtop_path),
-                "ligand": sys_obj.pose.res_name,
+                "ligand": str(sys_obj.pose.res_name),
                 "membrane_thickness": mem_thick,
             }
         )
@@ -195,8 +206,9 @@ def run_mmpbsa(
     )
     if ret_code != 0:
         session.close()
-        console.print("[bold red]Nextflow MM-PBSA failed.[/bold red]")
-        sys.exit(ret_code)
+        raise RuntimeError(
+            f"FATAL: Nextflow MM-PBSA failed with exit code {ret_code}."
+        )
 
     if not receipt_file.exists() or receipt_file.stat().st_size == 0:
         session.close()
@@ -267,9 +279,11 @@ def run_mmpbsa(
                     f"FATAL: Required 'TOTAL' column missing in {csv_f}!"
                 )
 
-            numeric_vals = (
-                pd.to_numeric(df[target_col], errors="coerce").dropna().values
+            raw_arr = np.asarray(
+                pd.to_numeric(pd.Series(df[target_col]), errors="coerce"),
+                dtype=np.float64,
             )
+            numeric_vals = raw_arr[np.isfinite(raw_arr)]
             if len(numeric_vals) == 0:
                 session.close()
                 raise ValueError(
@@ -279,11 +293,28 @@ def run_mmpbsa(
             rep_means.append(float(np.mean(numeric_vals)))
             all_frames_dg.extend(float(v) for v in numeric_vals)
 
+        planned_reps = sorted(
+            rep_i for r_sys_n, rep_i in expected_pairs if r_sys_n == sys_name
+        )
+        received_reps = sorted(rep_i for rep_i, _ in sys_rep_entries)
+        if received_reps != planned_reps:
+            session.close()
+            raise RuntimeError(
+                f"FATAL: MM-PBSA receipt incomplete for '{sys_name}': "
+                f"expected replicates {planned_reps}, received {received_reps}!"
+            )
+
         sys_mean = float(np.mean(all_frames_dg))
         if len(rep_means) > 1:
             sys_sem = float(np.std(rep_means, ddof=1) / np.sqrt(len(rep_means)))
-        else:
+        elif len(all_frames_dg) > 1:
             sys_sem = float(np.std(all_frames_dg, ddof=1) / np.sqrt(len(all_frames_dg)))
+        else:
+            session.close()
+            raise ValueError(
+                f"FATAL: System '{sys_name}' yielded only {len(all_frames_dg)} MM-PBSA sample(s); "
+                "at least 2 independent samples are required to estimate statistical SEM!"
+            )
 
         consolidated_csv = reports_dir / f"{sys_name}_consolidated_mmpbsa.csv"
         pd.DataFrame({"Delta_G": all_frames_dg}).to_csv(consolidated_csv, index=False)
@@ -302,13 +333,13 @@ def run_mmpbsa(
             )
             session.add(m_run)
         else:
-            ex_run.start_ns = eff_start_ns
-            ex_run.sample_interval_ps = eff_interval_ps
-            ex_run.temperature = eff_temp
-            ex_run.salt_conc = eff_salt
-            ex_run.delta_g_overall_mean = round(sys_mean, 3)
-            ex_run.delta_g_overall_sem = round(sys_sem, 3)
-            ex_run.path_csv = str(consolidated_csv.resolve())
+            setattr(ex_run, "start_ns", eff_start_ns)
+            setattr(ex_run, "sample_interval_ps", eff_interval_ps)
+            setattr(ex_run, "temperature", eff_temp)
+            setattr(ex_run, "salt_conc", eff_salt)
+            setattr(ex_run, "delta_g_overall_mean", round(sys_mean, 3))
+            setattr(ex_run, "delta_g_overall_sem", round(sys_sem, 3))
+            setattr(ex_run, "path_csv", str(consolidated_csv.resolve()))
 
         session.flush()
         registered_runs += 1
@@ -390,9 +421,10 @@ def run_stratify(
             target_c_run = c_runs[0]
 
         if (
-            abs(float(m_run.start_ns) - float(target_c_run.start_ns)) > 1e-3
+            abs(float(str(m_run.start_ns)) - float(str(target_c_run.start_ns))) > 1e-3
             or abs(
-                float(m_run.sample_interval_ps) - float(target_c_run.sample_interval_ps)
+                float(str(m_run.sample_interval_ps))
+                - float(str(target_c_run.sample_interval_ps))
             )
             > 1e-3
         ):
@@ -402,16 +434,22 @@ def run_stratify(
                 f"diverges from ClusteringRun ({target_c_run.start_ns} ns, {target_c_run.sample_interval_ps} ps)!"
             )
 
-        task_dir = Path(target_c_run.path_labels).parent
+        labels_p = Path(str(target_c_run.path_labels)).resolve()
+        time_map_p = Path(str(target_c_run.path_time_map)).resolve()
+        task_dir = labels_p.parent
         out_json = task_dir / "stratification_summary.json"
         out_plot = task_dir / f"{target_c_run.name}_stratified_rmsd.png"
         out_ts = task_dir / "stratified_timeseries.tsv"
-        effective_temp = float(temp_k if temp_k is not None else m_run.temperature)
+        effective_temp = (
+            float(temp_k)
+            if temp_k is not None
+            else float(str(m_run.temperature))
+        )
 
         clean_trajs = (
             session.query(Trajectory)
             .filter_by(system_id=sys_obj.id, status="cleaned")
-            .order_by(Trajectory.replicate)
+            .order_by(Trajectory.replicate, Trajectory.id)
             .all()
         )
         rep_manifest_data = [
@@ -425,7 +463,7 @@ def run_stratify(
                     ).resolve()
                 ),
                 "rmsd_csv": str(
-                    (Path(tr.raw_dir).parent / "metrics" / "rmsd.csv").resolve()
+                    (Path(str(tr.raw_dir)).parent / "metrics" / "rmsd.csv").resolve()
                 ),
             }
             for tr in clean_trajs
@@ -436,9 +474,9 @@ def run_stratify(
         )
 
         strat_data = stratify_system_mmpbsa(
-            system_name=sys_obj.name,
-            labels_path=Path(target_c_run.path_labels),
-            time_map_path=Path(target_c_run.path_time_map),
+            system_name=str(sys_obj.name),
+            labels_path=labels_p,
+            time_map_path=time_map_p,
             manifest_records=rep_manifest_data,
             temp_k=effective_temp,
             paradigm=str(plateau_cfg["paradigm"]),
@@ -455,7 +493,7 @@ def run_stratify(
         )
 
         boltz_total = float(str(strat_data["boltzmann_total_delta_g"]))
-        m_run.delta_g_boltzmann_total = boltz_total
+        setattr(m_run, "delta_g_boltzmann_total", boltz_total)
 
         clusters_list = (
             strat_data["clusters"]
@@ -469,16 +507,17 @@ def run_stratify(
             int(item["cluster_id"]): item for item in clusters_list
         }
         for tc in target_c_run.clusters:
-            if tc.cluster_index in cluster_stats_map:
-                c_info = cluster_stats_map[tc.cluster_index]
-                tc.delta_g_mean = float(c_info["delta_g_mean"])
-                tc.delta_g_sem = float(c_info["delta_g_sem"])
-                tc.delta_g_std = float(c_info["delta_g_std"])
+            tc_idx = int(str(tc.cluster_index))
+            if tc_idx in cluster_stats_map:
+                c_info = cluster_stats_map[tc_idx]
+                setattr(tc, "delta_g_mean", float(c_info["delta_g_mean"]))
+                setattr(tc, "delta_g_sem", float(c_info["delta_g_sem"]))
+                setattr(tc, "delta_g_std", float(c_info["delta_g_std"]))
 
         session.commit()
         render_stratification_table(
-            sys_name=sys_obj.name,
-            clustering_name=target_c_run.name,
+            sys_name=str(sys_obj.name),
+            clustering_name=str(target_c_run.name),
             boltz_total=boltz_total,
             clusters_list=clusters_list,
             out_plot=out_plot,

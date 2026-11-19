@@ -20,7 +20,6 @@ from cli.commands.analysis import (
     run_cluster,
     run_extract_medoids,
     run_flag_traj,
-    run_md_analyze,
     run_metrics,
     run_mmpbsa,
     run_stratify,
@@ -387,16 +386,6 @@ def main() -> None:
         help="Simulation temperature in Kelvin (default from DB)",
     )
 
-    # 7. md-analyze
-    p_mda = subparsers.add_parser(
-        "md-analyze", help="Run trajectory PBC fix, metrics, and MM-PBSA"
-    )
-    p_mda.add_argument("--traj", help="Direct path to custom .xtc file")
-    p_mda.add_argument("--tpr", help="Direct path to custom .tpr file")
-    p_mda.add_argument("--topol", help="Direct path to custom topol.top or PDB")
-    p_mda.add_argument("--ndx", help="Direct path to custom index.ndx file")
-    add_common_wf_args(p_mda)
-
     # 7.0 traj-flag
     p_flag = subparsers.add_parser(
         "traj-flag",
@@ -723,17 +712,6 @@ def main() -> None:
             urgent=args.urgent,
             local=args.local,
             resume=not args.no_resume,
-        )
-    elif subcmd == "md-analyze":
-        run_md_analyze(
-            traj=args.traj,
-            tpr=args.tpr,
-            topol=args.topol,
-            ndx=args.ndx,
-            urgent=args.urgent,
-            local=args.local,
-            resume=not args.no_resume,
-            clean_scratch=args.clean_scratch,
         )
     elif subcmd == "traj-flag":
         run_flag_traj(

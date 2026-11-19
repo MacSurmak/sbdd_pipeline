@@ -11,7 +11,6 @@ ARCHITECTURAL ROLE:
 
 import json
 from pathlib import Path
-import sys
 from typing import Final
 from rich.console import Console
 from cli.views.tables import render_md_metrics_table
@@ -35,7 +34,7 @@ def run_metrics(
     cwd = Path.cwd()
     session = get_session()
     trajs = query_trajectories(
-        session, systems, target, traj_names, target_status="cleaned"
+        session, systems, target, traj_names, target_statuses=("cleaned",)
     )
 
     if not trajs:
@@ -47,36 +46,32 @@ def run_metrics(
 
     plan_items: list[dict[str, str | int | list[str]]] = []
     for t in trajs:
-        if not t.path_clean_xtc:
-            continue
-
-        clean_path = Path(t.path_clean_xtc)
-        clean_dir = clean_path.parent
-        ref_pdb = clean_dir / "complex_ref.pdb"
-
-        if not ref_pdb.exists():
+        if t.path_clean_xtc is None or t.path_ref_pdb is None:
             session.close()
-            console.print(
-                f"[bold red]FATAL: Required topology {ref_pdb} does not exist! Run 'sbdd traj-clean'.[/bold red]"
+            raise FileNotFoundError(
+                f"FATAL: Cleaned trajectory '{t.name}' is missing path_clean_xtc or path_ref_pdb in 3NF DB!"
             )
-            sys.exit(1)
+
+        clean_path = Path(str(t.path_clean_xtc)).resolve()
+        ref_pdb = Path(str(t.path_ref_pdb)).resolve()
+        if not clean_path.exists() or not ref_pdb.exists():
+            session.close()
+            raise FileNotFoundError(
+                f"FATAL: Required deliverables missing for '{t.name}': {clean_path}, {ref_pdb}! Run 'sbdd traj-clean'."
+            )
 
         sys_obj = t.system
-        lig_code = (
-            sys_obj.pose.substance.name
-            if (sys_obj.pose and sys_obj.pose.substance)
-            else ""
-        )
-        cofactors = [c.substance.name for c in sys_obj.cofactors if c.substance]
-        metrics_dir = clean_dir.parent / "metrics"
+        lig_code = str(sys_obj.pose.res_name) if sys_obj.pose else ""
+        cofactors = [str(c.res_name) for c in sys_obj.cofactors]
+        metrics_dir = clean_path.parent.parent / "metrics"
 
         plan_items.append(
             {
-                "name": t.name,
-                "rec_id": sys_obj.name,
-                "rep": t.replicate,
-                "clean_xtc": str(clean_path.resolve()),
-                "ref_pdb": str(ref_pdb.resolve()),
+                "name": str(t.name),
+                "rec_id": str(sys_obj.name),
+                "rep": int(str(t.replicate)),
+                "clean_xtc": str(clean_path),
+                "ref_pdb": str(ref_pdb),
                 "ligand": lig_code,
                 "cofactors": cofactors,
                 "metrics_dir": str(metrics_dir.resolve()),
@@ -112,8 +107,9 @@ def run_metrics(
     )
     if ret_code != 0:
         session.close()
-        console.print("[bold red]Nextflow metrics calculation failed.[/bold red]")
-        sys.exit(ret_code)
+        raise RuntimeError(
+            f"FATAL: Nextflow metrics calculation failed with exit code {ret_code}."
+        )
 
     render_md_metrics_table(plan_items, cwd)
     session.close()

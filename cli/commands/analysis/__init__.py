@@ -16,7 +16,6 @@ ARCHITECTURAL ROLE & DECOMPOSITION OF FORMER `traj.py` GOD-OBJECT:
 from cli.commands.analysis.clean import (
     run_clean_traj,
     run_flag_traj,
-    run_md_analyze,
 )
 from cli.commands.analysis.cluster import (
     run_cluster,
@@ -34,7 +33,6 @@ __all__ = (
     "run_cluster",
     "run_extract_medoids",
     "run_flag_traj",
-    "run_md_analyze",
     "run_metrics",
     "run_mmpbsa",
     "run_stratify",

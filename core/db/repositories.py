@@ -14,6 +14,7 @@ WHY THIS MODULE EXISTS:
 =========================================================================================
 """
 
+from typing import Sequence
 from sqlalchemy.orm import Session
 from core.db.models import (
     Pose,
@@ -104,10 +105,17 @@ def query_ready_structural_frames(
         if not target_obj:
             raise ValueError(f"FATAL: Target '{target_name}' not found in database.")
         query = query.filter(ReceptorFrame.target_id == target_obj.id)
-    elif frame_names:
+    if frame_names:
         query = query.filter(ReceptorFrame.name.in_(frame_names))
 
     frames = query.order_by(ReceptorFrame.name).all()
+    if frame_names:
+        found_names = {str(f.name) for f in frames}
+        missing_frames = sorted(set(frame_names) - found_names)
+        if missing_frames:
+            raise ValueError(
+                f"FATAL: Requested ready ReceptorFrame(s) not found in selected scope: {missing_frames}"
+            )
     if not frames:
         raise ValueError(
             "FATAL: No ready ReceptorFrames found. Run 'sbdd prep' first!"
@@ -120,29 +128,47 @@ def query_trajectories(
     systems: list[str] | None,
     target_name: str | None,
     traj_names: list[str] | None,
-    target_status: str,
+    target_statuses: Sequence[str] | None,
 ) -> list[Trajectory]:
     """
-    Queries `Trajectory` records filtered by `target_status` (e.g. 'raw' or 'cleaned')
-    and optionally restricted by `systems`, `target_name`, or `traj_names`.
+    Queries `Trajectory` records filtered by `target_statuses` and intersected
+    independently across `target_name`, `systems`, and `traj_names`, always ordered
+    deterministically by `(Trajectory.replicate, Trajectory.id)`.
     """
     query = session.query(Trajectory)
 
-    if systems:
-        sys_objs = session.query(System).filter(System.name.in_(systems)).all()
-        sys_ids = [s.id for s in sys_objs]
-        query = query.filter(Trajectory.system_id.in_(sys_ids))
-    elif target_name:
+    if target_name:
         target_obj = session.query(Target).filter_by(name=target_name).first()
         if not target_obj:
             raise ValueError(f"FATAL: Target '{target_name}' not found in database.")
-        sys_objs = session.query(System).filter_by(target_id=target_obj.id).all()
-        sys_ids = [s.id for s in sys_objs]
+        target_sys_objs = session.query(System).filter_by(target_id=target_obj.id).all()
+        target_sys_ids = [int(str(s.id)) for s in target_sys_objs]
+        query = query.filter(Trajectory.system_id.in_(target_sys_ids))
+
+    if systems:
+        sys_objs = session.query(System).filter(System.name.in_(systems)).all()
+        found_sys = {str(s.name) for s in sys_objs}
+        missing_sys = sorted(set(systems) - found_sys)
+        if missing_sys:
+            raise ValueError(
+                f"FATAL: Requested System(s) not found in database: {missing_sys}"
+            )
+        sys_ids = [int(str(s.id)) for s in sys_objs]
         query = query.filter(Trajectory.system_id.in_(sys_ids))
-    elif traj_names:
+
+    if traj_names:
+        existing_trajs = (
+            session.query(Trajectory).filter(Trajectory.name.in_(traj_names)).all()
+        )
+        found_trajs = {str(t.name) for t in existing_trajs}
+        missing_trajs = sorted(set(traj_names) - found_trajs)
+        if missing_trajs:
+            raise ValueError(
+                f"FATAL: Requested Trajectory record(s) not found in database: {missing_trajs}"
+            )
         query = query.filter(Trajectory.name.in_(traj_names))
 
-    if target_status:
-        query = query.filter(Trajectory.status == target_status)
+    if target_statuses:
+        query = query.filter(Trajectory.status.in_(list(target_statuses)))
 
-    return query.all()
+    return query.order_by(Trajectory.replicate, Trajectory.id).all()

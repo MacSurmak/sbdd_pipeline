@@ -72,6 +72,9 @@ def main() -> None:
 
     reps_list = [str(item["replicate"]) for item in time_map]
     time_list = [float(item["time_ns"]) for item in time_map]
+    raw_frame_list = [
+        int(item["raw_frame"]) if "raw_frame" in item else -1 for item in time_map
+    ]
     reps_arr = np.array(reps_list)
     unique_reps = sorted(list(set(reps_list)))
     n_heavy_atoms = coords.shape[1] // 3
@@ -111,8 +114,8 @@ def main() -> None:
             metric="precomputed",
             linkage="average",
             distance_threshold=float(args.rmsd_cutoff),
-            n_clusters=None,
         )
+        agg.set_params(n_clusters=None)
         labels = agg.fit_predict(dists)
     elif algo == "auto_kmeans":
         k_components = min(proj.shape[1], 6)
@@ -120,18 +123,21 @@ def main() -> None:
         best_k = 2
         best_score = -1.0
         for k_cand in range(2, max_k + 1):
-            km = KMeans(n_clusters=k_cand, n_init=10, random_state=42)
+            km = KMeans(n_clusters=k_cand, n_init="auto", random_state=42)
+            km.set_params(n_init=10)
             c_labels = km.fit_predict(proj[:, :k_components])
             score = float(silhouette_score(proj[:, :k_components], c_labels))
             if score > best_score:
                 best_score = score
                 best_k = k_cand
-        kmeans = KMeans(n_clusters=best_k, n_init=30, random_state=42)
+        kmeans = KMeans(n_clusters=best_k, n_init="auto", random_state=42)
+        kmeans.set_params(n_init=30)
         labels = kmeans.fit_predict(proj[:, :k_components])
     else:
         k = max(1, min(int(args.n_clusters), n_frames))
         k_components = min(proj.shape[1], 6)
-        kmeans = KMeans(n_clusters=k, n_init=30, random_state=42)
+        kmeans = KMeans(n_clusters=k, n_init="auto", random_state=42)
+        kmeans.set_params(n_init=30)
         labels = kmeans.fit_predict(proj[:, :k_components])
 
     raw_unique_cids = sorted([int(c) for c in set(labels) if c >= 0])
@@ -203,6 +209,7 @@ def main() -> None:
                 "population_count": pop_count,
                 "population_pct": pop_pct,
                 "medoid_frame": medoid_frame,
+                "medoid_raw_frame": raw_frame_list[medoid_frame],
                 "medoid_time_ns": time_list[medoid_frame],
                 "medoid_replicate": reps_list[medoid_frame],
                 "compactness_spread": round(spread, 3),

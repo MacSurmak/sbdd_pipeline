@@ -48,11 +48,55 @@ def convert_to_mae(src_path: Path, dst_path: Path) -> None:
         )
 
 
+def _find_exact_frame_by_time(
+    u: mda.Universe, target_time_ns: float, rep_name: str, basin_rank: int
+) -> int:
+    """Finds the exact raw trajectory frame matching `target_time_ns` within half a frame step."""
+    n_frames = len(u.trajectory)
+    if n_frames == 0:
+        raise ValueError(
+            f"FATAL: Trajectory for replicate '{rep_name}' contains 0 frames!"
+        )
+    dt_ns = (
+        abs(float(u.trajectory[1].time - u.trajectory[0].time)) / 1000.0
+        if n_frames >= 2
+        else 0.01
+    )
+    tol_ns = max(0.005, 0.51 * dt_ns)
+
+    best_idx = -1
+    best_err = float("inf")
+    for ts in u.trajectory:
+        err = abs((float(ts.time) / 1000.0) - target_time_ns)
+        if err < best_err:
+            best_err = err
+            best_idx = int(ts.frame)
+
+    if best_idx < 0 or best_err > tol_ns:
+        raise ValueError(
+            f"FATAL: Medoid timestamp {target_time_ns:.4f} ns for basin #{basin_rank} not found "
+            f"in replicate '{rep_name}' (closest error: {best_err:.4f} ns > tolerance {tol_ns:.4f} ns)!"
+        )
+    return best_idx
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Extract medoid complexes on Slurm node"
     )
     parser.add_argument("--spec", required=True, help="Task specification JSON")
+    parser.add_argument(
+        "--ref_pdb", required=True, help="Node-local staged reference PDB"
+    )
+    parser.add_argument(
+        "--xtcs", nargs="+", required=True, help="Node-local staged replicate XTCs"
+    )
+    parser.add_argument(
+        "--rep_names",
+        nargs="+",
+        required=True,
+        help="Replicate labels matching --xtcs order",
+    )
     parser.add_argument("--outdir", default=".", help="Local output scratch directory")
     args = parser.parse_args()
 
@@ -72,18 +116,41 @@ def main() -> None:
     align_group = str(spec["align_group"])
     dim_reduction = str(spec["dim_reduction"])
 
-    ref_pdb_path = Path(spec["ref_pdb"]).resolve()
-    clean_xtcs = [str(Path(x).resolve()) for x in spec["clean_xtcs"]]
+    ref_pdb_path = Path(args.ref_pdb).resolve()
+    if not ref_pdb_path.exists() or ref_pdb_path.stat().st_size == 0:
+        raise FileNotFoundError(f"FATAL: Staged reference PDB missing: {ref_pdb_path}")
 
-    if not ref_pdb_path.exists():
-        raise FileNotFoundError(f"FATAL: Reference PDB missing: {ref_pdb_path}")
+    clean_xtcs: list[Path] = []
+    for raw_arg in args.xtcs:
+        for tok in str(raw_arg).split():
+            t_c = tok.strip()
+            if t_c:
+                p_x = Path(t_c).resolve()
+                if not p_x.exists() or p_x.stat().st_size == 0:
+                    raise FileNotFoundError(
+                        f"FATAL: Staged replicate XTC missing or empty: {p_x}"
+                    )
+                clean_xtcs.append(p_x)
 
-    u = mda.Universe(str(ref_pdb_path), clean_xtcs)
-    u.guess_TopologyAttrs(to_guess=["elements", "masses"])
+    clean_reps: list[str] = []
+    for raw_rep in args.rep_names:
+        for r_tok in str(raw_rep).split():
+            r_c = r_tok.strip()
+            if r_c:
+                clean_reps.append(r_c)
 
-    protein_atoms = u.select_atoms("protein")
-    if len(protein_atoms) == 0:
-        raise ValueError(f"FATAL: Zero protein atoms found in {ref_pdb_path.name}!")
+    if len(clean_xtcs) != len(clean_reps):
+        raise ValueError(
+            f"FATAL: Staged XTC count ({len(clean_xtcs)}) does not match replicate_names count ({len(clean_reps)})!"
+        )
+
+    xtc_by_rep: dict[str, Path] = {}
+    for rep_lbl, xtc_p in zip(clean_reps, clean_xtcs):
+        if rep_lbl in xtc_by_rep:
+            raise ValueError(
+                f"FATAL: Duplicate replicate identifier '{rep_lbl}' in medoid extraction!"
+            )
+        xtc_by_rep[rep_lbl] = xtc_p
 
     lig_spec = spec["ligand"] if "ligand" in spec else None
     cofactors_spec = spec["cofactors"] if "cofactors" in spec else []
@@ -91,13 +158,31 @@ def main() -> None:
 
     out_base = Path(args.outdir).resolve()
     receipt_lines: list[str] = []
+    universe_cache: dict[str, mda.Universe] = {}
 
     for cl in clusters:
         rank = int(cl["rank"])
-        m_frame = int(cl["medoid_frame"])
+        m_rep = str(cl["medoid_replicate"])
+        m_time_ns = float(cl["medoid_time_ns"])
         pop = float(cl["population"])
         spread = float(cl["spread"])
 
+        if m_rep not in xtc_by_rep:
+            raise KeyError(
+                f"FATAL: Medoid replicate '{m_rep}' for basin #{rank} not found in staged replicates {sorted(xtc_by_rep.keys())}!"
+            )
+
+        if m_rep not in universe_cache:
+            u_rep = mda.Universe(str(ref_pdb_path), str(xtc_by_rep[m_rep]))
+            u_rep.guess_TopologyAttrs(to_guess=["elements", "masses"])
+            universe_cache[m_rep] = u_rep
+
+        u = universe_cache[m_rep]
+        protein_atoms = u.select_atoms("protein")
+        if len(protein_atoms) == 0:
+            raise ValueError(f"FATAL: Zero protein atoms found in {ref_pdb_path.name}!")
+
+        m_frame = _find_exact_frame_by_time(u, m_time_ns, m_rep, rank)
         u.trajectory[m_frame]
 
         new_frame_name = f"{parent_frame_name}_{clustering_name}_c{rank}"

@@ -155,7 +155,7 @@ class AtomSelectionParser:
             raise ValueError(f"FATAL: Empty atom selection query provided for {desc}!")
 
         raw_query = query.strip()
-        tokens = re.split(r"(\+|\-|\&)", raw_query)
+        tokens = re.split(r"\s+(\+|\-|\&)\s+", raw_query)
 
         ag = self._resolve_primitive(tokens[0], desc)
         i = 1

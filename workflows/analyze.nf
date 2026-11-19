@@ -39,7 +39,8 @@ workflow ANALYZE_WF {
         )
 
         TRJCONV.out.clean_traj.map { meta, clean_xtc, ref_pdb, clean_ndx ->
-            "${meta.id}\t${clean_xtc.name}\t${ref_pdb.name}\t${clean_ndx.name}"
+            def pub_dir = file(meta.clean_dir ?: "${params.outdir}/md_runs/${meta.rec_id}/rep_${meta.rep}/clean").toAbsolutePath()
+            "${meta.id}\t${pub_dir}/${clean_xtc.name}\t${pub_dir}/${ref_pdb.name}\t${pub_dir}/${clean_ndx.name}"
         }.collectFile(name: 'clean_receipt.tsv', storeDir: params.outdir, newLine: true)
 
     } else if (params.extract_medoids_plan) {
@@ -54,6 +55,7 @@ workflow ANALYZE_WF {
                 system: item.system_name,
                 target: item.target_name,
                 clustering: item.clustering_name,
+                replicate_names: item.replicate_names,
                 project: params.project_name
             ]
             def ref_pdb = file(item.ref_pdb)

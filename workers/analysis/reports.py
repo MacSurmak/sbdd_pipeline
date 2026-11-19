@@ -297,39 +297,19 @@ def main() -> None:
     fig_html.write_html(str(html_path))
 
     pml_lines = [
-        "# PyMOL Centroid Inspection Session (Fully Portable)",
+        "# PyMOL Reference Inspection Session (Portable)",
+        "# Run 'sbdd traj-extract-medoids --clustering <name>' to materialize 3D medoid PDB/MAE frames.",
         "reinitialize",
         "load reference.pdb, reference_pdb",
         "color gray70, reference_pdb",
         "show cartoon, reference_pdb",
-        "set cartoon_transparency, 0.4, reference_pdb",
+        "show sticks, reference_pdb and not protein and not (resname HOH or resname TIP3 or resname WAT)",
         "",
     ]
-    pymol_colors = (
-        "cyan",
-        "orange",
-        "palegreen",
-        "salmon",
-        "magenta",
-        "yellow",
-        "lightblue",
-        "lightpink",
-        "wheat",
-    )
     for m in medoids:
-        rank = m["rank"]
-        pop = m["population_pct"]
-        col = pymol_colors[(rank - 1) % len(pymol_colors)]
-        obj_name = f"centroid_{rank}_{pop:.1f}pct"
-        pml_lines.extend(
-            [
-                f"load centroid_{rank}_complex.pdb, {obj_name}",
-                f"align {obj_name} and name CA, reference_pdb and name CA",
-                f"color {col}, {obj_name}",
-                f"show cartoon, {obj_name}",
-                f"show sticks, {obj_name} and not protein and not (resname HOH or resname TIP3 or resname WAT)",
-                "",
-            ]
+        pml_lines.append(
+            f"# Basin #{m['rank']}: pop={m['population_pct']:.1f}%, "
+            f"medoid={m['medoid_replicate']} @ {m['medoid_time_ns']:.2f} ns, spread={m['compactness_spread']:.2f} A"
         )
     pml_lines.extend(["zoom reference_pdb, buffer=5.0", "util.cnc"])
 

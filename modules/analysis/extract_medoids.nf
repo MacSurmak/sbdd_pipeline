@@ -16,9 +16,13 @@ process EXTRACT_MEDOID_COMPLEXES {
     path("extract_medoids_receipt.tsv"), emit: receipt
 
     script:
+    def reps_arg = meta.replicate_names instanceof List ? meta.replicate_names.join(' ') : meta.replicate_names
     """
     python3 ${projectDir}/workers/analysis/medoids_extractor.py \\
         --spec ${spec_json} \\
+        --ref_pdb ${ref_pdb} \\
+        --xtcs ${xtc_files} \\
+        --rep_names ${reps_arg} \\
         --outdir .
     """
 }

@@ -51,7 +51,7 @@ def main() -> None:
         _run_gmx(
             [gmx_bin, "trjcat", "-f"]
             + list(args.xtcs)
-            + ["-o", "scratch_concat.xtc", "-cat"],
+            + ["-o", "scratch_concat.xtc"],
             input_str=None,
         )
         tgt = "scratch_concat.xtc"
@@ -140,33 +140,19 @@ def main() -> None:
         input_str=f"{args.pbc_extract}\n",
     )
 
-    has_valid_dry_top = False
-    if dry_top_p is not None and dry_top_p.exists() and dry_top_p.stat().st_size > 0:
-        dry_struct = pmd.load_file(str(dry_top_p))
-        gro_struct = pmd.load_file("frame0_clean.gro")
-        if len(dry_struct.atoms) == len(gro_struct.atoms):
-            dry_struct.coordinates = gro_struct.coordinates
-            dry_struct.save(str(args.out_pdb), overwrite=True)
-            has_valid_dry_top = True
-
-    if not has_valid_dry_top:
-        _run_gmx(
-            [
-                gmx_bin,
-                "trjconv",
-                "-s",
-                str(args.tpr),
-                "-f",
-                str(args.out_xtc),
-                "-n",
-                "index.ndx",
-                "-o",
-                str(args.out_pdb),
-                "-dump",
-                "0",
-            ],
-            input_str=f"{args.pbc_extract}\n",
+    if not dry_top_p.exists() or dry_top_p.stat().st_size == 0:
+        raise FileNotFoundError(
+            f"FATAL: Dry topology file missing or empty: {dry_top_p}"
         )
+    dry_struct = pmd.load_file(str(dry_top_p))
+    gro_struct = pmd.load_file("frame0_clean.gro")
+    if len(dry_struct.atoms) != len(gro_struct.atoms):
+        raise ValueError(
+            f"FATAL: Atom count mismatch between dry topology ({len(dry_struct.atoms)}) "
+            f"and extracted COMPLEX ({len(gro_struct.atoms)}) in {args.tpr}!"
+        )
+    dry_struct.coordinates = gro_struct.coordinates
+    dry_struct.save(str(args.out_pdb), overwrite=True)
 
     frame0_path = Path("frame0_clean.gro")
     if frame0_path.exists():
