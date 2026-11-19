@@ -422,6 +422,7 @@ def build_dynamics_args(config: ConfigDict, project_dir: Path) -> list[str]:
         "dt_ps",
         "lincs_order",
         "lincs_iter",
+        "nstlist",
         "verlet_buffer_tolerance",
         "tau_t",
         "compressibility",
@@ -430,6 +431,11 @@ def build_dynamics_args(config: ConfigDict, project_dir: Path) -> list[str]:
     ):
         if yaml_k not in prod_cfg or prod_cfg[yaml_k] is None:
             raise ValueError(f"FATAL: 'md_simulation.production.{yaml_k}' is required!")
+
+    if int(str(prod_cfg["nstlist"])) <= 0:
+        raise ValueError(
+            "FATAL: 'md_simulation.production.nstlist' must be a positive integer!"
+        )
 
     if float(str(prod_cfg["verlet_buffer_tolerance"])) <= 0.0:
         raise ValueError(

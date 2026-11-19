@@ -54,14 +54,20 @@ def _append_small_molecule(
         formatted_atom = (
             f" {clean_atom:<3s}" if len(clean_atom) < 4 else f"{clean_atom:<4s}"
         )
+        serial = (len(out_lines) + 1) % 100000
         new_line = (
-            f"HETATM{len(out_lines) + 1:5d} {formatted_atom:4s} {res_code:>3s} "
+            f"HETATM{serial:5d} {formatted_atom:4s} {res_code:<4s}"
             f"{chain_id}{next_res_seq:4d}    {pos.x:8.3f}{pos.y:8.3f}{pos.z:8.3f}  1.00  0.00          {elem:>2s}"
         )
         out_lines.append(new_line)
     else:
-        if template_sdf_str is not None and Path(template_sdf_str).exists():
-            tmpl_mol = read_first_sdf_mol(Path(template_sdf_str), sanitize=False)
+        if template_sdf_str is not None:
+            tmpl_path = Path(template_sdf_str).resolve()
+            if not tmpl_path.exists() or tmpl_path.stat().st_size == 0:
+                raise FileNotFoundError(
+                    f"FATAL: Template SDF for '{resname}' missing or empty: {tmpl_path}"
+                )
+            tmpl_mol = read_first_sdf_mol(tmpl_path, sanitize=False)
             mol = transfer_coordinates_to_template(
                 template_mol=tmpl_mol,
                 source_mol=mol,
@@ -73,7 +79,8 @@ def _append_small_molecule(
             if line.startswith(("ATOM", "HETATM")):
                 atom_name = line[12:16]
                 coords_and_rest = line[26:] if len(line) >= 26 else ""
-                new_line = f"HETATM{len(out_lines) + 1:5d} {atom_name:<4s} {res_code:>3s} {chain_id}{next_res_seq:4d}{coords_and_rest}"
+                serial = (len(out_lines) + 1) % 100000
+                new_line = f"HETATM{serial:5d} {atom_name:<4s} {res_code:<4s}{chain_id}{next_res_seq:4d}{coords_and_rest}"
                 out_lines.append(new_line)
 
     out_lines.append("TER")
@@ -86,10 +93,21 @@ def main() -> None:
     )
     parser.add_argument("--rec_pdb", required=True, help="Input receptor PDB")
     parser.add_argument("--lig_sdf", default=None, help="Active ligand SDF file")
+    parser.add_argument(
+        "--lig_template_sdf",
+        default=None,
+        help="Optional canonical SubstanceState template SDF for ligand atom ordering",
+    )
     parser.add_argument("--lig_resname", default=None, help="Active ligand residue name")
     parser.add_argument("--ion_sdfs", nargs="*", default=[])
     parser.add_argument("--ion_resnames", nargs="*", default=[])
     parser.add_argument("--cofactor_sdfs", nargs="*", default=[])
+    parser.add_argument(
+        "--cofactor_template_sdfs",
+        nargs="*",
+        default=[],
+        help="Optional canonical SubstanceState template SDFs for cofactor atom ordering",
+    )
     parser.add_argument("--cofactor_resnames", nargs="*", default=[])
     parser.add_argument("--ss_cutoff", type=float, required=True)
     parser.add_argument("--out_pdb", required=True, help="Output complex PDB")
@@ -110,6 +128,15 @@ def main() -> None:
     ) != len(args.cofactor_resnames):
         print(
             "FATAL: Mismatch between SDF paths and residue names for ions or cofactors!",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if args.cofactor_template_sdfs and len(args.cofactor_template_sdfs) != len(
+        args.cofactor_sdfs
+    ):
+        print(
+            "FATAL: Mismatch between --cofactor_template_sdfs and --cofactor_sdfs counts!",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -173,7 +200,7 @@ def main() -> None:
             sdf_path_str=str(args.lig_sdf),
             resname=str(args.lig_resname),
             is_ion=False,
-            template_sdf_str=None,
+            template_sdf_str=args.lig_template_sdf,
             available_chains=available_chains,
             out_lines=out_lines,
             max_res_seq=max_res_seq,
@@ -190,12 +217,19 @@ def main() -> None:
             max_res_seq=max_res_seq,
         )
 
-    for c_sdf, c_res in zip(args.cofactor_sdfs, args.cofactor_resnames):
+    cof_tmpls: list[str | None] = (
+        [str(t) for t in args.cofactor_template_sdfs]
+        if args.cofactor_template_sdfs
+        else [None] * len(args.cofactor_sdfs)
+    )
+    for c_sdf, c_res, c_tmpl in zip(
+        args.cofactor_sdfs, args.cofactor_resnames, cof_tmpls
+    ):
         max_res_seq = _append_small_molecule(
             sdf_path_str=str(c_sdf),
             resname=str(c_res),
             is_ion=False,
-            template_sdf_str=None,
+            template_sdf_str=c_tmpl,
             available_chains=available_chains,
             out_lines=out_lines,
             max_res_seq=max_res_seq,

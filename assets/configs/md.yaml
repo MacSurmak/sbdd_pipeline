@@ -47,6 +47,7 @@ md_simulation:
     dt_ps: 0.004
     lincs_order: 6
     lincs_iter: 2
+    nstlist: 20
     verlet_buffer_tolerance: "0.0005"
     tau_t: 1.0
     compressibility: "4.5e-5"

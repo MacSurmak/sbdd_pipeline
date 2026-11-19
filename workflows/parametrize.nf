@@ -55,7 +55,8 @@ workflow PARAMETRIZE_WF {
             ORCA_ESP_CALC(ORCA_REFINE_OPT.out.refined_sdf)
             FIT_RESP_CHARGES(ORCA_ESP_CALC.out.esp_out)
 
-            ch_openff_in = ch_substances.join(FIT_RESP_CHARGES.out.charges, by: 0)
+            ch_refined_sdf = ORCA_REFINE_OPT.out.refined_sdf.map { meta, sdf, meta_json -> [ meta, sdf ] }
+            ch_openff_in = ch_refined_sdf.join(FIT_RESP_CHARGES.out.charges, by: 0)
             PARAMETRIZE_SUBSTANCE_OPENFF(ch_openff_in)
             ch_topology = PARAMETRIZE_SUBSTANCE_OPENFF.out.topology
         } else if (method in ["ashgc", "bcc"]) {
@@ -73,7 +74,8 @@ workflow PARAMETRIZE_WF {
             ORCA_ESP_CALC(ORCA_REFINE_OPT.out.refined_sdf)
             FIT_RESP_CHARGES(ORCA_ESP_CALC.out.esp_out)
 
-            ch_build_in = ch_substances.join(FIT_RESP_CHARGES.out.charges, by: 0)
+            ch_refined_sdf = ORCA_REFINE_OPT.out.refined_sdf.map { meta, sdf, meta_json -> [ meta, sdf ] }
+            ch_build_in = ch_refined_sdf.join(FIT_RESP_CHARGES.out.charges, by: 0)
             BUILD_TOPOLOGY_GAFF2(ch_build_in)
             ch_topology = BUILD_TOPOLOGY_GAFF2.out.topology
         } else if (method == "bcc") {

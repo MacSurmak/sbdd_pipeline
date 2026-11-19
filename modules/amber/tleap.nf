@@ -7,7 +7,7 @@ process TLEAP {
     tag "${meta.id}"
 
     input:
-    tuple val(meta), path(complex_pdb), path(mol2s), path(frcmods)
+    tuple val(meta), path(complex_pdb), path(mol2s, stageAs: 'mol2s_?/*'), path(frcmods, stageAs: 'frcmods_?/*')
     val(water_leaprc)
     val(water_box)
     val(box_type)
@@ -49,7 +49,7 @@ process TLEAP_DRY {
     tag "${meta.id}"
 
     input:
-    tuple val(meta), path(complex_dry_pdb), path(mol2s), path(frcmods)
+    tuple val(meta), path(complex_dry_pdb), path(mol2s, stageAs: 'mol2s_?/*'), path(frcmods, stageAs: 'frcmods_?/*')
     val(water_leaprc)
     val(ss_cutoff)
     val(protein_ff)

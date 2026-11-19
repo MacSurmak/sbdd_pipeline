@@ -33,6 +33,7 @@ class MolTypeTopology:
     n_residues: int
     heavy_atom_nrs: list[str]
     backbone_atom_nrs: list[str]
+    ca_atom_nrs: list[str]
     is_water: bool
     is_monoatomic_ion: bool
 
@@ -126,6 +127,7 @@ def _parse_topol_moleculetypes_and_counts(
         res_numbers = {r_nr for _, r_nr, _, _ in atom_list}
         heavy_nrs: list[str] = []
         bb_nrs: list[str] = []
+        ca_nrs: list[str] = []
         heavy_masses: list[float] = []
         h_count = 0
         real_count = 0
@@ -139,6 +141,8 @@ def _parse_topol_moleculetypes_and_counts(
                 heavy_masses.append(mass)
                 if a_name in STANDARD_BACKBONE_NAMES:
                     bb_nrs.append(a_nr)
+                if a_name == "CA":
+                    ca_nrs.append(a_nr)
             else:
                 h_count += 1
 
@@ -154,6 +158,7 @@ def _parse_topol_moleculetypes_and_counts(
             n_residues=len(res_numbers),
             heavy_atom_nrs=heavy_nrs,
             backbone_atom_nrs=bb_nrs,
+            ca_atom_nrs=ca_nrs,
             is_water=is_water,
             is_monoatomic_ion=is_ion,
         )
@@ -231,19 +236,25 @@ def add_mmpbsa_groups(ndx_path: Path, pdb_path: Path, ligand_name: str) -> None:
             f"FATAL: MMPBSA_REC group is empty in {pdb_path.name}!"
         )
 
-    lig_ids = [int(a.id) for a in lig_atoms]
-    rec_ids = [int(a.id) for a in rec_atoms]
+    lig_ids = [int(a.index) + 1 for a in lig_atoms]
+    rec_ids = [int(a.index) + 1 for a in rec_atoms]
 
     with open(ndx_path, "a", encoding="utf-8") as f:
         write_ndx_group(f, "MMPBSA_LIG", lig_ids)
         write_ndx_group(f, "MMPBSA_REC", rec_ids)
 
 
-def add_pocket_group(ndx_path: Path, pdb_path: Path, ligand_name: str) -> None:
-    """Selects protein residues within 5.0 A of ligand plus ligand itself."""
+def add_pocket_group(
+    ndx_path: Path, pdb_path: Path, ligand_name: str, pocket_radius: float
+) -> None:
+    """Selects protein residues within `pocket_radius` A of ligand plus ligand itself."""
     if not ligand_name or not ligand_name.strip():
         raise ValueError(
             "FATAL: ligand_name must be explicitly provided to generate the Pocket group."
+        )
+    if pocket_radius <= 0.0:
+        raise ValueError(
+            f"FATAL: pocket_radius must be positive, got: {pocket_radius}"
         )
 
     u = mda.Universe(str(pdb_path))
@@ -255,14 +266,14 @@ def add_pocket_group(ndx_path: Path, pdb_path: Path, ligand_name: str) -> None:
         )
 
     pocket = u.select_atoms(
-        f"(same residue as (protein and around 5.0 resname {lig_res})) or resname {lig_res}"
+        f"(same residue as (protein and around {pocket_radius} resname {lig_res})) or resname {lig_res}"
     )
     if len(pocket) == 0:
         raise ValueError(
             f"FATAL: Pocket selection around '{lig_res}' resolved to 0 atoms in {pdb_path.name}!"
         )
 
-    atom_ids = list(map(int, pocket.atoms.ids))
+    atom_ids = [int(a.index) + 1 for a in pocket.atoms]
     with open(ndx_path, "a", encoding="utf-8") as f:
         write_ndx_group(f, "Pocket", atom_ids)
 
@@ -315,52 +326,27 @@ def add_thermostat_groups_topological(
         write_ndx_group(f, "SOL_ION", sorted(list(sol_ion_atoms)))
 
 
-def generate_native_posre_from_ndx(
-    ndx_path: Path,
-    pdb_path: Path,
-    group_name: str,
-    fc: int,
-    out_itp: Path,
-) -> None:
-    """Generates GROMACS position restraints using `gmx genrestr` from an index group."""
-    ndx_groups = parse_ndx(ndx_path)
-    matched_group = group_name
-    if group_name not in ndx_groups:
-        aliases = {
-            "CA": "C-alpha",
-            "C-alpha": "CA",
-            "C_alpha": "C-alpha",
-            "Backbone": "MainChain",
-        }
-        cand = aliases[group_name] if group_name in aliases else ""
-        if cand and cand in ndx_groups:
-            matched_group = cand
-        else:
-            raise KeyError(
-                f"FATAL: Restraint group '{group_name}' not found in {ndx_path}! Available: {list(ndx_groups.keys())}"
-            )
-
-    gmx_bin = resolve_container_binary("gmx", "/opt/containers/bin/gmx")
-    run_isolated_cmd(
-        [
-            gmx_bin,
-            "genrestr",
-            "-f",
-            str(pdb_path),
-            "-n",
-            str(ndx_path),
-            "-fc",
-            str(fc),
-            str(fc),
-            str(fc),
-            "-o",
-            str(out_itp),
-        ],
-        desc=f"gmx genrestr ({matched_group}, fc={fc})",
-        timeout_s=600,
-        env=None,
-        input_text=f"{matched_group}\n",
-    )
+def _select_prod_restraint_atom_nrs(
+    prof: MolTypeTopology, prod_group: str
+) -> list[str]:
+    """Resolves local 1-based atom numbers for a protein moleculetype production restraint."""
+    grp = prod_group.strip().lower()
+    if grp in ("c-alpha", "ca", "c_alpha"):
+        selected = prof.ca_atom_nrs
+    elif grp in ("backbone", "bb", "mainchain"):
+        selected = prof.backbone_atom_nrs
+    elif grp in ("protein-h", "heavy", "protein_heavy"):
+        selected = prof.heavy_atom_nrs
+    else:
+        raise ValueError(
+            f"FATAL: Unsupported production restraint group '{prod_group}' for local per-moleculetype "
+            f"restraints on '{prof.name}'! Supported groups: C-alpha, Backbone, Protein-H."
+        )
+    if not selected:
+        raise ValueError(
+            f"FATAL: Production restraint group '{prod_group}' resolved to 0 local atoms in moleculetype '{prof.name}'!"
+        )
+    return selected
 
 
 def _write_posre_itp(out_path: Path, atom_nrs: list[str], fc: int) -> None:
@@ -377,16 +363,13 @@ def generate_posre(
     top_file: Path,
     n_dry_atoms: int,
     forces_str: str,
-    ndx_path: Path | None,
-    pdb_path: Path | None,
     prod_group: str,
     prod_fc: int,
 ) -> None:
     """
     Generates multi-level position restraints strictly for `[ moleculetype ]` blocks
-    belonging to the Dry Solute Complex ($1 .. N_{\text{dry}}$).
-    Any molecule outside $1 .. N_{\text{dry}}$ (Packmol membrane lipids, cholesterol,
-    bulk water, bulk ions) is mathematically excluded without hardcoded name lists.
+    belonging to the Dry Solute Complex ($1 .. N_{\text{dry}}$) using local per-moleculetype
+    atom numbering so multi-chain proteins never trigger out-of-bounds indices in grompp.
     """
     if not forces_str or not forces_str.strip():
         raise ValueError("FATAL: --forces argument cannot be empty.")
@@ -406,7 +389,6 @@ def generate_posre(
 
     mol_profiles, mol_counts = _parse_topol_moleculetypes_and_counts(top_file)
 
-    # Identify which moleculetypes lie strictly within the dry solute complex (1 .. n_dry_atoms)
     solute_moltypes: set[str] = set()
     cursor = 0
     for m_name, count in mol_counts:
@@ -427,7 +409,11 @@ def generate_posre(
         if stripped.startswith("[ moleculetype ]") or stripped.startswith("[ system ]"):
             if current_mol and current_mol in solute_moltypes:
                 prof = mol_profiles[current_mol]
-                if not prof.is_water and not prof.is_monoatomic_ion and prof.heavy_atom_nrs:
+                if (
+                    not prof.is_water
+                    and not prof.is_monoatomic_ion
+                    and prof.heavy_atom_nrs
+                ):
                     is_protein = prof.n_residues > 1
                     if is_protein:
                         for suffix, fc in force_levels:
@@ -440,7 +426,7 @@ def generate_posre(
                                 )
                         if prod_fc > 0:
                             out_lines.append(
-                                f'#ifdef POSRES_PROD_{prod_fc}\n#include "posre_prod_{prod_fc}.itp"\n#endif'
+                                f'#ifdef POSRES_PROD_{prod_fc}\n#include "posre_prod_{current_mol}_{prod_fc}.itp"\n#endif'
                             )
                     else:
                         for suffix, fc in force_levels:
@@ -473,16 +459,11 @@ def generate_posre(
                     prof.backbone_atom_nrs,
                     fc,
                 )
-
-    if prod_fc > 0 and ndx_path and pdb_path and pdb_path.exists():
-        target_group = prod_group if prod_group else "C-alpha"
-        generate_native_posre_from_ndx(
-            ndx_path=ndx_path,
-            pdb_path=pdb_path,
-            group_name=target_group,
-            fc=prod_fc,
-            out_itp=Path(f"posre_prod_{prod_fc}.itp"),
-        )
+        if is_protein and prod_fc > 0:
+            prod_atoms = _select_prod_restraint_atom_nrs(prof, prod_group)
+            _write_posre_itp(
+                Path(f"posre_prod_{mol_name}_{prod_fc}.itp"), prod_atoms, prod_fc
+            )
 
 
 def main() -> None:
@@ -516,14 +497,11 @@ def main() -> None:
         n_dry_atoms=n_dry_atoms,
     )
     prod_fc_val = int(args.prod_fc) if args.prod_fc else 0
-    pdb_p = Path(args.input_gro).resolve() if prod_fc_val > 0 else None
     prod_grp_str = str(args.prod_group).strip() if args.prod_group else "C-alpha"
     generate_posre(
         top_file=top_p,
         n_dry_atoms=n_dry_atoms,
         forces_str=str(args.forces),
-        ndx_path=ndx_p,
-        pdb_path=pdb_p,
         prod_group=prod_grp_str,
         prod_fc=prod_fc_val,
     )

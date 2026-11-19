@@ -68,9 +68,14 @@ WATER_RESIDUES: Final[frozenset[str]] = frozenset(
     {"HOH", "WAT", "SOL", "TIP", "TIP3", "TIP4", "OPC", "OPC3", "TP3", "W"}
 )
 
-# Two-letter halogens and biologically relevant metal ions in PDB atom names.
+# Two-letter halogens and metalloids valid in unannotated organic atom names.
+TWO_LETTER_ORGANIC_ELEMENTS: Final[frozenset[str]] = frozenset(
+    {"Cl", "Br", "Si", "Se"}
+)
+
+# Two-letter halogens, metalloids, and biologically relevant metal ions in PDB atom names.
 TWO_LETTER_PDB_ELEMENTS: Final[frozenset[str]] = frozenset(
-    {"Cl", "Br", "Fe", "Mg", "Zn", "Ca", "Na", "Mn", "Cu", "Co"}
+    {"Cl", "Br", "Si", "Se", "Fe", "Mg", "Zn", "Ca", "Na", "Mn", "Cu", "Co"}
 )
 
 # Reserved AMBER ff19SB / Lipid21 / ion / water atom types that small-molecule
@@ -183,22 +188,23 @@ MASS_TO_ATOMIC_NUMBER: Final[tuple[tuple[float, int], ...]] = (
 )
 
 
-def deduce_atom_element(atom_name: str, explicit_element: str) -> str:
+def deduce_atom_element(
+    atom_name: str, explicit_element: str, is_organic: bool
+) -> str:
     """
     Deterministically resolves the IUPAC chemical element symbol (e.g. 'C', 'N', 'Cl', 'Mg')
     from an explicit element attribute or a raw PDB/Tripos atom name.
-
-    Why this function is critical:
-      Trajectory formats (XTC/GRO) and legacy PDB files frequently lack column 77-78 element
-      records or prefix hydrogen/halogen names with digits (e.g. '1HH1', 'CL1', 'MG').
-      Naive 1-character slicing turns 'CL1' into Carbon ('C') and '1HH1' into '1'.
-      This function strips digits, checks the explicit element first, and matches
-      known two-letter halogens/metals before falling back to the primary alphabetic character.
+    When `is_organic=True` and `explicit_element` is absent, only organic two-letter
+    halogens/metalloids (`Cl`, `Br`, `Si`, `Se`) are matched so organic names like
+    `CA1`, `NA1`, or `CO1` are never misclassified as metals.
     """
     exp_clean = explicit_element.strip()
     if exp_clean:
         alpha_exp = "".join(c for c in exp_clean if c.isalpha())
-        if len(alpha_exp) >= 2 and alpha_exp[:2].capitalize() in TWO_LETTER_PDB_ELEMENTS:
+        if (
+            len(alpha_exp) >= 2
+            and alpha_exp[:2].capitalize() in TWO_LETTER_PDB_ELEMENTS
+        ):
             return alpha_exp[:2].capitalize()
         if alpha_exp:
             return alpha_exp[:1].upper()
@@ -208,7 +214,10 @@ def deduce_atom_element(atom_name: str, explicit_element: str) -> str:
         raise ValueError(
             f"FATAL: Could not deduce chemical element from non-alphabetic atom name '{atom_name}'!"
         )
-    if len(clean_alpha) >= 2 and clean_alpha[:2].capitalize() in TWO_LETTER_PDB_ELEMENTS:
+    allowed_two = (
+        TWO_LETTER_ORGANIC_ELEMENTS if is_organic else TWO_LETTER_PDB_ELEMENTS
+    )
+    if len(clean_alpha) >= 2 and clean_alpha[:2].capitalize() in allowed_two:
         return clean_alpha[:2].capitalize()
     return clean_alpha[:1].upper()
 

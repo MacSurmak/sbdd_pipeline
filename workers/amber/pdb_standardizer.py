@@ -13,8 +13,10 @@ ARCHITECTURAL ROLE:
 import argparse
 import math
 from pathlib import Path
+import tempfile
 import parmed as pmd
 from core.chem.constants import STANDARD_PROTEIN_RESIDUES
+from core.runtime.executor import resolve_node_scratch_dir
 
 
 def _is_water_residue(res: pmd.Residue) -> bool:
@@ -73,8 +75,15 @@ def standardize_pdb_for_amber(
             )
             for line in raw_lines
         ]
-        temp_pdb = input_path.parent / f".tmp_{input_path.name}"
-        temp_pdb.write_text("".join(clean_lines), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".pdb",
+            dir=str(resolve_node_scratch_dir()),
+            encoding="utf-8",
+            delete=False,
+        ) as tmp_f:
+            tmp_f.write("".join(clean_lines))
+            temp_pdb = Path(tmp_f.name)
         try:
             struct = pmd.load_file(str(temp_pdb))
         finally:

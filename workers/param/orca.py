@@ -125,6 +125,33 @@ def _format_orca_input(
     )
 
 
+def _parse_xyz_coords(xyz_path: Path) -> list[tuple[str, float, float, float]]:
+    """Parses standard XYZ coordinates preserving empty or '#'-prefixed line 2 comments."""
+    raw_lines = xyz_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    if len(raw_lines) < 3:
+        raise ValueError(f"FATAL: Truncated XYZ file (< 3 lines): {xyz_path}")
+    count_str = raw_lines[0].strip()
+    if not count_str.isdigit():
+        raise ValueError(
+            f"FATAL: Invalid atom count header '{count_str}' in XYZ file: {xyz_path}"
+        )
+    expected_n = int(count_str)
+    coord_lines = [l.strip() for l in raw_lines[2:] if l.strip()]
+    if len(coord_lines) != expected_n:
+        raise ValueError(
+            f"FATAL: XYZ atom count mismatch in {xyz_path}: header declares {expected_n}, found {len(coord_lines)}!"
+        )
+    parsed: list[tuple[str, float, float, float]] = []
+    for idx, line in enumerate(coord_lines, start=1):
+        parts = line.split()
+        if len(parts) < 4:
+            raise ValueError(
+                f"FATAL: Malformed coordinate line {idx} in {xyz_path}: '{line}'"
+            )
+        parsed.append((parts[0], float(parts[1]), float(parts[2]), float(parts[3])))
+    return parsed
+
+
 def _extract_atoms_from_input(
     in_path: Path,
 ) -> tuple[list[tuple[str, float, float, float]], Chem.Mol | None]:
@@ -142,16 +169,7 @@ def _extract_atoms_from_input(
         return atoms_data, mol_rdkit
 
     if in_path.suffix.lower() == ".xyz":
-        lines = in_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        coord_lines = [
-            l.strip() for l in lines if l.strip() and not l.startswith("#")
-        ][2:]
-        for line in coord_lines:
-            parts = line.split()
-            atoms_data.append(
-                (parts[0], float(parts[1]), float(parts[2]), float(parts[3]))
-            )
-        return atoms_data, None
+        return _parse_xyz_coords(in_path), None
 
     raise ValueError(f"FATAL: Unsupported input format for ORCA: {in_path.suffix}")
 
@@ -183,10 +201,7 @@ def cmd_opt(args: argparse.Namespace) -> None:
             "Optimization did not converge."
         )
 
-    opt_lines = orca_xyz.read_text(encoding="utf-8", errors="ignore").splitlines()
-    opt_coords = [
-        l.strip() for l in opt_lines if l.strip() and not l.startswith("#")
-    ][2:]
+    opt_coords = _parse_xyz_coords(orca_xyz)
     if len(opt_coords) != len(atoms_data):
         raise ValueError(
             f"FATAL: Optimized atom count ({len(opt_coords)}) does not match input ({len(atoms_data)})!"
@@ -201,11 +216,8 @@ def cmd_opt(args: argparse.Namespace) -> None:
                 "FATAL: Cannot export SDF deliverable when input was pure XYZ."
             )
         conf = mol_rdkit.GetConformer()
-        for idx, line in enumerate(opt_coords):
-            parts = line.split()
-            conf.SetAtomPosition(
-                idx, (float(parts[1]), float(parts[2]), float(parts[3]))
-            )
+        for idx, (_elem, x_val, y_val, z_val) in enumerate(opt_coords):
+            conf.SetAtomPosition(idx, (x_val, y_val, z_val))
         write_v2000_sdf(Path(args.out_sdf).resolve(), [mol_rdkit])
 
     print(

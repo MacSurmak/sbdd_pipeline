@@ -148,10 +148,11 @@ def run_md_setup(
             else:
                 assigned_prefix = "1"
             # Strict Fail-Fast: reference 3D conformer must exist with physical hydrogens from PrepWizard/LigPrep
+            raw_state_sdf = str(state.path_sdf) if state.path_sdf is not None else ""
             if (
-                not state.path_sdf
-                or not Path(state.path_sdf).exists()
-                or Path(state.path_sdf).stat().st_size == 0
+                not raw_state_sdf
+                or not Path(raw_state_sdf).exists()
+                or Path(raw_state_sdf).stat().st_size == 0
             ):
                 session.close()
                 raise FileNotFoundError(
@@ -159,7 +160,7 @@ def run_md_setup(
                     "Molecule must be prepared via PrepWizard or LigPrep before topology setup."
                 )
 
-            state_sdf = Path(state.path_sdf).resolve()
+            state_sdf = Path(raw_state_sdf).resolve()
             suppl = Chem.SDMolSupplier(str(state_sdf), removeHs=False, sanitize=False)
             m = next((mol for mol in suppl if mol is not None), None)
             if m is None:
@@ -262,10 +263,12 @@ def run_md_setup(
             raise FileNotFoundError(f"Prepared receptor PDB missing: {rec_pdb}")
 
         lig_sdf = None
+        lig_template_sdf = None
         lig_resname = None
         ion_sdfs = []
         ion_resnames = []
         cofactor_sdfs = []
+        cofactor_template_sdfs = []
         cofactor_resnames = []
         mol2_paths = []
         frcmod_paths = []
@@ -276,33 +279,39 @@ def run_md_setup(
                 state = s.pose.substance_state
                 state_mol2 = state.path_mol2
                 state_frcmod = state.path_frcmod
-                if not state_mol2 or not state_frcmod or not Path(state_mol2).exists():
-                    console.print(
-                        f"[bold red]FATAL: SubstanceState '{state.state_hash}' missing GAFF2 topology.[/bold red]"
+                if not state_mol2 or not state_frcmod or not Path(str(state_mol2)).exists():
+                    session.close()
+                    raise FileNotFoundError(
+                        f"FATAL: SubstanceState '{state.state_hash}' missing GAFF2 topology."
                     )
-                    sys.exit(1)
-                mol2_paths.append(str(Path(state_mol2).resolve()))
-                frcmod_paths.append(str(Path(state_frcmod).resolve()))
+                if not state.path_sdf or not Path(str(state.path_sdf)).exists():
+                    session.close()
+                    raise FileNotFoundError(
+                        f"FATAL: SubstanceState '{state.state_hash}' missing template SDF."
+                    )
+                lig_template_sdf = str(Path(str(state.path_sdf)).resolve())
+                mol2_paths.append(str(Path(str(state_mol2)).resolve()))
+                frcmod_paths.append(str(Path(str(state_frcmod)).resolve()))
 
             p_sdf = s.pose.path_sdf if s.pose.path_sdf else s.pose.path
             if not p_sdf:
-                console.print(
-                    f"[bold red]FATAL: Pose '{s.pose.name}' missing path_sdf.[/bold red]"
+                session.close()
+                raise ValueError(
+                    f"FATAL: Pose '{s.pose.name}' missing path_sdf."
                 )
-                sys.exit(1)
-            lig_sdf = str(Path(p_sdf).resolve())
+            lig_sdf = str(Path(str(p_sdf)).resolve())
             lig_resname = s.pose.res_name
 
         # 2. Strictly separate Ions and Organic Cofactors preserving 3NF entity types
         for c in s.cofactors:
             c_sdf = c.path_sdf if c.path_sdf else c.path
-            if not c_sdf or not Path(c_sdf).exists():
-                console.print(
-                    f"[bold red]FATAL: System '{s.name}' component '{c.name}' missing SDF deliverable.[/bold red]"
+            if not c_sdf or not Path(str(c_sdf)).exists():
+                session.close()
+                raise FileNotFoundError(
+                    f"FATAL: System '{s.name}' component '{c.name}' missing SDF deliverable."
                 )
-                sys.exit(1)
 
-            sdf_path_resolved = str(Path(c_sdf).resolve())
+            sdf_path_resolved = str(Path(str(c_sdf)).resolve())
 
             if c.substance.substance_type == "ion":
                 ion_sdfs.append(sdf_path_resolved)
@@ -313,23 +322,31 @@ def run_md_setup(
                 state = c.substance_state
                 c_mol2 = state.path_mol2
                 c_frcmod = state.path_frcmod
-                if not c_mol2 or not c_frcmod or not Path(c_mol2).exists():
-                    console.print(
-                        f"[bold red]FATAL: Cofactor SubstanceState '{state.state_hash}' missing GAFF2 topology.[/bold red]"
+                if not c_mol2 or not c_frcmod or not Path(str(c_mol2)).exists():
+                    session.close()
+                    raise FileNotFoundError(
+                        f"FATAL: Cofactor SubstanceState '{state.state_hash}' missing GAFF2 topology."
                     )
-                    sys.exit(1)
-                mol2_paths.append(str(Path(c_mol2).resolve()))
-                frcmod_paths.append(str(Path(c_frcmod).resolve()))
+                if not state.path_sdf or not Path(str(state.path_sdf)).exists():
+                    session.close()
+                    raise FileNotFoundError(
+                        f"FATAL: Cofactor SubstanceState '{state.state_hash}' missing template SDF."
+                    )
+                cofactor_template_sdfs.append(str(Path(str(state.path_sdf)).resolve()))
+                mol2_paths.append(str(Path(str(c_mol2)).resolve()))
+                frcmod_paths.append(str(Path(str(c_frcmod)).resolve()))
 
         plan_list.append(
             {
                 "id": s.name,
                 "rec_pdb": str(rec_pdb),
                 "lig_sdf": lig_sdf,
+                "lig_template_sdf": lig_template_sdf,
                 "lig_resname": lig_resname,
                 "ion_sdfs": ion_sdfs,
                 "ion_resnames": ion_resnames,
                 "cofactor_sdfs": cofactor_sdfs,
+                "cofactor_template_sdfs": cofactor_template_sdfs,
                 "cofactor_resnames": cofactor_resnames,
                 "mol2_paths": mol2_paths,
                 "frcmod_paths": frcmod_paths,
@@ -375,7 +392,7 @@ def run_md_setup(
         console.print("[bold red]FATAL: md_setup_receipt.tsv not found.[/bold red]")
         sys.exit(1)
 
-    sys_map = {s.name: s for s in raw_systems}
+    sys_map: dict[str, System] = {str(s.name): s for s in raw_systems}
     registered = 0
     lines = receipt_file.read_text().strip().splitlines()
     for line in lines:

@@ -50,6 +50,13 @@ def main() -> None:
     parser.add_argument("--eq_flags", required=True)
     args = parser.parse_args()
 
+    for p in args.posre_files:
+        pp = Path(p)
+        if pp.is_symlink():
+            real = pp.resolve()
+            pp.unlink()
+            shutil.copy2(real, pp)
+
     protocol_p = Path("protocol.txt")
     if not protocol_p.exists():
         raise FileNotFoundError("FATAL: protocol.txt playlist not found!")

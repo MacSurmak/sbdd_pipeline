@@ -155,6 +155,7 @@ def main() -> None:
                     deduce_atom_element(
                         str(a.name),
                         str(a.element) if hasattr(a, "element") and a.element else "",
+                        True,
                     )
                     for a in mol_atoms
                 ]

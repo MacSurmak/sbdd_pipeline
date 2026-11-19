@@ -69,7 +69,7 @@ def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
                     a_idx = int(parts[0])
                     a_name = parts[1]
                     a_type = parts[5]
-                    elem = deduce_atom_element(a_name, "")
+                    elem = deduce_atom_element(a_name, "", True)
                     atoms_info[a_idx] = (a_type, elem)
             elif section == "@<TRIPOS>BOND":
                 parts = l_strip.split()

@@ -13,18 +13,18 @@ include { NDX_POSRE         } from '../modules/gromacs/ndx_posre'
 
 workflow SETUP_MD_SYSTEM {
     take:
-    ch_targets // channel: [ meta, rec_pdb, lig_sdf, ion_sdfs, cofactor_sdfs, mol2s, frcmods ]
+    ch_targets // channel: [ meta, rec_pdb, lig_sdf, lig_tmpl_sdf, ion_sdfs, cofactor_sdfs, cof_tmpl_sdfs, mol2s, frcmods ]
     cfg        // map: validated md_setup configuration from md_setup_plan.json
 
     main:
-    ch_merge_in = ch_targets.map { meta, rec_pdb, lig_sdf, ion_sdfs, cofactor_sdfs, mol2s, frcmods ->
-        [ meta, rec_pdb, lig_sdf, ion_sdfs, cofactor_sdfs ]
+    ch_merge_in = ch_targets.map { meta, rec_pdb, lig_sdf, lig_tmpl_sdf, ion_sdfs, cofactor_sdfs, cof_tmpl_sdfs, mol2s, frcmods ->
+        [ meta, rec_pdb, lig_sdf, lig_tmpl_sdf, ion_sdfs, cofactor_sdfs, cof_tmpl_sdfs ]
     }
 
     MERGE_PDB(ch_merge_in, cfg.ss_cutoff)
 
     ch_dry_in = MERGE_PDB.out.complex_pdb
-        .join(ch_targets.map { meta, rec_pdb, lig_sdf, ion_sdfs, cofactor_sdfs, mol2s, frcmods -> [meta, mol2s, frcmods] })
+        .join(ch_targets.map { meta, rec_pdb, lig_sdf, lig_tmpl_sdf, ion_sdfs, cofactor_sdfs, cof_tmpl_sdfs, mol2s, frcmods -> [meta, mol2s, frcmods] })
     TLEAP_DRY(
         ch_dry_in,
         cfg.water_leaprc,
@@ -53,7 +53,7 @@ workflow SETUP_MD_SYSTEM {
     }
 
     ch_tleap_in = ch_tleap_pdb
-        .join(ch_targets.map { meta, rec_pdb, lig_sdf, ion_sdfs, cofactor_sdfs, mol2s, frcmods -> [meta, mol2s, frcmods] })
+        .join(ch_targets.map { meta, rec_pdb, lig_sdf, lig_tmpl_sdf, ion_sdfs, cofactor_sdfs, cof_tmpl_sdfs, mol2s, frcmods -> [meta, mol2s, frcmods] })
         .map { meta, pdb, mol2s, frcmods ->
             [ meta, pdb, mol2s, frcmods ]
         }

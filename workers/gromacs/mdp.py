@@ -14,11 +14,13 @@ import argparse
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 
 
 @dataclass(frozen=True)
 class MdpCommonParams:
     temp_str: str
+    nstlist: str
     verlet_tol: str
     tau_t: str
     tau_p: str
@@ -64,7 +66,7 @@ def _render_nvt_stage(
         nvt_tpl.replace("{DEFINE}", define_macro)
         .replace("{DT}", dt_str)
         .replace("{NSTEPS}", nsteps)
-        .replace("{NSTLIST}", "40")
+        .replace("{NSTLIST}", common.nstlist)
         .replace("{VERLET_BUFFER_TOL}", common.verlet_tol)
         .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
         .replace("{TAU_T}", tau_t)
@@ -83,7 +85,6 @@ def _render_npt_stage(
     define_macro: str,
     dt_str: str,
     nsteps: str,
-    nstlist: str,
     tau_t: str,
     tau_p: str,
     refcoord: str,
@@ -93,7 +94,7 @@ def _render_npt_stage(
         npt_tpl.replace("{DEFINE}", define_macro)
         .replace("{DT}", dt_str)
         .replace("{NSTEPS}", nsteps)
-        .replace("{NSTLIST}", nstlist)
+        .replace("{NSTLIST}", common.nstlist)
         .replace("{VERLET_BUFFER_TOL}", common.verlet_tol)
         .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
         .replace("{TAU_T}", tau_t)
@@ -117,6 +118,7 @@ def generate_mdp_protocol(
     temperature: float,
     chunk_ns: float,
     dt_ps: str,
+    nstlist: int,
     verlet_buffer_tol: str,
     tau_t: str,
     compressibility_val: str,
@@ -145,13 +147,15 @@ def generate_mdp_protocol(
     sorted_forces = sorted(list({int(x) for x in restraint_forces}), reverse=True)
     if not sorted_forces:
         raise ValueError("FATAL: restraint_forces cannot be empty!")
+    if nstlist <= 0:
+        raise ValueError(f"FATAL: nstlist must be a positive integer, got: {nstlist}")
     max_fc = sorted_forces[0]
     mid_fc = 500 if 500 in sorted_forces else max_fc
 
     dt_prod = float(dt_ps)
-    nstlist_prod = "20" if dt_prod > 0.0025 else "40"
     common = MdpCommonParams(
         temp_str=str(temperature),
+        nstlist=str(nstlist),
         verlet_tol=str(verlet_buffer_tol).strip(),
         tau_t=str(tau_t).strip(),
         tau_p=str(tau_p).strip(),
@@ -233,7 +237,6 @@ def generate_mdp_protocol(
                 define_macro,
                 "0.002",
                 str(int(round(stage_ps / 0.002))),
-                "40",
                 stage_tau_t,
                 stage_tau_p,
                 "com",
@@ -249,7 +252,6 @@ def generate_mdp_protocol(
             "",
             "0.002",
             "125000" if is_membrane else "100000",
-            "40",
             common.tau_t,
             common.tau_p,
             "no",
@@ -266,7 +268,6 @@ def generate_mdp_protocol(
             "",
             str(dt_ps),
             str(int(round(equil_ps / dt_prod))),
-            nstlist_prod,
             common.tau_t,
             common.tau_p,
             "no",
@@ -276,9 +277,21 @@ def generate_mdp_protocol(
     )
     playlist.append("eq,npt_equil.mdp")
 
+    calc_match = re.search(r"(?m)^\s*nstcalcenergy\s*=\s*(\d+)", prod_tpl)
+    if not calc_match:
+        raise ValueError(
+            f"FATAL: Missing 'nstcalcenergy' directive in production template: {tpl_dir / 'prod.mdp'}"
+        )
+    nstcalc = int(calc_match.group(1))
+    if nstcalc <= 0:
+        raise ValueError(f"FATAL: Invalid non-positive nstcalcenergy={nstcalc}!")
+
     prod_steps = int(round((chunk_ns * 1000.0) / dt_prod))
-    nstxout = max(1, min(int(round(10.0 / dt_prod)), prod_steps // 10))
-    nstenergy = max(1, min(int(round(2.0 / dt_prod)), prod_steps // 10))
+    nstxout = max(1, min(int(round(10.0 / dt_prod)), max(1, prod_steps // 10)))
+    raw_nstenergy = max(
+        nstcalc, min(int(round(2.0 / dt_prod)), max(nstcalc, prod_steps // 10))
+    )
+    nstenergy = max(nstcalc, int(round(raw_nstenergy / nstcalc)) * nstcalc)
 
     prod_define = ""
     prod_refcoord = "no"
@@ -292,7 +305,7 @@ def generate_mdp_protocol(
         .replace("{NSTEPS}", str(prod_steps))
         .replace("{NSTXOUT}", str(nstxout))
         .replace("{NSTENERGY}", str(nstenergy))
-        .replace("{NSTLIST}", nstlist_prod)
+        .replace("{NSTLIST}", common.nstlist)
         .replace("{VERLET_BUFFER_TOL}", common.verlet_tol)
         .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
         .replace("{TAU_T}", common.tau_t)
@@ -320,6 +333,7 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, required=True)
     parser.add_argument("--chunk_ns", type=float, required=True)
     parser.add_argument("--dt_ps", required=True)
+    parser.add_argument("--nstlist", type=int, required=True)
     parser.add_argument("--verlet_buffer_tol", required=True)
     parser.add_argument("--tau_t", required=True)
     parser.add_argument("--compressibility", required=True)
@@ -344,6 +358,7 @@ def main() -> None:
         temperature=float(args.temperature),
         chunk_ns=float(args.chunk_ns),
         dt_ps=str(args.dt_ps),
+        nstlist=int(args.nstlist),
         verlet_buffer_tol=str(args.verlet_buffer_tol),
         tau_t=str(args.tau_t),
         compressibility_val=str(args.compressibility),

@@ -21,10 +21,13 @@ from core.runtime.executor import run_isolated_cmd
 def sanitize_mmpbsa_delta_csv(csv_path: Path) -> None:
     """
     Extracts strictly the DELTA binding free energy table from `gmx_MMPBSA` multi-section
-    CSV output, guaranteeing a clean table with exact N independent samples.
+    CSV output, stopping before summary rows (Average, Std. Dev., Std. Err.) regardless
+    of sample count and raising Fail-Fast if no valid DELTA data rows are present.
     """
     if not csv_path.exists() or csv_path.stat().st_size == 0:
-        return
+        raise FileNotFoundError(
+            f"FATAL: gmx_MMPBSA output CSV is missing or empty: {csv_path}"
+        )
 
     lines = csv_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     delta_start_idx: int | None = None
@@ -42,26 +45,43 @@ def sanitize_mmpbsa_delta_csv(csv_path: Path) -> None:
                 delta_start_idx = idx
                 break
 
-    if delta_start_idx is not None:
-        if "Frame" not in lines[delta_start_idx]:
-            for i in range(delta_start_idx, min(delta_start_idx + 5, len(lines))):
-                if "Frame" in lines[i]:
-                    delta_start_idx = i
-                    break
+    if delta_start_idx is None:
+        raise ValueError(
+            f"FATAL: DELTA binding energy section not found in gmx_MMPBSA output: {csv_path}"
+        )
 
-        clean_lines: list[str] = []
-        for line in lines[delta_start_idx:]:
-            l_clean = line.strip()
-            if not l_clean or l_clean.startswith("#"):
-                if clean_lines and len(clean_lines) > 5:
-                    break
-                continue
-            clean_lines.append(l_clean)
+    header_idx: int | None = None
+    for i in range(delta_start_idx, min(delta_start_idx + 6, len(lines))):
+        if "Frame" in lines[i] and "," in lines[i]:
+            header_idx = i
+            break
+    if header_idx is None:
+        raise ValueError(
+            f"FATAL: Frame header row missing in DELTA section of {csv_path}!"
+        )
 
-        if clean_lines:
-            raw_copy = csv_path.with_name("raw_" + csv_path.name)
-            shutil.copy2(csv_path, raw_copy)
-            csv_path.write_text("\n".join(clean_lines) + "\n", encoding="utf-8")
+    summary_prefixes = ("average", "std. dev", "std. err", "sd,", "sem,", "total,")
+    clean_lines: list[str] = [lines[header_idx].strip()]
+    for line in lines[header_idx + 1 :]:
+        l_clean = line.strip()
+        if not l_clean or l_clean.startswith("#"):
+            break
+        low = l_clean.lower()
+        if low.startswith(summary_prefixes):
+            break
+        first_cell = l_clean.split(",", 1)[0].strip()
+        if not first_cell.isdigit():
+            break
+        clean_lines.append(l_clean)
+
+    if len(clean_lines) < 2:
+        raise ValueError(
+            f"FATAL: Zero numeric frame rows extracted from DELTA section of {csv_path}!"
+        )
+
+    raw_copy = csv_path.with_name("raw_" + csv_path.name)
+    shutil.copy2(csv_path, raw_copy)
+    csv_path.write_text("\n".join(clean_lines) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -83,9 +103,20 @@ def main() -> None:
     parser.add_argument("--indi", required=True)
     parser.add_argument("--fillratio", required=True)
     parser.add_argument("--membrane", action="store_true")
-    parser.add_argument("--membrane_thickness", default="28.0")
+    parser.add_argument("--membrane_thickness", default="")
     parser.add_argument("--decomp", action="store_true")
     args = parser.parse_args()
+
+    if args.membrane:
+        thick_raw = str(args.membrane_thickness).strip()
+        if not thick_raw:
+            raise ValueError(
+                "FATAL: --membrane requires an explicit positive --membrane_thickness value!"
+            )
+        if float(thick_raw) <= 0.0:
+            raise ValueError(
+                f"FATAL: --membrane_thickness must be strictly positive, got: {thick_raw}"
+            )
 
     u = mda.Universe(args.ref_pdb, args.clean_xtc)
     n_frames = len(u.trajectory)

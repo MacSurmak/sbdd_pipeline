@@ -27,6 +27,7 @@ from core.chem.constants import (
     NM_TO_ANGSTROM,
     SAFE_PREFIXES,
     SIGMA_TO_RMIN_HALF_FACTOR,
+    format_pdb_resname,
 )
 from core.chem.formats.sdf import read_first_sdf_mol
 
@@ -115,8 +116,18 @@ def _extract_amber_improper_params(
     for top_key, pot_key in impr_coll.key_map.items():
         quartet = list(top_key.atom_indices)
         pot = impr_coll.potentials[pot_key]
-        k_val = float(pot.parameters["k"].m_as("kilocalorie / mole"))
-        period = int(pot.parameters["periodicity"])
+        k_raw = float(pot.parameters["k"].m_as("kilocalorie / mole"))
+        if "idivf" not in pot.parameters:
+            raise KeyError(
+                f"FATAL: Missing 'idivf' parameter on SMIRNOFF improper potential for quartet {quartet}!"
+            )
+        idivf_val = float(pot.parameters["idivf"].m_as("dimensionless"))
+        if idivf_val <= 0.0:
+            raise ValueError(
+                f"FATAL: Non-positive SMIRNOFF improper 'idivf' ({idivf_val}) for quartet {quartet}!"
+            )
+        k_val = k_raw / idivf_val
+        period = int(round(float(pot.parameters["periodicity"].m_as("dimensionless"))))
         phase = float(pot.parameters["phase"].m_as("degree"))
 
         central_cands = [
@@ -306,7 +317,11 @@ def main() -> None:
 
     impr_params = _extract_amber_improper_params(mol, interchange, atom_types)
 
-    clean_res = args.res_name[:4].upper()
+    clean_res = format_pdb_resname(args.res_name)
+    if not mol.conformers:
+        raise ValueError(
+            f"FATAL: Molecule '{args.res_name}' has no 3D conformers!"
+        )
     conf = mol.conformers[0]
     out_mol2 = Path(args.out_mol2).resolve()
     out_mol2.parent.mkdir(parents=True, exist_ok=True)

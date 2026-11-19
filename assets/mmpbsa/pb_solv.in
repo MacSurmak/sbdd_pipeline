@@ -12,7 +12,8 @@ radiopt = 0,
 fillratio = {FILL_RATIO},
 ipb = {IPB},
 inp = {INP},
-bcopt = 10,
+bcopt = 5,
+nfocus = 1,
 cutfd = 7.0,
 cutnb = 99.0
 /

@@ -66,16 +66,19 @@ def symmetrize_charges(
     exact integer net charge conservation without rounding drift.
     """
     n_atoms = mol.GetNumAtoms()
-    matches = mol.GetSubstructMatches(mol, uniquify=False)
+    mol_san = Chem.Mol(mol)
+    mol_san.UpdatePropertyCache(strict=False)
+    Chem.SanitizeMol(mol_san)
 
-    equiv_classes: list[list[int]] = []
-    visited: set[int] = set()
-    for i in range(n_atoms):
-        if i in visited:
-            continue
-        eq_group = {match[i] for match in matches}
-        visited.update(eq_group)
-        equiv_classes.append(sorted(list(eq_group)))
+    ranks = list(Chem.CanonicalRankAtoms(mol_san, breakTies=False))
+    groups_by_rank: dict[int, list[int]] = {}
+    for i, rank in enumerate(ranks):
+        if rank not in groups_by_rank:
+            groups_by_rank[rank] = []
+        groups_by_rank[rank].append(i)
+    equiv_classes: list[list[int]] = [
+        groups_by_rank[r] for r in sorted(groups_by_rank.keys())
+    ]
 
     symmetrized = list(raw_charges)
     for group in equiv_classes:

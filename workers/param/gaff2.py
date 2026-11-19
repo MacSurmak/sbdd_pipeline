@@ -14,9 +14,71 @@ ARCHITECTURAL ROLE & DRY CONSOLIDATION:
 
 import argparse
 from pathlib import Path
-from core.chem.constants import format_pdb_resname
+from rdkit import Chem
+from core.chem.constants import deduce_atom_element, format_pdb_resname
 from core.chem.formats.sdf import read_first_sdf_mol, write_v2000_sdf
 from core.runtime.executor import run_isolated_cmd
+
+
+def _sync_mol2_atom_names_to_pdb(mol2_path: Path, mol: Chem.Mol) -> None:
+    """
+    Synchronizes @<TRIPOS>ATOM names in antechamber mol2 output to canonical RDKit
+    MolToPDBBlock atom names so halogen/atom casing (e.g. CL1 vs Cl1) matches tLEaP PDBs.
+    """
+    canonical_names = [
+        line[12:16].strip()
+        for line in Chem.MolToPDBBlock(mol).splitlines()
+        if line.startswith(("ATOM", "HETATM"))
+    ]
+    if len(canonical_names) != mol.GetNumAtoms():
+        raise ValueError(
+            f"FATAL: Canonical PDB atom name count ({len(canonical_names)}) "
+            f"differs from molecule atom count ({mol.GetNumAtoms()})!"
+        )
+
+    lines = mol2_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    out_lines: list[str] = []
+    in_atom_sec = False
+    atom_idx = 0
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("@<TRIPOS>"):
+            in_atom_sec = stripped == "@<TRIPOS>ATOM"
+            out_lines.append(line)
+            continue
+        if in_atom_sec and stripped:
+            parts = stripped.split()
+            if len(parts) < 9 or not parts[0].isdigit():
+                raise ValueError(
+                    f"FATAL: Malformed @<TRIPOS>ATOM record in {mol2_path}: '{line}'"
+                )
+            if atom_idx >= len(canonical_names):
+                raise ValueError(
+                    f"FATAL: mol2 {mol2_path} contains more atoms than input SDF ({len(canonical_names)})!"
+                )
+            old_elem = deduce_atom_element(parts[1], "", True).upper()
+            expected_elem = mol.GetAtomWithIdx(atom_idx).GetSymbol().upper()
+            if old_elem != expected_elem:
+                raise ValueError(
+                    f"FATAL: Element mismatch at atom {atom_idx + 1} during mol2 name sync: "
+                    f"mol2='{parts[1]}' ({old_elem}) vs SDF='{expected_elem}'!"
+                )
+            new_name = canonical_names[atom_idx]
+            out_lines.append(
+                f"{int(parts[0]):>7d} {new_name:<8s} {float(parts[2]):>10.4f} "
+                f"{float(parts[3]):>10.4f} {float(parts[4]):>10.4f} "
+                f"{parts[5]:<5s} {int(parts[6]):>4d} {parts[7]:<4s} {float(parts[8]):>10.6f}"
+            )
+            atom_idx += 1
+        else:
+            out_lines.append(line)
+
+    if atom_idx != len(canonical_names):
+        raise ValueError(
+            f"FATAL: Synchronized {atom_idx} atoms in {mol2_path}, expected {len(canonical_names)}!"
+        )
+    mol2_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -117,6 +179,9 @@ def main() -> None:
         input_text=None,
     )
 
+    _sync_mol2_atom_names_to_pdb(Path(args.out_mol2).resolve(), mol)
+
+    parmchk_s = "1" if args.forcefield == "gaff" else "2"
     run_isolated_cmd(
         [
             "parmchk2",
@@ -127,7 +192,7 @@ def main() -> None:
             "-o",
             str(args.out_frcmod),
             "-s",
-            "2",
+            parmchk_s,
         ],
         desc="Parmchk2 Parameter File Generation",
         timeout_s=1800,

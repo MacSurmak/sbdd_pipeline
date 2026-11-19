@@ -65,7 +65,7 @@ def main() -> None:
         )
 
     mdp_content = mdp_template.read_text(encoding="utf-8")
-    dt_match = re.search(r"dt\s*=\s*([\d.]+)", mdp_content)
+    dt_match = re.search(r"(?m)^\s*dt\s*=\s*([\d.]+)", mdp_content)
     if not dt_match:
         raise ValueError(
             "FATAL: Time step 'dt' was not found in production MDP template!"

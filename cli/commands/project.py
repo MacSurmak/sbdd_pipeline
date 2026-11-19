@@ -161,6 +161,7 @@ def run_md_init() -> None:
         "dt_ps",
         "lincs_order",
         "lincs_iter",
+        "nstlist",
         "verlet_buffer_tolerance",
         "tau_t",
         "compressibility",
@@ -171,6 +172,12 @@ def run_md_init() -> None:
             raise ValueError(
                 f"FATAL: Missing 'md_simulation.production.{req_prod_key}' in configs/md.yaml!"
             )
+
+    nstlist_val = int(str(prod["nstlist"]))
+    if nstlist_val <= 0:
+        raise ValueError(
+            "FATAL: 'md_simulation.production.nstlist' must be a positive integer!"
+        )
 
     if float(str(prod["dt_ps"])) > 0.0025 and not bool(sys_build["hmr"]):
         raise ValueError(
@@ -185,6 +192,7 @@ def run_md_init() -> None:
         temperature=float(str(temp_val)),
         chunk_ns=float(str(prod["chunk_size_ns"])),
         dt_ps=str(prod["dt_ps"]),
+        nstlist=nstlist_val,
         verlet_buffer_tol=str(prod["verlet_buffer_tolerance"]),
         tau_t=str(prod["tau_t"]),
         compressibility_val=str(prod["compressibility"]),
