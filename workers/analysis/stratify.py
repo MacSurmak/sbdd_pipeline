@@ -428,15 +428,12 @@ def stratify_system_mmpbsa(
             }
         )
 
-    all_dg_vals = np.asarray(
-        [float(row["delta_g"]) for row in stratified_samples], dtype=np.float64
-    )
     sum_weights = sum(boltzmann_terms)
-    boltzmann_total_dg = (
-        float(-BOLTZMANN_KCAL_MOL_K * temp_k * np.log(sum_weights))
-        if sum_weights > 0
-        else float(np.mean(all_dg_vals))
-    )
+    if sum_weights <= 0.0:
+        raise ValueError(
+            f"FATAL: Non-positive Boltzmann partition sum ({sum_weights}) for system '{system_name}'!"
+        )
+    boltzmann_total_dg = float(-BOLTZMANN_KCAL_MOL_K * temp_k * np.log(sum_weights))
 
     summary_manifest: StratifySummary = {
         "system": system_name,

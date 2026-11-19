@@ -85,6 +85,7 @@ def run_heal(
     plan_file = cwd / "heal_plan.json"
     with open(plan_file, "w", encoding="utf-8") as pf:
         json.dump({"items": heal_plan}, pf, indent=2)
+    (cwd / "heal_receipt.tsv").unlink(missing_ok=True)
 
     console.print(
         f"[bold cyan]Dispatching {len(heal_plan)} frame(s) to AI surgical healing module...[/bold cyan]"

@@ -167,12 +167,14 @@ def _resolve_entrypoint_session_id(
     history_file = scratch_base / ".nextflow" / "history"
     if not history_file.exists():
         return None
-    target_token = f"--entry {entrypoint}"
+    plan_pat = re.compile(rf"(?:^|[/\\\s]){re.escape(plan_name)}(?:\s|$)")
+    entry_pat = re.compile(rf"(?:^|\s)--entry\s+{re.escape(entrypoint)}(?:\s|$)")
     lines = history_file.read_text(encoding="utf-8", errors="ignore").splitlines()
     for line in reversed(lines):
         parts = line.split("\t")
         if len(parts) >= 7 and (
-            plan_name in parts[6] or target_token in parts[6]
+            plan_pat.search(parts[6]) is not None
+            or entry_pat.search(parts[6]) is not None
         ):
             session_id = parts[5].strip()
             if (

@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 from typing import Final
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import SQLAlchemyError
 from core.db.models import (
     Base,
     ClusteringRun,
@@ -27,7 +28,7 @@ from core.db.models import (
     TrajectoryCluster,
 )
 
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 2
 
 
 def _backfill_substance_state_metadata(conn: Connection) -> None:
@@ -130,6 +131,26 @@ def migrate_schema(engine: Engine) -> None:
                 )
             if "path_frcmod" in existing_st_cols:
                 _backfill_substance_state_metadata(conn)
+            idx_rows = conn.exec_driver_sql(
+                "PRAGMA index_list(substance_states)"
+            ).fetchall()
+            has_unique_idx = False
+            for idx_row in idx_rows:
+                if int(idx_row[2]) == 1:
+                    idx_cols = [
+                        str(c[2])
+                        for c in conn.exec_driver_sql(
+                            f"PRAGMA index_info('{idx_row[1]}')"
+                        ).fetchall()
+                    ]
+                    if idx_cols == ["substance_id", "state_hash"]:
+                        has_unique_idx = True
+                        break
+            if not has_unique_idx:
+                conn.exec_driver_sql(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_substance_state_hash "
+                    "ON substance_states(substance_id, state_hash)"
+                )
 
     Base.metadata.create_all(
         engine,
@@ -172,7 +193,7 @@ def migrate_schema(engine: Engine) -> None:
                     )
                 raw_conn.exec_driver_sql("DROP TABLE _docked_poses_legacy")
                 raw_conn.exec_driver_sql("COMMIT")
-            except OSError:
+            except SQLAlchemyError:
                 raw_conn.exec_driver_sql("ROLLBACK")
                 raise
             finally:
