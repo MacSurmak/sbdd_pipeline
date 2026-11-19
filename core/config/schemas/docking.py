@@ -70,6 +70,40 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
         else str(outer_val)
     )
 
+    if g_en:
+        g_prec = str(glide_cfg["precision"]).strip().upper()
+        if g_prec not in ("HTVS", "SP", "XP"):
+            raise ValueError(
+                f"FATAL: Invalid 'glide.precision': '{g_prec}'. Must be HTVS, SP, or XP."
+            )
+        if int(str(glide_cfg["batch_size"])) <= 0 or int(str(glide_cfg["poses_per_lig"])) <= 0:
+            raise ValueError(
+                "FATAL: 'glide.batch_size' and 'glide.poses_per_lig' must be positive integers!"
+            )
+
+    if u_en:
+        u_mode = str(unidock_cfg["search_mode"]).strip().lower()
+        if u_mode not in ("fast", "balance", "detail"):
+            raise ValueError(
+                f"FATAL: Invalid 'unidock.search_mode': '{u_mode}'. Must be fast, balance, or detail."
+            )
+        u_score = str(unidock_cfg["scoring"]).strip().lower()
+        if u_score not in ("vina", "vinardo", "ad4"):
+            raise ValueError(
+                f"FATAL: Invalid 'unidock.scoring': '{u_score}'. Must be vina, vinardo, or ad4."
+            )
+        if int(str(unidock_cfg["batch_size"])) <= 0 or int(str(unidock_cfg["num_modes"])) <= 0:
+            raise ValueError(
+                "FATAL: 'unidock.batch_size' and 'unidock.num_modes' must be positive integers!"
+            )
+
+    if n_en:
+        n_mode = str(gnina_cfg["rescore_mode"]).strip().lower()
+        if n_mode not in ("score_only", "minimize"):
+            raise ValueError(
+                f"FATAL: Invalid 'gnina.rescore_mode': '{n_mode}'. Must be score_only or minimize."
+            )
+
     cnn_raw = (
         str(gnina_cfg["cnn_model"]).strip()
         if ("cnn_model" in gnina_cfg and gnina_cfg["cnn_model"] is not None)
@@ -82,7 +116,7 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
         "inner_box": inner_str,
         "outer_box": outer_str,
         "glide_batch_size": int(str(glide_cfg["batch_size"])) if g_en else 0,
-        "glide_precision": str(glide_cfg["precision"]) if g_en else "SP",
+        "glide_precision": str(glide_cfg["precision"]).strip().upper() if g_en else "SP",
         "poses_per_lig": int(str(glide_cfg["poses_per_lig"])) if g_en else 3,
         "glide_forcefield": str(glide_cfg["forcefield"]) if g_en else "OPLS4",
         "glide_epik_penalties": bool(glide_cfg["epik_penalties"]) if g_en else True,
@@ -92,8 +126,8 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
         "glide_recep_ccut": float(str(glide_cfg["recep_ccut"])) if g_en else 0.25,
         "glide_lig_ccut": float(str(glide_cfg["lig_ccut"])) if g_en else 0.15,
         "unidock_batch_size": int(str(unidock_cfg["batch_size"])) if u_en else 0,
-        "unidock_search_mode": str(unidock_cfg["search_mode"]) if u_en else "balance",
-        "unidock_scoring": str(unidock_cfg["scoring"]) if u_en else "vina",
+        "unidock_search_mode": str(unidock_cfg["search_mode"]).strip().lower() if u_en else "balance",
+        "unidock_scoring": str(unidock_cfg["scoring"]).strip().lower() if u_en else "vina",
         "unidock_refine_step": int(str(unidock_cfg["refine_step"])) if u_en else 3,
         "unidock_num_modes": int(str(unidock_cfg["num_modes"])) if u_en else 9,
         "unidock_energy_range": float(str(unidock_cfg["energy_range"]))
@@ -106,7 +140,7 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
         else "true",
         "unidock_seed": int(str(unidock_cfg["seed"])) if u_en else 42,
         "gnina_enabled": n_en,
-        "gnina_rescore_mode": str(gnina_cfg["rescore_mode"]).strip()
+        "gnina_rescore_mode": str(gnina_cfg["rescore_mode"]).strip().lower()
         if n_en
         else "score_only",
         "cnn_model": cnn_raw if cnn_raw else "default",
@@ -141,7 +175,7 @@ def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
     if top_n_raw != "all":
         if not top_n_raw.isdigit() or int(top_n_raw) <= 0:
             raise ValueError(
-                f"FATAL: 'rescore.top_n' must be a positive integer or 'all', got: '{rescore_cfg['top_n']}'!"
+                f"FATAL: 'prime_mmgbsa.top_n' must be a positive integer or 'all', got: '{rescore_cfg['top_n']}'!"
             )
 
     pps_raw = str(rescore_cfg["poses_per_substance"]).strip().lower()
@@ -153,7 +187,7 @@ def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
         pps_int = int(pps_raw)
     else:
         raise ValueError(
-            f"FATAL: 'rescore.poses_per_substance' must be a positive integer (e.g. 1, 3, 16), 'best', or 'all', got: '{rescore_cfg['poses_per_substance']}'!"
+            f"FATAL: 'prime_mmgbsa.poses_per_substance' must be a positive integer (e.g. 1, 3, 16), 'best', or 'all', got: '{rescore_cfg['poses_per_substance']}'!"
         )
 
     metric = str(rescore_cfg["ranking_metric"]).strip().lower()
@@ -166,32 +200,32 @@ def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
     )
     if metric not in valid_metrics:
         raise ValueError(
-            f"FATAL: 'rescore.ranking_metric' must be one of {valid_metrics}, got: '{metric}'!"
+            f"FATAL: 'prime_mmgbsa.ranking_metric' must be one of {valid_metrics}, got: '{metric}'!"
         )
 
     b_size = int(str(rescore_cfg["batch_size"]))
     if b_size <= 0:
         raise ValueError(
-            f"FATAL: 'rescore.batch_size' must be a positive integer, got: {b_size}!"
+            f"FATAL: 'prime_mmgbsa.batch_size' must be a positive integer, got: {b_size}!"
         )
 
     j_type = str(rescore_cfg["job_type"]).strip().upper()
     if j_type not in ("ENERGY", "REAL_MIN"):
         raise ValueError(
-            f"FATAL: 'rescore.job_type' must be 'ENERGY' or 'REAL_MIN', got: '{j_type}'!"
+            f"FATAL: 'prime_mmgbsa.job_type' must be 'ENERGY' or 'REAL_MIN', got: '{j_type}'!"
         )
 
     res_block = require_section(rescore_cfg, "resources", "project.yaml")
     for rk in ("cpus", "memory_gb"):
         if rk not in res_block or res_block[rk] is None:
             raise ValueError(
-                f"FATAL: 'rescore.resources.{rk}' is required in project.yaml!"
+                f"FATAL: 'prime_mmgbsa.resources.{rk}' is required in project.yaml!"
             )
     r_cpus = int(str(res_block["cpus"]))
     r_mem = int(str(res_block["memory_gb"]))
     if r_cpus <= 0 or r_mem <= 0:
         raise ValueError(
-            "FATAL: 'rescore.resources.cpus' and 'memory_gb' must be positive integers!"
+            "FATAL: 'prime_mmgbsa.resources.cpus' and 'memory_gb' must be positive integers!"
         )
 
     mem_cfg = optional_section(config, "membrane")
@@ -228,38 +262,63 @@ def build_screen_args(config: ConfigDict, project_dir: Path) -> list[str]:
 
     if bool(unidock_cfg["enabled"]):
         u_res = require_section(unidock_cfg, "resources", "unidock.yaml")
+        u_cpus = int(str(u_res["cpus"]))
+        u_mem = int(str(u_res["memory_gb"]))
+        u_gres = str(u_res["slurm_gres"]).strip()
+        if u_cpus <= 0 or u_mem <= 0:
+            raise ValueError(
+                "FATAL: 'unidock.resources.cpus' and 'memory_gb' must be positive integers!"
+            )
+        if not u_gres or "shard" in u_gres.lower():
+            raise ValueError(
+                f"FATAL: GPU sharding is strictly forbidden for Uni-Dock ('unidock.resources.slurm_gres'='{u_gres}')! "
+                "Specify an exclusive physical GPU allocation (e.g. 'gpu:1')."
+            )
         args.extend(
             [
                 "--unidock_cpus",
-                str(int(str(u_res["cpus"]))),
+                str(u_cpus),
                 "--unidock_mem_gb",
-                str(int(str(u_res["memory_gb"]))),
+                str(u_mem),
                 "--unidock_gres",
-                str(u_res["slurm_gres"]).strip(),
+                u_gres,
             ]
         )
 
     if bool(gnina_cfg["enabled"]):
         g_res = require_section(gnina_cfg, "resources", "gnina.yaml")
+        g_cpus = int(str(g_res["cpus"]))
+        g_mem = int(str(g_res["memory_gb"]))
+        g_gres = str(g_res["slurm_gres"]).strip()
+        if g_cpus <= 0 or g_mem <= 0 or not g_gres:
+            raise ValueError(
+                "FATAL: 'gnina.resources.{cpus, memory_gb, slurm_gres}' must be valid positive values!"
+            )
         args.extend(
             [
                 "--gnina_cpus",
-                str(int(str(g_res["cpus"]))),
+                str(g_cpus),
                 "--gnina_mem_gb",
-                str(int(str(g_res["memory_gb"]))),
+                str(g_mem),
                 "--gnina_gres",
-                str(g_res["slurm_gres"]).strip(),
+                g_gres,
             ]
         )
 
     if bool(glide_cfg["enabled"]):
         gl_res = require_section(glide_cfg, "resources", "glide.yaml")
+        gl_cpus = int(str(gl_res["cpus"]))
+        gl_mem = int(str(gl_res["memory_gb"]))
+        if gl_cpus <= 0 or gl_mem <= 0:
+            raise ValueError(
+                "FATAL: 'glide.resources.cpus' and 'memory_gb' must be positive integers!"
+            )
         args.extend(
             [
                 "--glide_cpus",
-                str(int(str(gl_res["cpus"]))),
+                str(gl_cpus),
                 "--glide_mem_gb",
-                str(int(str(gl_res["memory_gb"]))),
+                str(gl_mem),
             ]
         )
 

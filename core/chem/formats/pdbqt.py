@@ -77,8 +77,8 @@ def convert_receptor_pdb_to_pdbqt(
             ad4_type = "SA"
         elif elem in {"P", "F", "B", "I"}:
             ad4_type = elem
-        elif elem in {"CL", "BR", "MG", "ZN", "MN", "FE", "CA", "CU", "NA", "K"}:
-            ad4_type = elem.capitalize() if elem in {"CL", "BR"} else elem
+        elif elem in {"CL", "BR", "NA", "MG", "ZN", "MN", "FE", "CA", "CU", "K"}:
+            ad4_type = elem.capitalize() if elem != "K" else "K"
         else:
             ad4_type = elem[:2]
 

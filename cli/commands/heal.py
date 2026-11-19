@@ -125,16 +125,35 @@ def run_heal(
         for line in f:
             if not line.strip():
                 continue
-            frame_name, healed_path = line.strip().split("\t")
+            parts = line.strip().split("\t")
+            if len(parts) != 2:
+                session.close()
+                raise ValueError(
+                    f"FATAL: Corrupted line in {receipt} (expected 2 columns): '{line.strip()}'"
+                )
+            frame_name, healed_path = parts
             h_path = Path(healed_path).resolve()
+            if not h_path.exists() or h_path.stat().st_size == 0:
+                session.close()
+                raise FileNotFoundError(
+                    f"FATAL: Healed PDB deliverable missing or empty for '{frame_name}': {h_path}"
+                )
+            frame = session.query(ReceptorFrame).filter_by(name=frame_name).first()
+            if not frame:
+                session.close()
+                raise KeyError(
+                    f"FATAL: Healed frame '{frame_name}' from {receipt} not found in database!"
+                )
+            frame.path = str(h_path)
+            frame.state = "raw"
+            frame.source_type = "crystal_healed"
+            healed_count += 1
 
-            if h_path.exists() and h_path.stat().st_size > 0:
-                frame = session.query(ReceptorFrame).filter_by(name=frame_name).first()
-                if frame:
-                    frame.path = str(h_path)
-                    frame.state = "raw"
-                    frame.source_type = "crystal_healed"
-                    healed_count += 1
+    if healed_count != len(heal_plan):
+        session.close()
+        raise RuntimeError(
+            f"FATAL: Incomplete healing receipt {receipt}: verified {healed_count}/{len(heal_plan)} frame(s)!"
+        )
 
     session.commit()
     session.close()

@@ -22,7 +22,7 @@ process TRAJ_DIM_REDUCTION {
     tuple val(meta), path("projections.npy"), path("umap_2d.npy"), path("eigenvalues.npy"), path("aligned_coords.npy"), path("frame_time_map.json"), path("feature_meta.json"), emit: reduced_data
 
     script:
-    def lig_arg = meta.ligand ? "--ligand_resname ${meta.ligand}" : ""
+    def lig_arg = meta.ligand ? "--ligand_resname \"${meta.ligand}\"" : ""
     def ndx_arg = ndx_file ? "--ndx ${ndx_file}" : ""
     def reps_arg = meta.replicate_names instanceof List ? meta.replicate_names.join(' ') : meta.replicate_names
     """

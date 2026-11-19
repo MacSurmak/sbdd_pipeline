@@ -181,5 +181,6 @@ workflow RUN_CHUNKED_MD {
     sys_files = step_1.sys_files
 
     emit:
-    sys_files = sys_files
+    sys_files   = sys_files
+    final_state = ch_curr
 }

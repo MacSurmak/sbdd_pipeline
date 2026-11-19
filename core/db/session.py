@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Final
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
-from core.db.migrations import migrate_schema
+from core.db.migrations import SCHEMA_VERSION, migrate_schema
 from core.db.models import Base
 
 FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
@@ -48,11 +48,18 @@ def init_db(db_path: Path | None, create_if_missing: bool) -> Session:
             f"Run 'sbdd init' to initialize a project workspace first."
         )
 
-    engine = create_engine(f"sqlite:///{resolved_db}")
+    engine = create_engine(
+        f"sqlite:///{resolved_db}", connect_args={"timeout": 30.0}
+    )
     if create_if_missing:
         Base.metadata.create_all(engine)
-
-    migrate_schema(engine)
+        migrate_schema(engine)
+    else:
+        with engine.connect() as ver_conn:
+            row = ver_conn.exec_driver_sql("PRAGMA user_version").fetchone()
+            cur_ver = int(row[0]) if row is not None else 0
+        if cur_ver < SCHEMA_VERSION:
+            migrate_schema(engine)
 
     session_factory = sessionmaker(
         autocommit=False, autoflush=False, expire_on_commit=False, bind=engine

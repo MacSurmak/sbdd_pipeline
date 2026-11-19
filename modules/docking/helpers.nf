@@ -2,7 +2,7 @@ process ASSEMBLE_DOCKING_RECEPTOR {
     tag "${meta.id}"
 
     input:
-    tuple val(meta), path(rec_pdb), path(rec_mae), path(ion_sdfs), path(ion_maes), path(cof_sdfs), path(cof_maes)
+    tuple val(meta), path(rec_pdb), path(rec_mae), path(ion_sdfs, stageAs: 'ion_sdfs_?/*'), path(ion_maes, stageAs: 'ion_maes_?/*'), path(cof_sdfs, stageAs: 'cof_sdfs_?/*'), path(cof_maes, stageAs: 'cof_maes_?/*')
     val(ss_cutoff)
 
     output:

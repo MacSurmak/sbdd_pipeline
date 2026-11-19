@@ -192,9 +192,12 @@ def cmd_pv_to_sdf(args: argparse.Namespace) -> None:
     tmp_sdf = f"{args.sdf}.tmp"
     with Chem.SDWriter(tmp_sdf) as w:
         w.SetForceV3000(False)
-        for m in suppl:
-            if m is not None:
-                w.write(m)
+        for idx, m in enumerate(suppl, start=1):
+            if m is None:
+                raise ValueError(
+                    f"FATAL: Corrupted molecule record at index {idx} in {args.sdf}!"
+                )
+            w.write(m)
     os.replace(tmp_sdf, args.sdf)
 
 

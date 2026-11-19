@@ -297,11 +297,21 @@ def cmd_split_prepared(args: argparse.Namespace) -> None:
         if req_resnum is not None:
             for r in candidate_residues:
                 if r.resnum == int(req_resnum) and (
-                    not req_chain or r.chain.strip() == req_chain
+                    not req_chain or r.chain.strip() == str(req_chain).strip()
                 ):
                     matched_res = r
                     break
-        if matched_res is None:
+            if matched_res is None:
+                raise ValueError(
+                    f"FATAL: Residue '{res_clean}' at {req_chain}:{req_resnum} for pose '{pose_name}' "
+                    f"not found in prepared complex {args.complex_mae}!"
+                )
+        else:
+            if len(candidate_residues) != 1:
+                raise ValueError(
+                    f"FATAL: Ambiguous residue '{res_clean}' ({len(candidate_residues)} copies) without resnum "
+                    f"for pose '{pose_name}' in prepared complex {args.complex_mae}!"
+                )
             matched_res = candidate_residues[0]
 
         atoms = [a.index for a in matched_res.atom]

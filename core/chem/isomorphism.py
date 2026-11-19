@@ -464,49 +464,87 @@ def compute_pairwise_symmetry_rmsd_matrix(
 ) -> tuple[list[float], list[float]]:
     """
     Computes all-against-all symmetry-aware heavy-atom RMSD matrix between two sets of poses
-    for the exact same substance (e.g. Glide modes vs Uni-Dock modes) using single graph
-    isomorphism and vectorized NumPy tensor broadcasting.
+    for the exact same substance (e.g. Glide modes vs Uni-Dock modes) using explicit cross-set
+    graph isomorphism and vectorized NumPy tensor broadcasting.
     Returns:
         `(min_rmsd_for_each_a, min_rmsd_for_each_b)`
     """
     if not mols_a or not mols_b:
         return ([float("inf")] * len(mols_a), [float("inf")] * len(mols_b))
 
-    q_tmpl = _build_untyped_heavy_graph(mols_a[0])
-    n_heavy = q_tmpl.GetNumAtoms()
+    q_a_ref = _build_untyped_heavy_graph(mols_a[0])
+    q_b_ref = _build_untyped_heavy_graph(mols_b[0])
+    n_heavy = q_a_ref.GetNumAtoms()
     if n_heavy == 0:
         return ([0.0] * len(mols_a), [0.0] * len(mols_b))
+    if q_b_ref.GetNumAtoms() != n_heavy:
+        raise ValueError(
+            f"FATAL: Heavy atom count mismatch in cross-engine RMSD: set A={n_heavy}, set B={q_b_ref.GetNumAtoms()}!"
+        )
 
-    matches = q_tmpl.GetSubstructMatches(q_tmpl, uniquify=False)
+    matches = q_b_ref.GetSubstructMatches(q_a_ref, uniquify=False, maxMatches=100000)
     if not matches:
-        matches = [tuple(range(n_heavy))]
+        raise ValueError(
+            "FATAL: Heavy-atom graph isomorphism failed between cross-engine pose sets!"
+        )
 
-    def _extract_heavy_coords(mol_list: list[Chem.Mol]) -> np.ndarray:
+    def _extract_aligned_heavy_coords(
+        mol_list: list[Chem.Mol], q_ref: Chem.Mol
+    ) -> np.ndarray:
+        ref_nums = [a.GetAtomicNum() for a in q_ref.GetAtoms()]
+        ref_edges = {
+            (
+                min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+                max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+            )
+            for b in q_ref.GetBonds()
+        }
         coords_arr = np.empty((len(mol_list), n_heavy, 3), dtype=np.float64)
         for m_i, m in enumerate(mol_list):
-            m_h = Chem.RemoveHs(m, sanitize=False)
-            conf = m_h.GetConformer()
-            for a_i in range(n_heavy):
-                pos = conf.GetAtomPosition(a_i)
-                coords_arr[m_i, a_i, 0] = pos.x
-                coords_arr[m_i, a_i, 1] = pos.y
-                coords_arr[m_i, a_i, 2] = pos.z
+            q_cur = _build_untyped_heavy_graph(m)
+            if q_cur.GetNumAtoms() != n_heavy:
+                raise ValueError(
+                    f"FATAL: Pose #{m_i + 1} has {q_cur.GetNumAtoms()} heavy atoms, expected {n_heavy}!"
+                )
+            cur_nums = [a.GetAtomicNum() for a in q_cur.GetAtoms()]
+            cur_edges = {
+                (
+                    min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+                    max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+                )
+                for b in q_cur.GetBonds()
+            }
+            if cur_nums == ref_nums and cur_edges == ref_edges:
+                idx_map: tuple[int, ...] = tuple(range(n_heavy))
+            else:
+                iso = q_cur.GetSubstructMatch(q_ref)
+                if not iso or len(iso) != n_heavy:
+                    raise ValueError(
+                        f"FATAL: Intra-engine graph isomorphism failed at pose #{m_i + 1}!"
+                    )
+                idx_map = tuple(int(v) for v in iso)
+            conf = q_cur.GetConformer()
+            for ref_i, cur_i in enumerate(idx_map):
+                pos = conf.GetAtomPosition(cur_i)
+                coords_arr[m_i, ref_i, 0] = pos.x
+                coords_arr[m_i, ref_i, 1] = pos.y
+                coords_arr[m_i, ref_i, 2] = pos.z
         return coords_arr
 
-    coords_a = _extract_heavy_coords(mols_a)
-    coords_b = _extract_heavy_coords(mols_b)
+    coords_a = _extract_aligned_heavy_coords(mols_a, q_a_ref)
+    coords_b = _extract_aligned_heavy_coords(mols_b, q_b_ref)
 
     best_sq_dist = np.full((len(mols_a), len(mols_b)), np.inf, dtype=np.float64)
 
     for match in matches:
-        perm_b = coords_b[:, match, :]
+        perm_b = coords_b[:, list(match), :]
         diff = coords_a[:, np.newaxis, :, :] - perm_b[np.newaxis, :, :, :]
         sq_dist = np.sum(diff**2, axis=(2, 3)) / float(n_heavy)
         best_sq_dist = np.minimum(best_sq_dist, sq_dist)
 
     rmsd_mat = np.sqrt(best_sq_dist)
-    min_for_a = np.min(rmsd_mat, axis=1).round(3).tolist()
-    min_for_b = np.min(rmsd_mat, axis=0).round(3).tolist()
+    min_for_a: list[float] = [round(float(v), 3) for v in np.min(rmsd_mat, axis=1)]
+    min_for_b: list[float] = [round(float(v), 3) for v in np.min(rmsd_mat, axis=0)]
     return min_for_a, min_for_b
 
 

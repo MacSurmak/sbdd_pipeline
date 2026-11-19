@@ -9,9 +9,10 @@ from pathlib import Path
 import sys
 from typing import Final
 from rich.console import Console
-from core.config import build_nextflow_args, load_project_configs
+from core.config import build_nextflow_args, load_project_configs, require_section
 from core.config.schemas.md import build_dynamics_config_dict
 from core.db import System, Target, Trajectory, get_session
+from core.runtime.executor import assert_permanent_path
 from core.runtime.orchestrator import execute_nextflow
 
 console: Final[Console] = Console()
@@ -30,17 +31,16 @@ def run_dynamics(
     configs = load_project_configs(cwd)
 
     # 1. Resolve Systems needing simulation and calculate required top-up replicates
-    # Strict Fail-Fast on missing parameters
-    try:
-        reps_target = int(configs["md_simulation"]["production"]["replicates"])
-        total_duration_ns = float(
-            configs["md_simulation"]["production"]["total_time_ns"]
-        )
-    except KeyError as e:
-        console.print(
-            f"[bold red]FATAL: Missing required MD configuration parameter in md.yaml: {e}[/bold red]"
-        )
-        sys.exit(1)
+    md_cfg = require_section(configs, "md_simulation", "md.yaml")
+    prod_cfg = require_section(md_cfg, "production", "md.yaml")
+    for req_k in ("replicates", "total_time_ns"):
+        if req_k not in prod_cfg or prod_cfg[req_k] is None:
+            session.close()
+            raise KeyError(
+                f"FATAL: Missing required MD configuration parameter 'md_simulation.production.{req_k}' in md.yaml!"
+            )
+    reps_target = int(str(prod_cfg["replicates"]))
+    total_duration_ns = float(str(prod_cfg["total_time_ns"]))
 
     query = session.query(System).filter_by(state="ready")
     if systems:
@@ -61,20 +61,11 @@ def run_dynamics(
     for s in candidate_systems:
         existing_trajs = session.query(Trajectory).filter_by(system_id=s.id).all()
 
-        # Purge any corrupted ghost records where raw_dir path doesn't match replicate number
-        for t in existing_trajs:
-            if f"rep_{t.replicate}" not in t.raw_dir:
-                console.print(
-                    f"[yellow]Purging corrupted trajectory record '{t.name}' (points to mismatched path {t.raw_dir})...[/yellow]"
-                )
-                session.delete(t)
-                session.flush()
-
-        # Identify truly valid existing replicates
+        # Identify active existing replicates strictly from 3NF status column
         valid_reps = {
             t.replicate
             for t in existing_trajs
-            if t.status in ["raw", "cleaned"] and f"rep_{t.replicate}" in t.raw_dir
+            if t.status in ["raw", "cleaned"]
         }
 
         # Calculate exact non-colliding replicate IDs needed to reach target
@@ -156,6 +147,13 @@ def run_dynamics(
             "You must explicitly run 'sbdd md-init' to configure your simulation protocol before launching dynamics."
         )
 
+    expected_dispatches: dict[tuple[str, int], int] = {
+        (sys_obj.name, rep_idx): sys_obj.id
+        for sys_obj, missing_reps in systems_to_run
+        for rep_idx in missing_reps
+    }
+    session.close()
+
     md_plan_payload = {
         "config": build_dynamics_config_dict(configs, cwd, max_reps_dispatch),
         "systems": plan_list,
@@ -163,6 +161,9 @@ def run_dynamics(
     plan_file = cwd / "md_plan.json"
     with open(plan_file, "w", encoding="utf-8") as f:
         json.dump(md_plan_payload, f, indent=2)
+
+    receipt_file = cwd / "dynamics_receipt.tsv"
+    receipt_file.unlink(missing_ok=True)
 
     console.print(
         f"[bold cyan]Dispatched MD for {len(plan_list)} System(s): {[s['id'] for s in plan_list]}[/bold cyan]"
@@ -187,47 +188,78 @@ def run_dynamics(
     )
 
     if ret_code != 0:
-        console.print("[bold red]Nextflow MD simulation failed.[/bold red]")
-        sys.exit(ret_code)
+        raise RuntimeError(
+            f"FATAL: Nextflow MD simulation failed with exit code {ret_code}."
+        )
 
-    # 4. Atomic Registration of Trajectories directly linked to their published replicate paths
-    registered_trajs = 0
-    for sys_obj, missing_reps in systems_to_run:
-        for rep_idx in missing_reps:
-            raw_dir = cwd / "md_runs" / sys_obj.name / f"rep_{rep_idx}" / "raw"
-            tpr_path = raw_dir / "sys_ref.tpr"
-            first_chunk = raw_dir / "md_1.xtc"
+    if not receipt_file.exists() or receipt_file.stat().st_size == 0:
+        raise FileNotFoundError(
+            f"FATAL: Execution receipt {receipt_file} was not emitted by Nextflow!"
+        )
 
-            if not first_chunk.exists() or not tpr_path.exists():
-                session.close()
-                raise FileNotFoundError(
-                    f"FATAL: Deterministic trajectory artifacts (md_1.xtc or sys_ref.tpr) missing for {sys_obj.name} replicate {rep_idx} in {raw_dir}. "
-                    "Nextflow finished without generating expected deliverables."
-                )
+    # 4. Atomic Registration of Trajectories strictly from dynamics_receipt.tsv
+    session_post = get_session()
+    registered_pairs: set[tuple[str, int]] = set()
+    for raw_line in receipt_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) != 5:
+            session_post.close()
+            raise ValueError(
+                f"FATAL: Corrupted line in {receipt_file} (expected 5 columns): '{line}'"
+            )
+        r_sys_name, r_rep_str, r_raw_dir, r_tpr, r_chunk1 = parts
+        rep_idx = int(r_rep_str)
+        pair_key = (r_sys_name, rep_idx)
+        if pair_key not in expected_dispatches:
+            session_post.close()
+            raise KeyError(
+                f"FATAL: Unexpected (system, replicate)={pair_key} in {receipt_file}!"
+            )
 
-            traj_name = f"{sys_obj.name}_rep{rep_idx}"
-            ex_t = session.query(Trajectory).filter_by(name=traj_name).first()
-            if ex_t:
-                ex_t.replicate = rep_idx
-                ex_t.length_ns = total_duration_ns
-                ex_t.raw_dir = str(raw_dir.resolve())
-                ex_t.path_tpr = str(tpr_path.resolve())
-                ex_t.status = "raw"
-            else:
-                new_traj = Trajectory(
-                    system_id=sys_obj.id,
-                    name=traj_name,
-                    replicate=rep_idx,
-                    length_ns=total_duration_ns,
-                    raw_dir=str(raw_dir.resolve()),
-                    path_tpr=str(tpr_path.resolve()),
-                    status="raw",
-                )
-                session.add(new_traj)
-            registered_trajs += 1
+        raw_dir_p = assert_permanent_path(r_raw_dir, f"MD Raw Dir {r_sys_name}_rep{rep_idx}")
+        tpr_path = assert_permanent_path(r_tpr, f"MD TPR {r_sys_name}_rep{rep_idx}")
+        first_chunk = assert_permanent_path(r_chunk1, f"MD Chunk1 {r_sys_name}_rep{rep_idx}")
+        if not first_chunk.exists() or not tpr_path.exists():
+            session_post.close()
+            raise FileNotFoundError(
+                f"FATAL: Published trajectory artifacts missing for {r_sys_name} replicate {rep_idx}: "
+                f"{tpr_path}, {first_chunk}"
+            )
 
-    session.commit()
-    session.close()
+        traj_name = f"{r_sys_name}_rep{rep_idx}"
+        ex_t = session_post.query(Trajectory).filter_by(name=traj_name).first()
+        if ex_t:
+            ex_t.replicate = rep_idx
+            ex_t.length_ns = total_duration_ns
+            ex_t.raw_dir = str(raw_dir_p)
+            ex_t.path_tpr = str(tpr_path)
+            ex_t.status = "raw"
+        else:
+            new_traj = Trajectory(
+                system_id=expected_dispatches[pair_key],
+                name=traj_name,
+                replicate=rep_idx,
+                length_ns=total_duration_ns,
+                raw_dir=str(raw_dir_p),
+                path_tpr=str(tpr_path),
+                status="raw",
+            )
+            session_post.add(new_traj)
+        registered_pairs.add(pair_key)
+
+    missing_pairs = sorted(set(expected_dispatches.keys()) - registered_pairs)
+    if missing_pairs:
+        session_post.close()
+        raise RuntimeError(
+            f"FATAL: {len(missing_pairs)} dispatched MD replicate(s) missing from {receipt_file}: {missing_pairs}"
+        )
+
+    registered_trajs = len(registered_pairs)
+    session_post.commit()
+    session_post.close()
 
     console.print(
         f"\n[bold green]✓ MD simulation completed! Registered {registered_trajs} Trajectory record(s) in DB.[/bold green]"

@@ -16,6 +16,7 @@ WHY THIS MODULE IS SEPARATED FROM `models.py`:
 
 import os
 from pathlib import Path
+from typing import Final
 from sqlalchemy.engine import Connection, Engine
 from core.db.models import (
     Base,
@@ -25,6 +26,8 @@ from core.db.models import (
     MmpbsaRun,
     TrajectoryCluster,
 )
+
+SCHEMA_VERSION: Final[int] = 1
 
 
 def _backfill_substance_state_metadata(conn: Connection) -> None:
@@ -125,7 +128,8 @@ def migrate_schema(engine: Engine) -> None:
                 conn.exec_driver_sql(
                     "ALTER TABLE substance_states ADD COLUMN charge_method VARCHAR(32)"
                 )
-            _backfill_substance_state_metadata(conn)
+            if "path_frcmod" in existing_st_cols:
+                _backfill_substance_state_metadata(conn)
 
     Base.metadata.create_all(
         engine,
@@ -137,6 +141,47 @@ def migrate_schema(engine: Engine) -> None:
             DockedPose.__table__,
         ],
     )
+
+    needs_dp_rebuild = False
+    old_dp_col_names: set[str] = set()
+    with engine.connect() as read_conn:
+        dp_info = read_conn.exec_driver_sql("PRAGMA table_info(docked_poses)").fetchall()
+        dp_notnull = {row[1]: row[3] for row in dp_info}
+        old_dp_col_names = set(dp_notnull.keys())
+        if "substance_state_id" in dp_notnull and dp_notnull["substance_state_id"] == 1:
+            needs_dp_rebuild = True
+
+    if needs_dp_rebuild:
+        target_cols = [c.name for c in DockedPose.__table__.columns]
+        common_cols = [c for c in target_cols if c in old_dp_col_names]
+        cols_csv = ", ".join(common_cols)
+        with engine.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        ) as raw_conn:
+            raw_conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            try:
+                raw_conn.exec_driver_sql("BEGIN IMMEDIATE")
+                raw_conn.exec_driver_sql(
+                    "ALTER TABLE docked_poses RENAME TO _docked_poses_legacy"
+                )
+                DockedPose.__table__.create(bind=raw_conn)
+                if common_cols:
+                    raw_conn.exec_driver_sql(
+                        f"INSERT INTO docked_poses ({cols_csv}) "
+                        f"SELECT {cols_csv} FROM _docked_poses_legacy"
+                    )
+                raw_conn.exec_driver_sql("DROP TABLE _docked_poses_legacy")
+                raw_conn.exec_driver_sql("COMMIT")
+            except OSError:
+                raw_conn.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                raw_conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+            fk_issues = raw_conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+            if fk_issues:
+                raise RuntimeError(
+                    f"FATAL: Foreign key integrity violation after docked_poses migration: {fk_issues}"
+                )
 
     with engine.begin() as conn:
         cursor_c = conn.exec_driver_sql("PRAGMA table_info(clustering_runs)")
@@ -153,20 +198,16 @@ def migrate_schema(engine: Engine) -> None:
 
         cursor_dp = conn.exec_driver_sql("PRAGMA table_info(docked_poses)")
         dp_cols = {row[1]: row[3] for row in cursor_dp.fetchall()}
-        if "substance_state_id" in dp_cols and dp_cols["substance_state_id"] == 1:
-            conn.exec_driver_sql("DROP TABLE docked_poses")
-            DockedPose.__table__.create(bind=conn)
-        else:
-            if "mol_block" in dp_cols:
-                conn.exec_driver_sql("ALTER TABLE docked_poses DROP COLUMN mol_block")
-            if dp_cols and "cnn_affinity" not in dp_cols:
-                conn.exec_driver_sql(
-                    "ALTER TABLE docked_poses ADD COLUMN cnn_affinity FLOAT"
-                )
-            if dp_cols and "consensus_score" not in dp_cols:
-                conn.exec_driver_sql(
-                    "ALTER TABLE docked_poses ADD COLUMN consensus_score FLOAT"
-                )
+        if "mol_block" in dp_cols:
+            conn.exec_driver_sql("ALTER TABLE docked_poses DROP COLUMN mol_block")
+        if dp_cols and "cnn_affinity" not in dp_cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE docked_poses ADD COLUMN cnn_affinity FLOAT"
+            )
+        if dp_cols and "consensus_score" not in dp_cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE docked_poses ADD COLUMN consensus_score FLOAT"
+            )
         if dp_cols:
             conn.exec_driver_sql(
                 "UPDATE docked_poses SET substance_state_id = NULL WHERE substance_state_id IN ("
@@ -177,3 +218,4 @@ def migrate_schema(engine: Engine) -> None:
                 "DELETE FROM substance_states WHERE state = 'raw' AND id NOT IN ("
                 "SELECT substance_state_id FROM poses WHERE substance_state_id IS NOT NULL)"
             )
+        conn.exec_driver_sql(f"PRAGMA user_version = {SCHEMA_VERSION}")

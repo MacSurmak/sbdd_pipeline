@@ -191,6 +191,7 @@ workflow DOCK_LIBRARY {
                     id: "${meta_rec.id}_c${chunk_idx}",
                     frame_id: meta_rec.id,
                     frame: meta_rec.frame,
+                    run_name: dock_run_name,
                     project: meta_rec.project
                 ]
                 [ comb_meta, rec_pdbqt, ref_sdf, chunk_sdf, chunk_idx ]

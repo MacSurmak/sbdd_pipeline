@@ -65,7 +65,11 @@ def _build_receptor_plan_entry(
     ion_sdfs, ion_maes, ion_resnames = [], [], []
     cof_sdfs, cof_maes, cof_resnames = [], [], []
     for c in cof_poses:
-        if c.substance.substance_type == "ion":
+        if not c.path_sdf:
+            raise ValueError(
+                f"FATAL: Structural cofactor/ion Pose '{c.name}' is missing path_sdf in 3NF DB!"
+            )
+        if c.substance is not None and c.substance.substance_type == "ion":
             ion_sdfs.append(str(Path(c.path_sdf).resolve()))
             if c.path_mae:
                 ion_maes.append(str(Path(c.path_mae).resolve()))
@@ -777,6 +781,11 @@ def run_redock(
     for r, native_pose, native_lig, cof_poses in active_frames:
         plan["receptors"].append(_build_receptor_plan_entry(r, native_pose, cof_poses))
 
+        if not native_pose.path_sdf:
+            session.close()
+            raise ValueError(
+                f"FATAL: Native pose '{native_pose.name}' for '{r.name}' is missing path_sdf!"
+            )
         pose_sdf = Path(native_pose.path_sdf).resolve()
         ref_suppl = Chem.SDMolSupplier(str(pose_sdf), removeHs=False, sanitize=False)
         ref_mol = next((m for m in ref_suppl if m is not None), None)
@@ -822,7 +831,7 @@ def run_redock(
         f"[bold green]✓ 1-to-1 Redocking Mode: Matched {len(active_frames)} receptor frame(s) directly to their native ligands.[/bold green]"
     )
 
-    plan_file = cwd / "dock_plan.json"
+    plan_file = cwd / "redock_plan.json"
     with open(plan_file, "w", encoding="utf-8") as f:
         json.dump(plan, f, indent=2)
     (cwd / "dock_receipt.tsv").unlink(missing_ok=True)

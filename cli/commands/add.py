@@ -548,77 +548,78 @@ def add_receptor(
                     ) as tmp_f:
                         tmp_extract_sdf = Path(tmp_f.name)
 
-                    spec_token = f"{c_id}:{r_num}:{clean_res_name}"
-                    _extract_ligand_atoms(complex_file, spec_token, tmp_extract_sdf)
-                    (
-                        parent_inchikey,
-                        parent_smiles,
-                        mol_name,
-                        state_hash,
-                        isomeric_smiles,
-                        formal_charge,
-                    ) = get_microstate_identity(tmp_extract_sdf)
+                    try:
+                        spec_token = f"{c_id}:{r_num}:{clean_res_name}"
+                        _extract_ligand_atoms(complex_file, spec_token, tmp_extract_sdf)
+                        (
+                            parent_inchikey,
+                            parent_smiles,
+                            mol_name,
+                            state_hash,
+                            isomeric_smiles,
+                            formal_charge,
+                        ) = get_microstate_identity(tmp_extract_sdf)
 
-                    sub_dir = cwd / "substances" / parent_inchikey
-                    sub_dir.mkdir(parents=True, exist_ok=True)
+                        sub_dir = cwd / "substances" / parent_inchikey
+                        sub_dir.mkdir(parents=True, exist_ok=True)
 
-                    base_sdf = sub_dir / f"{clean_res_name}_base.sdf"
-                    if not base_sdf.exists():
-                        shutil.copy2(tmp_extract_sdf, base_sdf)
+                        base_sdf = sub_dir / f"{clean_res_name}_base.sdf"
+                        if not base_sdf.exists():
+                            shutil.copy2(tmp_extract_sdf, base_sdf)
 
-                    sub_entity = (
-                        session.query(Substance)
-                        .filter_by(inchikey=parent_inchikey)
-                        .first()
-                    )
-                    if not sub_entity:
-                        sub_entity = Substance(
-                            inchikey=parent_inchikey,
-                            smiles=parent_smiles,
-                            name=mol_name if mol_name else clean_res_name,
-                            res_name=clean_res_name,
-                            substance_type=sub_type,
-                            state="raw",
-                            batch_id="crystal_extract",
-                            path_sdf=str(base_sdf.resolve()),
+                        sub_entity = (
+                            session.query(Substance)
+                            .filter_by(inchikey=parent_inchikey)
+                            .first()
                         )
-                        session.add(sub_entity)
-                        session.flush()
-                        console.print(
-                            f"[bold green]✓ Registered {sub_type.capitalize()} '{sub_entity.name}'[/bold green] [dim](raw, {parent_inchikey})[/dim]"
+                        if not sub_entity:
+                            sub_entity = Substance(
+                                inchikey=parent_inchikey,
+                                smiles=parent_smiles,
+                                name=mol_name if mol_name else clean_res_name,
+                                res_name=clean_res_name,
+                                substance_type=sub_type,
+                                state="raw",
+                                batch_id="crystal_extract",
+                                path_sdf=str(base_sdf.resolve()),
+                            )
+                            session.add(sub_entity)
+                            session.flush()
+                            console.print(
+                                f"[bold green]✓ Registered {sub_type.capitalize()} '{sub_entity.name}'[/bold green] [dim](raw, {parent_inchikey})[/dim]"
+                            )
+
+                        state_entity = (
+                            session.query(SubstanceState)
+                            .filter_by(substance_id=sub_entity.id, state_hash=state_hash)
+                            .first()
                         )
+                        if not state_entity:
+                            state_entity = SubstanceState(
+                                substance_id=sub_entity.id,
+                                state_hash=state_hash,
+                                isomeric_smiles=isomeric_smiles,
+                                formal_charge=formal_charge,
+                                state="raw",
+                                path_sdf=str(base_sdf.resolve()),
+                            )
+                            session.add(state_entity)
+                            session.flush()
 
-                    state_entity = (
-                        session.query(SubstanceState)
-                        .filter_by(substance_id=sub_entity.id, state_hash=state_hash)
-                        .first()
-                    )
-                    if not state_entity:
-                        state_entity = SubstanceState(
-                            substance_id=sub_entity.id,
-                            state_hash=state_hash,
-                            isomeric_smiles=isomeric_smiles,
-                            formal_charge=formal_charge,
-                            state="raw",
-                            path_sdf=str(base_sdf.resolve()),
-                        )
-                        session.add(state_entity)
-                        session.flush()
+                        if multi_instance:
+                            pose_name = (
+                                f"{frame_name}_{clean_res_name}_{c_id}{r_num}_crystal"
+                            )
+                        else:
+                            pose_name = f"{frame_name}_{clean_res_name}_crystal"
 
-                    if multi_instance:
-                        pose_name = (
-                            f"{frame_name}_{clean_res_name}_{c_id}{r_num}_crystal"
-                        )
-                    else:
-                        pose_name = f"{frame_name}_{clean_res_name}_crystal"
+                        pose_dir = sub_dir / "poses" / pose_name
+                        pose_dir.mkdir(parents=True, exist_ok=True)
+                        pose_sdf = pose_dir / f"{clean_res_name}_pose.sdf"
 
-                    pose_dir = sub_dir / "poses" / pose_name
-                    pose_dir.mkdir(parents=True, exist_ok=True)
-                    pose_sdf = pose_dir / f"{clean_res_name}_pose.sdf"
-
-                    shutil.move(str(tmp_extract_sdf), str(pose_sdf))
-                    if tmp_extract_sdf.exists():
-                        tmp_extract_sdf.unlink()
+                        shutil.move(str(tmp_extract_sdf), str(pose_sdf))
+                    finally:
+                        tmp_extract_sdf.unlink(missing_ok=True)
 
                     meta_scores = {"chain_id": c_id, "resnum": r_num}
                     p_obj = session.query(Pose).filter_by(name=pose_name).first()
@@ -851,7 +852,8 @@ def add_ligand(
                     sub_entity.smiles = parent_smiles
                     sub_entity.path_sdf = str(base_sdf.resolve())
                     sub_entity.state = "raw"
-                    sub_entity.batch_id = effective_batch
+                    if sub_entity.batch_id != "crystal_extract":
+                        sub_entity.batch_id = effective_batch
             else:
                 sub_entity = Substance(
                     inchikey=parent_inchikey,

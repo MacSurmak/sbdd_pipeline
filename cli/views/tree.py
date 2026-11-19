@@ -16,6 +16,7 @@ DESIGN INVARIANT:
 from pathlib import Path
 from typing import Final
 from rich.console import Console
+from rich.markup import escape
 from rich.tree import Tree
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
@@ -62,9 +63,9 @@ def _render_detailed_substance_node(
         .order_by(SubstanceState.state_hash)
         .all()
     )
-    smi_suffix = f" [dim]SMILES: {sub.smiles}[/dim]" if not states else ""
+    smi_suffix = f" [dim]SMILES: {escape(sub.smiles)}[/dim]" if not states else ""
     sub_node = parent_node.add(
-        f"{type_badge}: [bold cyan]{sub.name}[/bold cyan] [{sub_color}]\\[{sub.state}][/{sub_color}] [dim]({sub.inchikey})[/dim]{smi_suffix}"
+        f"{type_badge}: [bold cyan]{escape(sub.name)}[/bold cyan] [{sub_color}]\\[{sub.state}][/{sub_color}] [dim]({sub.inchikey})[/dim]{smi_suffix}"
     )
 
     for st in states:
@@ -72,7 +73,7 @@ def _render_detailed_substance_node(
         q_label = f"q={st.formal_charge:+d}" if st.formal_charge != 0 else "neutral"
         param_status = _format_param_status(st)
         state_node = sub_node.add(
-            f"State: [magenta]{st.state_hash}[/magenta] [{st_color}]\\[{st.state}][/{st_color}] [cyan]({q_label})[/cyan]{param_status} [dim]SMILES: {st.isomeric_smiles}[/dim]"
+            f"State: [magenta]{st.state_hash}[/magenta] [{st_color}]\\[{st.state}][/{st_color}] [cyan]({q_label})[/cyan]{param_status} [dim]SMILES: {escape(st.isomeric_smiles)}[/dim]"
         )
 
         poses = (
@@ -374,7 +375,7 @@ def print_tree(
             should_expand = bool(batch_filter) or (total_cnt <= 5)
 
             batch_node = pool_branch.add(
-                f"[bold cyan]Batch: {b_tag}[/bold cyan] {b_status_str} [dim]({total_cnt} substance(s): {ready_cnt} ready, {raw_cnt} raw)[/dim]"
+                f"[bold cyan]Batch: {escape(b_tag)}[/bold cyan] {b_status_str} [dim]({total_cnt} substance(s): {ready_cnt} ready, {raw_cnt} raw)[/dim]"
             )
 
             if docking_summary:

@@ -15,6 +15,7 @@ ARCHITECTURAL ROLE & STEREOCHEMICAL INVARIANT:
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Final
 from schrodinger import structure
@@ -130,10 +131,13 @@ def main() -> None:
             )
             sys.exit(1)
 
+        safe_sub_name = re.sub(r"[^A-Za-z0-9._-]+", "_", sub_name).strip("_")
+        if not safe_sub_name:
+            safe_sub_name = inchikey[:14]
         rel_dir = Path("substances") / inchikey
         rel_dir.mkdir(parents=True, exist_ok=True)
-        out_mae = rel_dir / f"{sub_name}_conformers.maegz"
-        out_sdf = rel_dir / f"{sub_name}_conformers.sdf"
+        out_mae = rel_dir / f"{safe_sub_name}_conformers.maegz"
+        out_sdf = rel_dir / f"{safe_sub_name}_conformers.sdf"
 
         with (
             structure.StructureWriter(str(out_mae)) as w_mae,

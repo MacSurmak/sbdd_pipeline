@@ -40,13 +40,16 @@ def remove_library_substances() -> None:
     session.flush()
 
     lib_subs = (
-        session.query(Substance).filter(Substance.batch_id != "crystal_extract").all()
+        session.query(Substance)
+        .filter(
+            (Substance.batch_id != "crystal_extract") | (Substance.batch_id.is_(None))
+        )
+        .all()
     )
+    dirs_to_remove: list[Path] = []
     removed_subs = 0
     for sub in lib_subs:
-        sub_dir = cwd / "substances" / sub.inchikey
-        if sub_dir.exists():
-            shutil.rmtree(sub_dir)
+        dirs_to_remove.append(cwd / "substances" / sub.inchikey)
         session.delete(sub)
         removed_subs += 1
     session.flush()
@@ -66,6 +69,10 @@ def remove_library_substances() -> None:
 
     session.commit()
     session.close()
+
+    for sub_dir in dirs_to_remove:
+        if sub_dir.exists():
+            shutil.rmtree(sub_dir)
     console.print(
         f"[bold green]✓ Removed {removed_subs} library substance(s), {len(matrix_runs)} matrix DockingRun(s), "
         f"and {pruned_states} orphaned raw microstate(s). Crystal systems and ORCA caches preserved![/bold green]"

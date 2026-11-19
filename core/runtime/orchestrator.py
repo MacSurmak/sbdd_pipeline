@@ -37,6 +37,7 @@ PLAN_FLAG_KEYS: Final[tuple[str, ...]] = (
     "plan",
     "heal_plan",
     "dock_plan",
+    "redock_plan",
     "rescore_plan",
     "param_plan",
     "md_plan",
@@ -45,6 +46,19 @@ PLAN_FLAG_KEYS: Final[tuple[str, ...]] = (
     "cluster_plan",
     "extract_medoids_plan",
     "mmpbsa_plan",
+)
+
+STRING_PARAM_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "entry",
+        "project_name",
+        "outdir",
+        "queue",
+        "dock_run_name",
+        "native_ligand",
+        "benchmark_ligands",
+        *PLAN_FLAG_KEYS,
+    }
 )
 
 
@@ -96,7 +110,10 @@ def _materialize_params_file(
         token = extra_args[i]
         if token.startswith("--") and (i + 1) < len(extra_args):
             key = token[2:]
-            parsed_params[key] = _coerce_param_scalar(extra_args[i + 1])
+            raw_arg = extra_args[i + 1]
+            parsed_params[key] = (
+                raw_arg if key in STRING_PARAM_KEYS else _coerce_param_scalar(raw_arg)
+            )
             i += 2
         else:
             i += 1
@@ -110,18 +127,18 @@ def _materialize_params_file(
                 break
 
     if target_plan_path is None:
-        target_plan_path = (project_dir / f"{entrypoint}_params.json").resolve()
-        target_plan_path.write_text(
+        params_out_path = (project_dir / f"{entrypoint}.nf_params.json").resolve()
+        params_out_path.write_text(
             json.dumps(parsed_params, indent=2), encoding="utf-8"
         )
-        return target_plan_path
+        return params_out_path
 
     existing_raw = json.loads(target_plan_path.read_text(encoding="utf-8"))
     if isinstance(existing_raw, dict):
         merged_payload: ConfigDict = {}
-        for k, v in parsed_params.items():
-            merged_payload[k] = v
         for k, v in existing_raw.items():
+            merged_payload[k] = v
+        for k, v in parsed_params.items():
             merged_payload[k] = v
     elif isinstance(existing_raw, list):
         merged_payload = dict(parsed_params)
@@ -131,10 +148,13 @@ def _materialize_params_file(
             f"FATAL: Plan JSON {target_plan_path} must be a JSON object or array!"
         )
 
-    target_plan_path.write_text(
+    params_out_path = target_plan_path.with_name(
+        f"{target_plan_path.stem}.nf_params.json"
+    ).resolve()
+    params_out_path.write_text(
         json.dumps(merged_payload, indent=2), encoding="utf-8"
     )
-    return target_plan_path
+    return params_out_path
 
 
 def _resolve_entrypoint_session_id(
@@ -235,8 +255,6 @@ def execute_nextflow(
         )
         if session_uuid:
             cmd.extend(["-resume", session_uuid])
-        else:
-            cmd.append("-resume")
 
     console.rule(
         f"[bold cyan]Nextflow Orchestrator: {entrypoint.upper()} ({profile.upper()})[/bold cyan]"

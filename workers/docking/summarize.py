@@ -20,6 +20,7 @@ import argparse
 from collections import defaultdict
 import csv
 import json
+import math
 from pathlib import Path
 from typing import Dict
 import numpy as np
@@ -338,10 +339,15 @@ def export_ranking_tables(
         df_resolved["InSitu_RMSD_A"] = combined_rmsds
 
     if native_ligand:
-        native_targets = [native_ligand.lower()]
-        native_mask = df_resolved["Title"].str.lower().isin(native_targets)
-        if native_mask.any():
-            native_score = df_resolved.loc[native_mask, "Ultimate_Score"].iloc[0]
+        native_lower = native_ligand.lower()
+        titles_lower = [str(v).lower() for v in df_resolved["Title"].tolist()]
+        if native_lower in titles_lower:
+            nat_idx = titles_lower.index(native_lower)
+            native_score = float(
+                np.asarray(df_resolved["Ultimate_Score"].to_numpy(), dtype=np.float64)[
+                    nat_idx
+                ]
+            )
             df_resolved["Delta_to_Native"] = (
                 df_resolved["Ultimate_Score"] - native_score
             )
@@ -353,8 +359,26 @@ def export_ranking_tables(
     df_resolved.to_csv(out_dir / "consensus_ranking.csv")
     df_resolved.to_csv(out_dir / "ranking.csv")
 
+    raw_records = df_resolved.reset_index().to_dict(orient="records")
+    sanitized_records: list[dict[str, str | int | float | bool | None]] = []
+    for rec in raw_records:
+        clean_rec: dict[str, str | int | float | bool | None] = {}
+        for k, v in rec.items():
+            if v is None:
+                clean_rec[str(k)] = None
+            elif isinstance(v, bool):
+                clean_rec[str(k)] = v
+            elif isinstance(v, (int, np.integer)):
+                clean_rec[str(k)] = int(v)
+            elif isinstance(v, (float, np.floating)):
+                f_v = float(v)
+                clean_rec[str(k)] = f_v if math.isfinite(f_v) else None
+            else:
+                clean_rec[str(k)] = str(v)
+        sanitized_records.append(clean_rec)
+
     with open(out_dir / "summary.json", "w", encoding="utf-8") as fj:
-        json.dump(df_resolved.reset_index().to_dict(orient="records"), fj, indent=2)
+        json.dump(sanitized_records, fj, indent=2, allow_nan=False)
 
     return df_raw, df_resolved
 
@@ -406,12 +430,13 @@ def cmd_summarize(args: argparse.Namespace) -> None:
 
         fallback_glide_scores = _load_glide_csv_score_lists(g_csv_file)
         prime_data = parse_prime_csv(m_file) if m_file.exists() else {}
+        both_engines = g_sdf_file.exists() and u_sdf_file.exists()
 
         glide_poses_map = index_engine_poses_from_sdf(
-            g_sdf_file, "glide", fallback_glide_scores, ref_graphs
+            g_sdf_file, "glide", fallback_glide_scores, ref_graphs, both_engines
         )
         unidock_poses_map = index_engine_poses_from_sdf(
-            u_sdf_file, "unidock", {}, ref_graphs
+            u_sdf_file, "unidock", {}, ref_graphs, both_engines
         )
 
         titles = sorted(
@@ -472,20 +497,25 @@ def cmd_summarize(args: argparse.Namespace) -> None:
         ):
             rmsd_csv = dock_dir / f"{rec_id}_{engine}_rmsd.csv"
             if rmsd_csv.exists() and rmsd_csv.stat().st_size > 0:
-                r_df = pd.read_csv(rmsd_csv)
-                for _, r_row in r_df.iterrows():
-                    r_rec = (
-                        str(r_row["Receptor"]).strip()
-                        if "Receptor" in r_row and not pd.isna(r_row["Receptor"])
-                        else ""
-                    )
-                    r_title = (
-                        str(r_row["Title"]).strip()
-                        if "Title" in r_row and not pd.isna(r_row["Title"])
-                        else ""
-                    )
-                    if col_name in r_row and not pd.isna(r_row[col_name]):
-                        target_map[(r_rec, r_title)] = float(r_row[col_name])
+                with open(rmsd_csv, "r", encoding="utf-8", errors="ignore") as rf:
+                    for r_row in csv.DictReader(rf):
+                        r_rec = (
+                            str(r_row["Receptor"]).strip()
+                            if ("Receptor" in r_row and r_row["Receptor"])
+                            else ""
+                        )
+                        r_title = (
+                            str(r_row["Title"]).strip()
+                            if ("Title" in r_row and r_row["Title"])
+                            else ""
+                        )
+                        raw_val = (
+                            str(r_row[col_name]).strip()
+                            if (col_name in r_row and r_row[col_name])
+                            else ""
+                        )
+                        if raw_val and raw_val.lower() != "nan":
+                            target_map[(r_rec, r_title)] = float(raw_val)
 
     export_ranking_tables(
         df=df,
@@ -550,25 +580,44 @@ def cmd_funnel(args: argparse.Namespace) -> None:
     else:
         df["Triage_Score"] = df["PR_Glide"]
 
-    best_triage = df.groupby("Title")["Triage_Score"].max()
-    threshold = best_triage.quantile(1.0 - float(args.percentile_cutoff))
-    passing_score = set(best_triage[best_triage >= threshold].index)
+    triage_records = df.sort_values("Triage_Score", ascending=False).to_dict(
+        orient="records"
+    )
+    best_by_title: dict[str, float] = {}
+    all_titles: set[str] = set()
+    for rec in triage_records:
+        t_str = str(rec["Title"])
+        sc_val = float(rec["Triage_Score"])
+        all_titles.add(t_str)
+        if t_str not in best_by_title or sc_val > best_by_title[t_str]:
+            best_by_title[t_str] = sc_val
+
+    scores_arr = np.asarray(list(best_by_title.values()), dtype=np.float64)
+    threshold = float(np.quantile(scores_arr, 1.0 - float(args.percentile_cutoff)))
+    passing_score = {t for t, sc in best_by_title.items() if sc >= threshold}
     forced_set = set(args.benchmark_ligands) if args.benchmark_ligands else set()
     if args.native_ligand:
         forced_set.add(args.native_ligand)
-        for t in df["Title"]:
-            if args.native_ligand.lower() == str(t).lower():
-                forced_set.add(str(t))
+        for t in all_titles:
+            if args.native_ligand.lower() == t.lower():
+                forced_set.add(t)
 
-    kept_ligands = passing_score | (forced_set & set(df["Title"]))
-    df_filtered = df[df["Title"].isin(kept_ligands)]
+    kept_ligands = passing_score | (forced_set & all_titles)
+    top_k = int(args.top_k_frames)
+    kept_counts: dict[str, int] = {}
+    wl_rows: list[dict[str, str]] = []
+    for rec in triage_records:
+        t_str = str(rec["Title"])
+        if t_str not in kept_ligands:
+            continue
+        cur_c = kept_counts[t_str] if t_str in kept_counts else 0
+        if cur_c < top_k:
+            wl_rows.append({"Title": t_str, "Frame": str(rec["Frame"])})
+            kept_counts[t_str] = cur_c + 1
 
-    whitelist = (
-        df_filtered.sort_values("Triage_Score", ascending=False)
-        .groupby("Title")
-        .head(int(args.top_k_frames))
+    pd.DataFrame(wl_rows, columns=["Title", "Frame"]).to_csv(
+        Path(args.output), index=False
     )
-    whitelist[["Title", "Frame"]].to_csv(Path(args.output), index=False)
 
 
 def main() -> None:

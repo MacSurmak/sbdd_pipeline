@@ -82,6 +82,18 @@ def main() -> None:
             rec_pdbqt = work_dir / "receptor.pdbqt"
             convert_receptor_pdb_to_pdbqt(rec_path, rec_pdbqt)
 
+        if args.scoring == "ad4":
+            rec_charges = [
+                abs(float(ln[70:76].strip()))
+                for ln in rec_pdbqt.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if ln.startswith(("ATOM  ", "HETATM")) and len(ln) >= 76 and ln[70:76].strip()
+            ]
+            if not rec_charges or max(rec_charges) < 1e-6:
+                raise ValueError(
+                    f"FATAL: Uni-Dock scoring='ad4' requires non-zero atomic partial charges on receptor PDBQT ({rec_pdbqt.name}), "
+                    "but all receptor charges are 0.000! Use scoring='vina' or 'vinardo', or provide a charged AD4 receptor."
+                )
+
         templates_by_idx: dict[int, tuple[str, Chem.Mol, Path, int]] = {}
         index_paths: list[str] = []
 

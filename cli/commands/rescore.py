@@ -327,10 +327,11 @@ def _recompute_and_render_docking_run(
         unidock_rmsd_map=unidock_rmsd_map,
     )
 
+    sorted_records = df_sorted.to_dict(orient="records")
     ult_by_pair: dict[tuple[str, str], float] = {}
-    for _, r_row in df_sorted.iterrows():
-        ult_by_pair[(str(r_row["Frame"]), str(r_row["Title"]))] = round(
-            float(r_row["Ultimate_Score"]), 3
+    for rec in sorted_records:
+        ult_by_pair[(str(rec["Frame"]), str(rec["Title"]))] = round(
+            float(rec["Ultimate_Score"]), 3
         )
 
     for (f_name, s_name), eng_map in by_pair.items():
@@ -341,68 +342,35 @@ def _recompute_and_render_docking_run(
                     dp.consensus_score = u_sc
     session.commit()
 
+    def _opt_int(val: float | int | str | bool | None) -> int | None:
+        if val is None or (isinstance(val, float) and not math.isfinite(val)):
+            return None
+        return int(float(str(val)))
+
+    def _opt_float(val: float | int | str | bool | None) -> float | None:
+        if val is None:
+            return None
+        f_v = float(str(val))
+        return f_v if math.isfinite(f_v) else None
+
     summary_rows_screen: list[dict[str, float | int | str | None]] = []
-    for _, r_row in df_sorted.iterrows():
+    for rec in sorted_records:
         summary_rows_screen.append(
             {
-                "frame": str(r_row["Frame"]),
-                "title": str(r_row["Title"]),
-                "g_mode": (
-                    int(r_row["Glide_Best_Mode"])
-                    if pd.notna(r_row["Glide_Best_Mode"])
-                    else None
-                ),
-                "u_mode": (
-                    int(r_row["UniDock_Best_Mode"])
-                    if pd.notna(r_row["UniDock_Best_Mode"])
-                    else None
-                ),
-                "g_score": (
-                    float(r_row["GlideScore"])
-                    if pd.notna(r_row["GlideScore"])
-                    else None
-                ),
-                "g_cnn_sc": (
-                    float(r_row["Glide_CNNscore"])
-                    if pd.notna(r_row["Glide_CNNscore"])
-                    else None
-                ),
-                "g_cnn_aff": (
-                    float(r_row["Glide_CNNaffinity"])
-                    if pd.notna(r_row["Glide_CNNaffinity"])
-                    else None
-                ),
-                "g_mmgbsa": (
-                    float(r_row["Glide_MMGBSA"])
-                    if pd.notna(r_row["Glide_MMGBSA"])
-                    else None
-                ),
-                "u_vina": (
-                    float(r_row["UniDock_Vina"])
-                    if pd.notna(r_row["UniDock_Vina"])
-                    else None
-                ),
-                "u_cnn_sc": (
-                    float(r_row["UniDock_CNNscore"])
-                    if pd.notna(r_row["UniDock_CNNscore"])
-                    else None
-                ),
-                "u_cnn_aff": (
-                    float(r_row["UniDock_CNNaffinity"])
-                    if pd.notna(r_row["UniDock_CNNaffinity"])
-                    else None
-                ),
-                "u_mmgbsa": (
-                    float(r_row["UniDock_MMGBSA"])
-                    if pd.notna(r_row["UniDock_MMGBSA"])
-                    else None
-                ),
-                "pair_rmsd": (
-                    float(r_row["Pose_RMSD"])
-                    if pd.notna(r_row["Pose_RMSD"])
-                    else None
-                ),
-                "ult_score": float(r_row["Ultimate_Score"]),
+                "frame": str(rec["Frame"]),
+                "title": str(rec["Title"]),
+                "g_mode": _opt_int(rec["Glide_Best_Mode"] if "Glide_Best_Mode" in rec else None),
+                "u_mode": _opt_int(rec["UniDock_Best_Mode"] if "UniDock_Best_Mode" in rec else None),
+                "g_score": _opt_float(rec["GlideScore"] if "GlideScore" in rec else None),
+                "g_cnn_sc": _opt_float(rec["Glide_CNNscore"] if "Glide_CNNscore" in rec else None),
+                "g_cnn_aff": _opt_float(rec["Glide_CNNaffinity"] if "Glide_CNNaffinity" in rec else None),
+                "g_mmgbsa": _opt_float(rec["Glide_MMGBSA"] if "Glide_MMGBSA" in rec else None),
+                "u_vina": _opt_float(rec["UniDock_Vina"] if "UniDock_Vina" in rec else None),
+                "u_cnn_sc": _opt_float(rec["UniDock_CNNscore"] if "UniDock_CNNscore" in rec else None),
+                "u_cnn_aff": _opt_float(rec["UniDock_CNNaffinity"] if "UniDock_CNNaffinity" in rec else None),
+                "u_mmgbsa": _opt_float(rec["UniDock_MMGBSA"] if "UniDock_MMGBSA" in rec else None),
+                "pair_rmsd": _opt_float(rec["Pose_RMSD"] if "Pose_RMSD" in rec else None),
+                "ult_score": float(rec["Ultimate_Score"]),
             }
         )
 
@@ -588,10 +556,11 @@ def run_rescore(
             f"FATAL: Execution receipt {receipt_file} was not generated by orchestrator!"
         )
 
-    # Reset previous MM-GBSA scores on this DockingRun so only the current rescored subset is active
+    # Reset previous MM-GBSA and consensus scores on this DockingRun so only the current rescored subset is active
     for dp in dock_run.docked_poses:
         dp.mmgbsa_dg_bind = None
         dp.lig_strain_energy = None
+        dp.consensus_score = None
     session.flush()
 
     updated_dp_ids: set[int] = set()

@@ -37,4 +37,9 @@ workflow DYNAMICS_WF {
         ch_prod_protocol,
         cfg
     )
+
+    RUN_CHUNKED_MD.out.final_state.map { meta, out_gro, out_cpt, out_tpr, top, ndx, pos ->
+        def raw_dir = file("${params.outdir}/md_runs/${meta.id}/rep_${meta.rep}/raw").toAbsolutePath()
+        "${meta.id}\t${meta.rep}\t${raw_dir}\t${raw_dir}/sys_ref.tpr\t${raw_dir}/md_1.xtc"
+    }.collectFile(name: 'dynamics_receipt.tsv', storeDir: params.outdir, newLine: true)
 }

@@ -38,6 +38,7 @@ workflow SCREEN_WF {
         def meta = [
             id: target_id,
             frame: 1,
+            run_name: params.dock_run_name,
             project: params.project_name,
             native_ligand: rec.native_ligand ?: "",
             ion_resnames: rec.ion_resnames ?: [],

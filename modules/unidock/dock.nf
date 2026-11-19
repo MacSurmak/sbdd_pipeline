@@ -20,7 +20,7 @@ process UNIDOCK_DOCK {
 
     output:
     tuple val(meta), path("unidock_dock.sdf"), emit: docked_sdf
-    tuple val(meta), path("unidock_dock.log"), emit: log
+    tuple val(meta), path("${meta.id}_unidock_dock.log"), emit: log
 
     script:
     def gnina_flag = (gnina_enabled.toString() == 'true') ? "true" : "false"
@@ -39,6 +39,6 @@ process UNIDOCK_DOCK {
         --seed ${seed} \\
         --gnina_enabled ${gnina_flag} \\
         --out_sdf unidock_dock.sdf \\
-        --out_log unidock_dock.log
+        --out_log "${meta.id}_unidock_dock.log"
     """
 }

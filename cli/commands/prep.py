@@ -227,7 +227,12 @@ def run_prep(
     # Read Receipts strictly for components actually included in this plan execution
     prep_rec_count, prep_sub_count = 0, 0
     rec_receipt = cwd / "prep_receipt.tsv"
-    if rec_plan and rec_receipt.exists() and rec_receipt.stat().st_size > 0:
+    if rec_plan:
+        if not rec_receipt.exists() or rec_receipt.stat().st_size == 0:
+            session.close()
+            raise FileNotFoundError(
+                f"FATAL: Planned {len(rec_plan)} receptor(s), but execution receipt {rec_receipt} is missing or empty!"
+            )
         for line in rec_receipt.read_text().strip().splitlines():
             if not line.strip():
                 continue
@@ -259,6 +264,12 @@ def run_prep(
             frame.path = str(pdb_path)
             frame.state = "ready"
             prep_rec_count += 1
+        if prep_rec_count != len(rec_plan):
+            session.close()
+            raise RuntimeError(
+                f"FATAL: Incomplete receptor preparation receipt {rec_receipt}: "
+                f"verified {prep_rec_count}/{len(rec_plan)} receptor(s)!"
+            )
 
     # Synchronize microstates and poses prepared by PrepWizard
     poses_receipt = cwd / "prep_poses_receipt.tsv"
@@ -364,7 +375,12 @@ def run_prep(
                 session.delete(raw_st)
 
     sub_receipt = cwd / "prep_ligand_receipt.tsv"
-    if sub_plan and sub_receipt.exists() and sub_receipt.stat().st_size > 0:
+    if sub_plan:
+        if not sub_receipt.exists() or sub_receipt.stat().st_size == 0:
+            session.close()
+            raise FileNotFoundError(
+                f"FATAL: Planned {len(sub_plan)} substance(s), but execution receipt {sub_receipt} is missing or empty!"
+            )
         for line in sub_receipt.read_text().strip().splitlines():
             if not line.strip():
                 continue
@@ -395,6 +411,12 @@ def run_prep(
             sub_obj.path_sdf = str(sdf_path)
             sub_obj.state = "ready"
             prep_sub_count += 1
+        if prep_sub_count != len(sub_plan):
+            session.close()
+            raise RuntimeError(
+                f"FATAL: Incomplete ligand preparation receipt {sub_receipt}: "
+                f"verified {prep_sub_count}/{len(sub_plan)} substance(s)!"
+            )
 
     session.commit()
     session.close()

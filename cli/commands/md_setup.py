@@ -21,6 +21,7 @@ from core.config.schemas.md import (
 )
 from core.db import (
     Pose,
+    Substance,
     SubstanceState,
     System,
     Target,
@@ -123,11 +124,13 @@ def run_md_setup(
         )
         param_plan = []
 
-        # Globally resolve deterministic cofactor / secondary component slots from 3NF database
+        # Resolve deterministic non-ion organic cofactor slots from 3NF database
         cofactor_states_query = (
             session.query(SubstanceState.id)
+            .join(Substance, SubstanceState.substance_id == Substance.id)
             .join(Pose, Pose.substance_state_id == SubstanceState.id)
             .join(system_cofactors, system_cofactors.c.pose_id == Pose.id)
+            .filter(Substance.substance_type != "ion")
             .order_by(SubstanceState.id)
             .distinct()
             .all()
@@ -230,19 +233,46 @@ def run_md_setup(
                 f"FATAL: Expected substance parametrization receipt {param_receipt} not found."
             )
 
+        missing_by_hash: dict[str, SubstanceState] = {
+            st.state_hash: st for st in missing_states
+        }
+        updated_hashes: set[str] = set()
         for line in param_receipt.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
-            r_hash, r_mol2, r_frcmod = line.strip().split("\t")
-            state_to_update = (
-                session.query(SubstanceState).filter_by(state_hash=r_hash).first()
+            parts = line.strip().split("\t")
+            if len(parts) != 3:
+                session.close()
+                raise ValueError(
+                    f"FATAL: Corrupted line in {param_receipt} (expected 3 columns): '{line}'"
+                )
+            r_hash, r_mol2, r_frcmod = parts
+            if r_hash not in missing_by_hash:
+                session.close()
+                raise KeyError(
+                    f"FATAL: State hash '{r_hash}' from {param_receipt} was not in parametrization plan!"
+                )
+            mol2_p = Path(r_mol2).resolve()
+            frcmod_p = Path(r_frcmod).resolve()
+            if not mol2_p.exists() or not frcmod_p.exists():
+                session.close()
+                raise FileNotFoundError(
+                    f"FATAL: Parametrization deliverables missing for state '{r_hash}': {mol2_p}, {frcmod_p}"
+                )
+            state_to_update = missing_by_hash[r_hash]
+            state_to_update.path_mol2 = str(mol2_p)
+            state_to_update.path_frcmod = str(frcmod_p)
+            state_to_update.forcefield = target_ff
+            state_to_update.charge_method = target_method
+            state_to_update.state = "ready"
+            updated_hashes.add(r_hash)
+
+        missing_hashes = sorted(set(missing_by_hash.keys()) - updated_hashes)
+        if missing_hashes:
+            session.close()
+            raise RuntimeError(
+                f"FATAL: {len(missing_hashes)} chemical state(s) missing from {param_receipt}: {missing_hashes}"
             )
-            if state_to_update:
-                state_to_update.path_mol2 = str(Path(r_mol2).resolve())
-                state_to_update.path_frcmod = str(Path(r_frcmod).resolve())
-                state_to_update.forcefield = target_ff
-                state_to_update.charge_method = target_method
-                state_to_update.state = "ready"
 
         session.commit()
         console.print(
@@ -407,22 +437,35 @@ def run_md_setup(
             posre_files = posre_str.split(",") if posre_str else []
             dry_prmtop = None
         else:
-            continue
+            session.close()
+            raise ValueError(
+                f"FATAL: Corrupted line in {receipt_file} (expected 5-6 columns): '{line}'"
+            )
 
-        if sys_id in sys_map:
-            s = sys_map[sys_id]
-            s.path_gro = gro
-            s.path_top = top
-            s.path_ndx = ndx
-            if dry_prmtop:
-                s.path_dry_prmtop = dry_prmtop
+        if sys_id not in sys_map:
+            session.close()
+            raise KeyError(
+                f"FATAL: System '{sys_id}' from {receipt_file} was not in md_setup plan!"
+            )
+        s = sys_map[sys_id]
+        s.path_gro = gro
+        s.path_top = top
+        s.path_ndx = ndx
+        if dry_prmtop:
+            s.path_dry_prmtop = dry_prmtop
 
-            env = s.environment_dict
-            env["posre_files"] = posre_files
-            s.environment_dict = env
+        env = s.environment_dict
+        env["posre_files"] = posre_files
+        s.environment_dict = env
 
-            s.state = "ready"
-            registered += 1
+        s.state = "ready"
+        registered += 1
+
+    if registered != len(plan_list):
+        session.close()
+        raise RuntimeError(
+            f"FATAL: Incomplete MD setup receipt {receipt_file}: registered {registered}/{len(plan_list)} system(s)!"
+        )
 
     session.commit()
     session.close()

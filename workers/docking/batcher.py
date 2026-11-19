@@ -173,8 +173,8 @@ def cmd_split_sdf(args: argparse.Namespace) -> None:
     with open(args.input, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             if line.startswith("$$$$"):
-                mol_text = "".join(current_mol_lines).strip()
-                if mol_text:
+                mol_text = "".join(current_mol_lines).rstrip("\r\n")
+                if mol_text.strip():
                     current_chunk.append(mol_text)
                 current_mol_lines = []
                 if len(current_chunk) >= int(args.batch_size):
@@ -188,8 +188,8 @@ def cmd_split_sdf(args: argparse.Namespace) -> None:
                 current_mol_lines.append(line)
 
         if current_mol_lines:
-            mol_text = "".join(current_mol_lines).strip()
-            if mol_text:
+            mol_text = "".join(current_mol_lines).rstrip("\r\n")
+            if mol_text.strip():
                 current_chunk.append(mol_text)
 
         if current_chunk:
@@ -229,9 +229,12 @@ def cmd_merge_sdf(args: argparse.Namespace) -> None:
         writer.SetForceV3000(False)
         for sdf in args.in_sdfs:
             suppl = Chem.SDMolSupplier(sdf, removeHs=False, sanitize=False)
-            for mol in suppl:
-                if mol is not None:
-                    writer.write(mol)
+            for idx, mol in enumerate(suppl, start=1):
+                if mol is None:
+                    raise ValueError(
+                        f"FATAL: Corrupted molecule record at index {idx} in {sdf}!"
+                    )
+                writer.write(mol)
 
 
 def main() -> None:

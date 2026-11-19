@@ -85,7 +85,7 @@ def _extract_heavy_coords(mol: Chem.Mol) -> np.ndarray:
 
 
 def _same_heavy_atom_order(q_ref: Chem.Mol, q_cand: Chem.Mol) -> bool:
-    """Fast O(N) check whether two heavy-atom graphs share identical atom and bond indexing."""
+    """Fast O(V+E) check whether two heavy-atom graphs share identical atom and bond indexing."""
     if q_ref.GetNumAtoms() != q_cand.GetNumAtoms():
         return False
     if q_ref.GetNumBonds() != q_cand.GetNumBonds():
@@ -96,7 +96,21 @@ def _same_heavy_atom_order(q_ref: Chem.Mol, q_cand: Chem.Mol) -> bool:
             != q_cand.GetAtomWithIdx(idx).GetAtomicNum()
         ):
             return False
-    return True
+    ref_edges = {
+        (
+            min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+            max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+        )
+        for b in q_ref.GetBonds()
+    }
+    cand_edges = {
+        (
+            min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+            max(b.GetBeginAtomIdx(), b.GetEndAtomIdx()),
+        )
+        for b in q_cand.GetBonds()
+    }
+    return ref_edges == cand_edges
 
 
 def compute_pair_symmetry_rmsd(
@@ -209,6 +223,7 @@ def index_engine_poses_from_sdf(
     engine_name: str,
     fallback_scores: dict[str, list[float]],
     ref_graphs: dict[str, tuple[Chem.Mol, list[tuple[int, ...]]]],
+    compute_geometry: bool,
 ) -> dict[str, list[PoseRecord]]:
     """
     Streams an engine's pose SDF file, aligns heavy-atom coordinates to a canonical
@@ -258,25 +273,31 @@ def index_engine_poses_from_sdf(
             mol, ("r_psp_MMGBSA_dG_Bind", "MMGBSA_dG_Bind")
         )
 
-        q_cur = _build_untyped_heavy_graph(mol)
-        coords = _extract_heavy_coords(mol)
+        if compute_geometry:
+            q_cur = _build_untyped_heavy_graph(mol)
+            coords = _extract_heavy_coords(mol)
 
-        if title not in ref_graphs:
-            matches = [
-                tuple(m) for m in q_cur.GetSubstructMatches(q_cur, uniquify=False)
-            ]
-            if not matches:
-                matches = [tuple(range(q_cur.GetNumAtoms()))]
-            ref_graphs[title] = (q_cur, matches)
-        else:
-            q_ref, _ = ref_graphs[title]
-            if q_cur.GetNumAtoms() != q_ref.GetNumAtoms():
-                continue
-            if not _same_heavy_atom_order(q_ref, q_cur):
-                match = q_cur.GetSubstructMatch(q_ref)
-                if not match:
+            if title not in ref_graphs:
+                matches = [
+                    tuple(m)
+                    for m in q_cur.GetSubstructMatches(
+                        q_cur, uniquify=False, maxMatches=100000
+                    )
+                ]
+                if not matches:
+                    matches = [tuple(range(q_cur.GetNumAtoms()))]
+                ref_graphs[title] = (q_cur, matches)
+            else:
+                q_ref, _ = ref_graphs[title]
+                if q_cur.GetNumAtoms() != q_ref.GetNumAtoms():
                     continue
-                coords = coords[list(match), :]
+                if not _same_heavy_atom_order(q_ref, q_cur):
+                    match = q_cur.GetSubstructMatch(q_ref)
+                    if not match:
+                        continue
+                    coords = coords[list(match), :]
+        else:
+            coords = np.empty((0, 3), dtype=np.float64)
 
         if title not in raw_by_title:
             raw_by_title[title] = []
@@ -322,7 +343,12 @@ def evaluate_substance_pose_ensemble(
     win_u = ranked_u[0] if ranked_u else None
 
     pair_rmsd: float | None = None
-    if win_g is not None and win_u is not None:
+    if (
+        win_g is not None
+        and win_u is not None
+        and win_g.coords.shape[0] > 0
+        and win_u.coords.shape[0] > 0
+    ):
         pair_rmsd = round(
             compute_pair_symmetry_rmsd(win_g.coords, win_u.coords, automorphisms), 3
         )

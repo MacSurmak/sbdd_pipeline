@@ -20,8 +20,8 @@ process SUMMARIZE_DOCKING {
     path("summary.json"), emit: summary_json
 
     script:
-    def nat_arg = native_ligand ? "--native_ligand ${native_ligand}" : ""
-    def bench_arg = benchmark_ligands ? "--benchmark_ligands ${benchmark_ligands}" : ""
+    def nat_arg = native_ligand ? "--native_ligand \"${native_ligand}\"" : ""
+    def bench_arg = benchmark_ligands ? "--benchmark_ligands ${benchmark_ligands.tokenize(' ').collect { "\"${it}\"" }.join(' ')}" : ""
     """
     python3 ${projectDir}/workers/docking/summarize.py \\
         --mode summarize \\

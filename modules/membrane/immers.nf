@@ -22,9 +22,9 @@ process IMMERS {
     """
     python3 ${projectDir}/workers/membrane/ppm_immers.py \\
         --pdb ${pure_protein_pdb} \\
-        --membrane_type ${membrane_type} \\
-        --membrane_topo ${membrane_topo} \\
-        --membrane_chains ${membrane_chains} \\
-        --out_id ${meta.id}
+        --membrane_type "${membrane_type}" \\
+        --membrane_topo "${membrane_topo}" \\
+        --membrane_chains "${membrane_chains}" \\
+        --out_id "${meta.id}"
     """
 }

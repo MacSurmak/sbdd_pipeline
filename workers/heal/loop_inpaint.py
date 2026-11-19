@@ -56,16 +56,20 @@ class HetatmSelect(Select):
 
 
 def _get_pdb_sequence(chain: Chain.Chain) -> tuple[str, list[tuple[str, int, str]]]:
+    modified_aa_3to1: dict[str, str] = {"MSE": "M", "CSE": "C"}
     seq: list[str] = []
     res_ids: list[tuple[str, int, str]] = []
     for res in chain:
         if is_aa(res) and "CA" in res:
-            resname = res.get_resname()
-            if resname not in protein_letters_3to1:
+            resname = res.get_resname().strip().upper()
+            if resname in protein_letters_3to1:
+                seq.append(protein_letters_3to1[resname])
+            elif resname in modified_aa_3to1:
+                seq.append(modified_aa_3to1[resname])
+            else:
                 raise ValueError(
                     f"FATAL: Unrecognized amino acid residue '{resname}' in structure!"
                 )
-            seq.append(protein_letters_3to1[resname])
             res_ids.append(res.get_id())
     return "".join(seq), res_ids
 
@@ -308,7 +312,8 @@ def graft_loops_onto_crystal(
 
     hybrid_st = Structure.Structure("hybrid")
     hybrid_model = Model.Model(0)
-    hybrid_chain = Chain.Chain("A")
+    target_chain_id = str(mapping["chain_id"]) if "chain_id" in mapping else str(c_chain.id)
+    hybrid_chain = Chain.Chain(target_chain_id)
     hybrid_model.add(hybrid_chain)
     hybrid_st.add(hybrid_model)
 
@@ -323,6 +328,10 @@ def graft_loops_onto_crystal(
                 res = c_chain[c_res_id].copy()
                 res.id = (" ", i, " ")
                 hybrid_chain.add(res)
+
+    for other_chain in crystal_st[0]:
+        if other_chain.id != c_chain.id:
+            hybrid_model.add(other_chain.copy())
 
     io = PDBIO()
     io.set_structure(hybrid_st)

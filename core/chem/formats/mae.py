@@ -21,6 +21,7 @@ WHY THIS MODULE IS ESSENTIAL:
 
 import gzip
 from pathlib import Path
+import shlex
 
 
 def _read_mae_lines(mae_path: Path) -> list[str]:
@@ -85,7 +86,7 @@ def parse_mae_atom_coords(mae_path: Path) -> list[tuple[float, float, float]]:
             if not in_data_rows:
                 headers.append(line.split()[0])
             else:
-                tokens = line.split()
+                tokens = shlex.split(line)
                 if len(tokens) > max(x_idx, y_idx, z_idx):
                     coords.append(
                         (
@@ -137,5 +138,8 @@ def extract_mae_ct_float_property(
     if property_key in keys:
         idx = keys.index(property_key)
         if idx < len(vals):
-            return float(vals[idx].strip('"'))
+            raw_val = vals[idx].strip().strip('"')
+            if not raw_val or raw_val == "<>":
+                return None
+            return float(raw_val)
     return None

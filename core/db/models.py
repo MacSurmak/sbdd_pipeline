@@ -40,7 +40,7 @@ from sqlalchemy import (
     event,
 )
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import declarative_base, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.orm.attributes import Event
 from sqlalchemy.pool import ConnectionPoolEntry
 from core.runtime.executor import FORBIDDEN_SCRATCH_TOKENS
@@ -51,7 +51,9 @@ type ParamValue = (
     str | int | float | bool | list[int] | list[float] | list[str] | None
 )
 
-Base: Final = declarative_base()
+
+class Base(DeclarativeBase):
+    """Declarative base for 3NF SQLite SBDD ORM models."""
 
 
 @event.listens_for(Engine, "connect")
@@ -59,9 +61,10 @@ def set_sqlite_pragma(
     dbapi_connection: sqlite3.Connection,
     _connection_record: ConnectionPoolEntry,
 ) -> None:
-    """Enforces foreign-key constraints on every SQLite connection."""
+    """Enforces foreign-key constraints and lock busy_timeout on every SQLite connection."""
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.execute("PRAGMA busy_timeout=30000")
     cursor.close()
 
 
@@ -88,11 +91,11 @@ class Target(Base):
 
     __tablename__ = "targets"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    name = Column(String, unique=True, index=True, nullable=False)
-    reference_sequence = Column(Text, nullable=True)
-    description = Column(Text, nullable=True)
-    created_at = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    reference_sequence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -112,29 +115,29 @@ class ReceptorFrame(Base):
 
     __tablename__ = "receptor_frames"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    target_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    target_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("targets.id", ondelete="CASCADE"), nullable=False
     )
-    name = Column(String, unique=True, index=True, nullable=False)
-    source_type = Column(String, default="crystal", nullable=False)
-    state = Column(String, default="raw", nullable=False)
-    parent_frame_id = Column(
+    name: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    source_type: Mapped[str] = mapped_column(String, default="crystal", nullable=False)
+    state: Mapped[str] = mapped_column(String, default="raw", nullable=False)
+    parent_frame_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("receptor_frames.id", ondelete="SET NULL"), nullable=True
     )
-    source_trajectory_id = Column(
+    source_trajectory_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("trajectories.id", ondelete="SET NULL"), nullable=True
     )
-    feature_group = Column(String(64), nullable=True)
-    align_group = Column(String(64), nullable=True)
-    dim_reduction_method = Column(String(16), nullable=True)
-    cluster_rank = Column(Integer, nullable=True)
-    population = Column(Float, nullable=True)
-    compactness_spread = Column(Float, nullable=True)
-    path = Column(String, nullable=False)
-    path_mae = Column(String, nullable=True)
-    path_pdb = Column(String, nullable=True)
-    created_at = Column(
+    feature_group: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    align_group: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    dim_reduction_method: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    cluster_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    population: Mapped[float | None] = mapped_column(Float, nullable=True)
+    compactness_spread: Mapped[float | None] = mapped_column(Float, nullable=True)
+    path: Mapped[str] = mapped_column(String, nullable=False)
+    path_mae: Mapped[str | None] = mapped_column(String, nullable=True)
+    path_pdb: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -162,17 +165,21 @@ class Substance(Base):
 
     __tablename__ = "substances"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    inchikey = Column(String(27), unique=True, index=True, nullable=False)
-    smiles = Column(Text, nullable=False)
-    name = Column(String, nullable=False)
-    res_name = Column(String(8), nullable=False)
-    substance_type = Column(String, default="ligand", nullable=False)
-    state = Column(String, default="raw", nullable=False)
-    batch_id = Column(String, nullable=True)
-    path_mae = Column(String, nullable=True)
-    path_sdf = Column(String, nullable=True)
-    created_at = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    inchikey: Mapped[str] = mapped_column(
+        String(27), unique=True, index=True, nullable=False
+    )
+    smiles: Mapped[str] = mapped_column(Text, nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    res_name: Mapped[str] = mapped_column(String(8), nullable=False)
+    substance_type: Mapped[str] = mapped_column(
+        String, default="ligand", nullable=False
+    )
+    state: Mapped[str] = mapped_column(String, default="raw", nullable=False)
+    batch_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    path_mae: Mapped[str | None] = mapped_column(String, nullable=True)
+    path_sdf: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -192,21 +199,26 @@ class SubstanceState(Base):
     """
 
     __tablename__ = "substance_states"
+    __table_args__ = (
+        UniqueConstraint(
+            "substance_id", "state_hash", name="uq_substance_state_hash"
+        ),
+    )
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    substance_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    substance_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("substances.id", ondelete="CASCADE"), nullable=False
     )
-    state_hash = Column(String(32), index=True, nullable=False)
-    isomeric_smiles = Column(Text, nullable=False)
-    formal_charge = Column(Integer, nullable=False)
-    state = Column(String, default="raw", nullable=False)
-    forcefield = Column(String(32), nullable=True)
-    charge_method = Column(String(32), nullable=True)
-    path_sdf = Column(String, nullable=True)
-    path_mol2 = Column(String, nullable=True)
-    path_frcmod = Column(String, nullable=True)
-    created_at = Column(
+    state_hash: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    isomeric_smiles: Mapped[str] = mapped_column(Text, nullable=False)
+    formal_charge: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String, default="raw", nullable=False)
+    forcefield: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    charge_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    path_sdf: Mapped[str | None] = mapped_column(String, nullable=True)
+    path_mol2: Mapped[str | None] = mapped_column(String, nullable=True)
+    path_frcmod: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -226,25 +238,25 @@ class Pose(Base):
 
     __tablename__ = "poses"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    substance_state_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    substance_state_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("substance_states.id", ondelete="CASCADE"), nullable=False
     )
-    receptor_frame_id = Column(
+    receptor_frame_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("receptor_frames.id", ondelete="CASCADE"), nullable=False
     )
-    name = Column(String, unique=True, index=True, nullable=False)
-    res_name = Column(String(8), nullable=False)
-    origin = Column(String, default="crystal", nullable=False)
-    state = Column(String, default="ready", nullable=False)
-    parent_pose_id = Column(
+    name: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    res_name: Mapped[str] = mapped_column(String(8), nullable=False)
+    origin: Mapped[str] = mapped_column(String, default="crystal", nullable=False)
+    state: Mapped[str] = mapped_column(String, default="ready", nullable=False)
+    parent_pose_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("poses.id", ondelete="SET NULL"), nullable=True
     )
-    path = Column(String, nullable=False)
-    path_sdf = Column(String, nullable=True)
-    path_mae = Column(String, nullable=True)
-    scores = Column(Text, default="{}", nullable=False)
-    created_at = Column(
+    path: Mapped[str] = mapped_column(String, nullable=False)
+    path_sdf: Mapped[str | None] = mapped_column(String, nullable=True)
+    path_mae: Mapped[str | None] = mapped_column(String, nullable=True)
+    scores: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -288,25 +300,25 @@ class System(Base):
 
     __tablename__ = "systems"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    target_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    target_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("targets.id", ondelete="CASCADE"), nullable=False
     )
-    receptor_frame_id = Column(
+    receptor_frame_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("receptor_frames.id", ondelete="CASCADE"), nullable=False
     )
-    pose_id = Column(
+    pose_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("poses.id", ondelete="SET NULL"), nullable=True
     )
-    name = Column(String, unique=True, index=True, nullable=False)
-    state = Column(String, default="raw", nullable=False)
-    origin = Column(String, default="crystal", nullable=False)
-    environment = Column(Text, default="{}", nullable=False)
-    path_gro = Column(String, nullable=True)
-    path_top = Column(String, nullable=True)
-    path_ndx = Column(String, nullable=True)
-    path_dry_prmtop = Column(String, nullable=True)
-    created_at = Column(
+    name: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    state: Mapped[str] = mapped_column(String, default="raw", nullable=False)
+    origin: Mapped[str] = mapped_column(String, default="crystal", nullable=False)
+    environment: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    path_gro: Mapped[str | None] = mapped_column(String, nullable=True)
+    path_top: Mapped[str | None] = mapped_column(String, nullable=True)
+    path_ndx: Mapped[str | None] = mapped_column(String, nullable=True)
+    path_dry_prmtop: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -344,19 +356,19 @@ class Trajectory(Base):
 
     __tablename__ = "trajectories"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    system_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    system_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
     )
-    name = Column(String, unique=True, index=True, nullable=False)
-    replicate = Column(Integer, default=1, nullable=False)
-    length_ns = Column(Float, default=0.0, nullable=False)
-    raw_dir = Column(String, nullable=False)
-    path_tpr = Column(String, nullable=False)
-    path_clean_xtc = Column(String, nullable=True)
-    path_ref_pdb = Column(String, nullable=True)
-    status = Column(String, default="raw", nullable=False)
-    created_at = Column(
+    name: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    replicate: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    length_ns: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    raw_dir: Mapped[str] = mapped_column(String, nullable=False)
+    path_tpr: Mapped[str] = mapped_column(String, nullable=False)
+    path_clean_xtc: Mapped[str | None] = mapped_column(String, nullable=True)
+    path_ref_pdb: Mapped[str | None] = mapped_column(String, nullable=True)
+    status: Mapped[str] = mapped_column(String, default="raw", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -373,21 +385,23 @@ class ClusteringRun(Base):
         UniqueConstraint("system_id", "name", name="uq_system_clustering_name"),
     )
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    system_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    system_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
     )
-    name = Column(String, index=True, nullable=False)
-    feature_group = Column(String(64), nullable=False)
-    align_group = Column(String(64), nullable=False)
-    algorithm = Column(String(32), nullable=False)
-    dim_reduction = Column(String(16), nullable=False)
-    start_ns = Column(Float, nullable=False, default=1.0)
-    sample_interval_ps = Column(Float, nullable=False, default=500.0)
-    parameters = Column(Text, default="{}", nullable=False)
-    path_labels = Column(String, nullable=False)
-    path_time_map = Column(String, nullable=False)
-    created_at = Column(
+    name: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    feature_group: Mapped[str] = mapped_column(String(64), nullable=False)
+    align_group: Mapped[str] = mapped_column(String(64), nullable=False)
+    algorithm: Mapped[str] = mapped_column(String(32), nullable=False)
+    dim_reduction: Mapped[str] = mapped_column(String(16), nullable=False)
+    start_ns: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    sample_interval_ps: Mapped[float] = mapped_column(
+        Float, nullable=False, default=500.0
+    )
+    parameters: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    path_labels: Mapped[str] = mapped_column(String, nullable=False)
+    path_time_map: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -416,22 +430,22 @@ class TrajectoryCluster(Base):
 
     __tablename__ = "trajectory_clusters"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    clustering_run_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    clustering_run_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("clustering_runs.id", ondelete="CASCADE"), nullable=False
     )
-    cluster_index = Column(Integer, nullable=False)
-    cluster_rank = Column(Integer, nullable=False)
-    population_fraction = Column(Float, nullable=False)
-    frame_count = Column(Integer, nullable=False)
-    medoid_replicate = Column(String(64), nullable=False)
-    medoid_frame = Column(Integer, nullable=False)
-    medoid_time_ns = Column(Float, nullable=False)
-    compactness_spread = Column(Float, nullable=False)
-    delta_g_mean = Column(Float, nullable=True)
-    delta_g_sem = Column(Float, nullable=True)
-    delta_g_std = Column(Float, nullable=True)
-    created_at = Column(
+    cluster_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    cluster_rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    population_fraction: Mapped[float] = mapped_column(Float, nullable=False)
+    frame_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    medoid_replicate: Mapped[str] = mapped_column(String(64), nullable=False)
+    medoid_frame: Mapped[int] = mapped_column(Integer, nullable=False)
+    medoid_time_ns: Mapped[float] = mapped_column(Float, nullable=False)
+    compactness_spread: Mapped[float] = mapped_column(Float, nullable=False)
+    delta_g_mean: Mapped[float | None] = mapped_column(Float, nullable=True)
+    delta_g_sem: Mapped[float | None] = mapped_column(Float, nullable=True)
+    delta_g_std: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -445,19 +459,19 @@ class MmpbsaRun(Base):
 
     __tablename__ = "mmpbsa_runs"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    system_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    system_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("systems.id", ondelete="CASCADE"), nullable=False
     )
-    start_ns = Column(Float, nullable=False)
-    sample_interval_ps = Column(Float, nullable=False)
-    temperature = Column(Float, nullable=False)
-    salt_conc = Column(Float, nullable=False)
-    path_csv = Column(String, nullable=False)
-    delta_g_overall_mean = Column(Float, nullable=False)
-    delta_g_overall_sem = Column(Float, nullable=False)
-    delta_g_boltzmann_total = Column(Float, nullable=True)
-    created_at = Column(
+    start_ns: Mapped[float] = mapped_column(Float, nullable=False)
+    sample_interval_ps: Mapped[float] = mapped_column(Float, nullable=False)
+    temperature: Mapped[float] = mapped_column(Float, nullable=False)
+    salt_conc: Mapped[float] = mapped_column(Float, nullable=False)
+    path_csv: Mapped[str] = mapped_column(String, nullable=False)
+    delta_g_overall_mean: Mapped[float] = mapped_column(Float, nullable=False)
+    delta_g_overall_sem: Mapped[float] = mapped_column(Float, nullable=False)
+    delta_g_boltzmann_total: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -471,10 +485,10 @@ class DockingRun(Base):
 
     __tablename__ = "docking_runs"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    name = Column(String, unique=True, index=True, nullable=False)
-    mode = Column(String(32), nullable=False)
-    created_at = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
@@ -501,32 +515,32 @@ class DockedPose(Base):
         ),
     )
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    docking_run_id = Column(
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    docking_run_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("docking_runs.id", ondelete="CASCADE"), nullable=False
     )
-    receptor_frame_id = Column(
+    receptor_frame_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("receptor_frames.id", ondelete="CASCADE"), nullable=False
     )
-    substance_id = Column(
+    substance_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("substances.id", ondelete="CASCADE"), nullable=False
     )
-    substance_state_id = Column(
+    substance_state_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("substance_states.id", ondelete="CASCADE"), nullable=True
     )
-    engine = Column(String(16), nullable=False)
-    mode_index = Column(Integer, nullable=False)
-    glide_score = Column(Float, nullable=True)
-    vina_affinity = Column(Float, nullable=True)
-    cnn_score = Column(Float, nullable=True)
-    cnn_affinity = Column(Float, nullable=True)
-    mmgbsa_dg_bind = Column(Float, nullable=True)
-    lig_strain_energy = Column(Float, nullable=True)
-    insitu_rmsd = Column(Float, nullable=True)
-    cross_engine_rmsd = Column(Float, nullable=True)
-    consensus_score = Column(Float, nullable=True)
-    path_sdf = Column(String, nullable=False)
-    created_at = Column(
+    engine: Mapped[str] = mapped_column(String(16), nullable=False)
+    mode_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    glide_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    vina_affinity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cnn_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cnn_affinity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mmgbsa_dg_bind: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lig_strain_energy: Mapped[float | None] = mapped_column(Float, nullable=True)
+    insitu_rmsd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cross_engine_rmsd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    consensus_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    path_sdf: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
 
