@@ -34,8 +34,8 @@ def merge_sdf_files(sdf_paths: list[Path], out_sdf: Path) -> None:
                 raise FileNotFoundError(
                     f"FATAL: Prepared ligand SDF missing or empty: {p}"
                 )
-            content = p.read_text(encoding="utf-8", errors="ignore").strip()
-            if not content:
+            content = p.read_text(encoding="utf-8", errors="ignore").rstrip("\r\n")
+            if not content.strip():
                 raise ValueError(f"FATAL: Prepared ligand SDF is empty: {p}")
             if not content.endswith("$$$$"):
                 content += "\n$$$$"

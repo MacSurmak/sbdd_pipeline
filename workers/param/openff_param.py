@@ -112,7 +112,9 @@ def _extract_amber_improper_params(
         adjacency[bond.atom1_index].add(bond.atom2_index)
         adjacency[bond.atom2_index].add(bond.atom1_index)
 
-    quartet_accum: dict[tuple[int, int, int, int], tuple[float, float, int]] = {}
+    quartet_accum: dict[
+        tuple[int, int, int, int], tuple[list[float], float, int]
+    ] = {}
     for top_key, pot_key in impr_coll.key_map.items():
         quartet = list(top_key.atom_indices)
         pot = impr_coll.potentials[pot_key]
@@ -144,24 +146,27 @@ def _extract_amber_improper_params(
 
         canon_atoms = (periph[0], periph[1], cent_atom, periph[2])
         if canon_atoms not in quartet_accum:
-            quartet_accum[canon_atoms] = (k_val, phase, period)
+            quartet_accum[canon_atoms] = ([k_val], phase, period)
         else:
-            prev_k, prev_phase, prev_period = quartet_accum[canon_atoms]
+            prev_ks, prev_phase, prev_period = quartet_accum[canon_atoms]
             if abs(prev_phase - phase) > 1e-4 or prev_period != period:
                 raise ValueError(
                     f"FATAL: Inconsistent phase or periodicity across SMIRNOFF trefoil impropers for atoms {canon_atoms}!"
                 )
-            quartet_accum[canon_atoms] = (prev_k + k_val, phase, period)
+            prev_ks.append(k_val)
 
     impr_params: dict[tuple[str, str, str, str], tuple[float, float, int]] = {}
-    for (p0, p1, cent, p2), (k_sum, phase, period) in quartet_accum.items():
+    for (p0, p1, cent, p2), (k_list, phase, period) in quartet_accum.items():
+        # Convert SMIRNOFF central-1st trefoil (edge axis) to AMBER single central-3rd IMPROPER
+        # (bond axis, where out-of-plane angle is sqrt(3)x larger => 3x quadratic energy factor).
+        k_amber = sum(k_list) / float(len(k_list))
         type_key = (
             atom_types[p0],
             atom_types[p1],
             atom_types[cent],
             atom_types[p2],
         )
-        impr_params[type_key] = (k_sum, phase, period)
+        impr_params[type_key] = (k_amber, phase, period)
 
     return impr_params
 

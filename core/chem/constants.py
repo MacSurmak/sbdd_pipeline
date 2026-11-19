@@ -73,9 +73,50 @@ TWO_LETTER_ORGANIC_ELEMENTS: Final[frozenset[str]] = frozenset(
     {"Cl", "Br", "Si", "Se"}
 )
 
-# Two-letter halogens, metalloids, and biologically relevant metal ions in PDB atom names.
+# Two-letter IUPAC element symbols recognized in PDB element records and ions.
 TWO_LETTER_PDB_ELEMENTS: Final[frozenset[str]] = frozenset(
-    {"Cl", "Br", "Si", "Se", "Fe", "Mg", "Zn", "Ca", "Na", "Mn", "Cu", "Co"}
+    {
+        "Cl",
+        "Br",
+        "Si",
+        "Se",
+        "Fe",
+        "Mg",
+        "Zn",
+        "Ca",
+        "Na",
+        "Mn",
+        "Cu",
+        "Co",
+        "Li",
+        "Be",
+        "Al",
+        "Ni",
+        "Cd",
+        "Pt",
+        "Au",
+        "Hg",
+        "As",
+        "Ti",
+        "Cr",
+        "Mo",
+        "Ru",
+        "Rh",
+        "Pd",
+        "Ag",
+        "Sn",
+        "Sb",
+        "Te",
+        "Ba",
+        "Cs",
+        "Rb",
+        "Sr",
+        "Ga",
+        "Ge",
+        "In",
+        "Pb",
+        "Bi",
+    }
 )
 
 # Reserved AMBER ff19SB / Lipid21 / ion / water atom types that small-molecule
@@ -170,21 +211,46 @@ NM_TO_ANGSTROM: Final[float] = 10.0
 SIGMA_TO_RMIN_FACTOR: Final[float] = 2.0 ** (1.0 / 6.0)
 SIGMA_TO_RMIN_HALF_FACTOR: Final[float] = (2.0 ** (1.0 / 6.0)) / 2.0
 
-# Upper mass bounds (Da) to IUPAC atomic numbers (Z) for pre-HMR topology perception.
+# Upper mass bounds (Da) to IUPAC atomic numbers (Z) for pre-HMR fallback perception.
 MASS_TO_ATOMIC_NUMBER: Final[tuple[tuple[float, int], ...]] = (
     (0.5, 0),
-    (2.501, 1),
+    (3.5, 1),
+    (5.5, 2),
+    (8.0, 3),
+    (9.9, 4),
+    (11.4, 5),
     (13.0, 6),
     (15.0, 7),
     (17.5, 8),
-    (20.0, 9),
-    (23.5, 11),
-    (25.5, 12),
+    (21.0, 9),
+    (23.6, 11),
+    (25.6, 12),
+    (27.5, 13),
+    (29.5, 14),
     (31.5, 15),
-    (33.5, 16),
-    (37.0, 17),
-    (41.0, 19),
-    (85.0, 35),
+    (33.8, 16),
+    (37.3, 17),
+    (39.6, 19),
+    (42.5, 20),
+    (55.4, 25),
+    (57.3, 26),
+    (58.8, 28),
+    (61.0, 27),
+    (64.5, 29),
+    (70.0, 30),
+    (77.0, 33),
+    (79.4, 34),
+    (83.0, 35),
+    (86.5, 37),
+    (92.0, 38),
+    (98.0, 42),
+    (118.0, 48),
+    (130.0, 53),
+    (135.0, 55),
+    (145.0, 56),
+    (196.0, 78),
+    (199.0, 79),
+    (204.0, 80),
 )
 
 
@@ -224,12 +290,19 @@ def deduce_atom_element(
 
 def format_pdb_resname(res_name: str) -> str:
     """
-    Normalizes a residue name into an uppercase 3-to-4 character token padded to at least
-    3 characters for strict AMBER tLEaP and PDB v3.3 compliance.
+    Strictly validates and normalizes a PDB v3.3 / AMBER tLEaP residue name
+    (1-3 uppercase alphanumeric ASCII characters for columns 18-20) with zero
+    silent truncation or character stripping.
     """
-    clean = res_name.strip().upper()[:4]
+    clean = res_name.strip().upper()
     if not clean:
         raise ValueError("FATAL: Residue name cannot be empty!")
-    if len(clean) < 3:
-        return f"{clean:<3s}"
+    if len(clean) > 3:
+        raise ValueError(
+            f"FATAL: Residue name '{res_name}' exceeds PDB v3.3 / AMBER tLEaP 3-character limit (columns 18-20)!"
+        )
+    if not (clean.isascii() and clean.isalnum()):
+        raise ValueError(
+            f"FATAL: Residue name '{res_name}' must contain only ASCII alphanumeric characters for PDB/tLEaP!"
+        )
     return clean

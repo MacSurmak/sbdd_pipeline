@@ -477,9 +477,11 @@ def compute_pairwise_symmetry_rmsd_matrix(
     n_heavy = q_a_ref.GetNumAtoms()
     if n_heavy == 0:
         return ([0.0] * len(mols_a), [0.0] * len(mols_b))
-    if q_b_ref.GetNumAtoms() != n_heavy:
+    if q_b_ref.GetNumAtoms() != n_heavy or q_b_ref.GetNumBonds() != q_a_ref.GetNumBonds():
         raise ValueError(
-            f"FATAL: Heavy atom count mismatch in cross-engine RMSD: set A={n_heavy}, set B={q_b_ref.GetNumAtoms()}!"
+            f"FATAL: Heavy-atom graph mismatch in cross-engine RMSD: "
+            f"set A=({n_heavy} atoms, {q_a_ref.GetNumBonds()} bonds), "
+            f"set B=({q_b_ref.GetNumAtoms()} atoms, {q_b_ref.GetNumBonds()} bonds)!"
         )
 
     matches = q_b_ref.GetSubstructMatches(q_a_ref, uniquify=False, maxMatches=100000)
@@ -502,9 +504,10 @@ def compute_pairwise_symmetry_rmsd_matrix(
         coords_arr = np.empty((len(mol_list), n_heavy, 3), dtype=np.float64)
         for m_i, m in enumerate(mol_list):
             q_cur = _build_untyped_heavy_graph(m)
-            if q_cur.GetNumAtoms() != n_heavy:
+            if q_cur.GetNumAtoms() != n_heavy or q_cur.GetNumBonds() != q_ref.GetNumBonds():
                 raise ValueError(
-                    f"FATAL: Pose #{m_i + 1} has {q_cur.GetNumAtoms()} heavy atoms, expected {n_heavy}!"
+                    f"FATAL: Pose #{m_i + 1} has ({q_cur.GetNumAtoms()} atoms, {q_cur.GetNumBonds()} bonds), "
+                    f"expected ({n_heavy} atoms, {q_ref.GetNumBonds()} bonds)!"
                 )
             cur_nums = [a.GetAtomicNum() for a in q_cur.GetAtoms()]
             cur_edges = {

@@ -56,7 +56,7 @@ def _append_small_molecule(
         )
         serial = (len(out_lines) + 1) % 100000
         new_line = (
-            f"HETATM{serial:5d} {formatted_atom:4s} {res_code:<4s}"
+            f"HETATM{serial:5d} {formatted_atom:4s} {res_code:>3s} "
             f"{chain_id}{next_res_seq:4d}    {pos.x:8.3f}{pos.y:8.3f}{pos.z:8.3f}  1.00  0.00          {elem:>2s}"
         )
         out_lines.append(new_line)
@@ -80,7 +80,7 @@ def _append_small_molecule(
                 atom_name = line[12:16]
                 coords_and_rest = line[26:] if len(line) >= 26 else ""
                 serial = (len(out_lines) + 1) % 100000
-                new_line = f"HETATM{serial:5d} {atom_name:<4s} {res_code:<4s}{chain_id}{next_res_seq:4d}{coords_and_rest}"
+                new_line = f"HETATM{serial:5d} {atom_name:<4s} {res_code:>3s} {chain_id}{next_res_seq:4d}{coords_and_rest}"
                 out_lines.append(new_line)
 
     out_lines.append("TER")
@@ -167,11 +167,11 @@ def main() -> None:
 
     skip_resnames: set[str] = set()
     if args.lig_resname:
-        skip_resnames.add(args.lig_resname.strip().upper())
+        skip_resnames.add(format_pdb_resname(args.lig_resname))
     for r in args.ion_resnames:
-        skip_resnames.add(r.strip().upper())
+        skip_resnames.add(format_pdb_resname(r))
     for r in args.cofactor_resnames:
-        skip_resnames.add(r.strip().upper())
+        skip_resnames.add(format_pdb_resname(r))
 
     for line in rec_lines:
         if line.startswith(("ATOM", "HETATM")):

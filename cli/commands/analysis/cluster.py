@@ -229,27 +229,35 @@ def run_extract_medoids(
             for tc in selected_clusters
         ]
 
+        template_sdfs: list[str] = []
         lig_spec = None
         if parent_pose:
+            lig_tmpl = str(Path(str(parent_pose.substance_state.path_sdf)).resolve())
+            lig_tmpl_idx = len(template_sdfs)
+            template_sdfs.append(lig_tmpl)
             lig_spec = {
                 "res_name": parent_pose.res_name,
                 "inchikey": parent_pose.substance.inchikey,
-                "template_sdf": str(
-                    Path(str(parent_pose.substance_state.path_sdf)).resolve()
-                ),
+                "template_sdf": lig_tmpl,
+                "template_idx": lig_tmpl_idx,
                 "state_id": parent_pose.substance_state_id,
             }
 
-        cofactors_spec = [
-            {
-                "res_name": c.res_name,
-                "inchikey": c.substance.inchikey,
-                "template_sdf": str(Path(str(c.substance_state.path_sdf)).resolve()),
-                "state_id": c.substance_state_id,
-                "is_ion": (c.substance.substance_type == "ion"),
-            }
-            for c in sys_obj.cofactors
-        ]
+        cofactors_spec = []
+        for c in sys_obj.cofactors:
+            c_tmpl = str(Path(str(c.substance_state.path_sdf)).resolve())
+            c_tmpl_idx = len(template_sdfs)
+            template_sdfs.append(c_tmpl)
+            cofactors_spec.append(
+                {
+                    "res_name": c.res_name,
+                    "inchikey": c.substance.inchikey,
+                    "template_sdf": c_tmpl,
+                    "template_idx": c_tmpl_idx,
+                    "state_id": c.substance_state_id,
+                    "is_ion": (c.substance.substance_type == "ion"),
+                }
+            )
 
         task_id = f"{sys_obj.name}_{c_run.name}"
         task_payload = {
@@ -264,6 +272,7 @@ def run_extract_medoids(
             "dim_reduction": str(c_run.dim_reduction),
             "ref_pdb": str(ref_pdb_path),
             "clean_xtcs": clean_xtcs,
+            "template_sdfs": template_sdfs,
             "replicate_names": rep_names,
             "clusters": clusters_spec,
             "ligand": lig_spec,

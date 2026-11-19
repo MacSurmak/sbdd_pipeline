@@ -45,14 +45,21 @@ from openmm.unit import (
 from pdbfixer import PDBFixer
 
 
+def _is_protein_residue(res: Residue) -> bool:
+    rname = res.get_resname().strip().upper()
+    if is_aa(res) and res.get_id()[0] == " ":
+        return True
+    return rname in ("MSE", "CSE") and "CA" in res
+
+
 class ProteinOnlySelect(Select):
     def accept_residue(self, res: Residue) -> int:
-        return 1 if is_aa(res) and res.get_id()[0] == " " else 0
+        return 1 if _is_protein_residue(res) else 0
 
 
 class HetatmSelect(Select):
     def accept_residue(self, res: Residue) -> int:
-        return 1 if not (is_aa(res) and res.get_id()[0] == " ") else 0
+        return 0 if _is_protein_residue(res) else 1
 
 
 def _get_pdb_sequence(chain: Chain.Chain) -> tuple[str, list[tuple[str, int, str]]]:
@@ -60,7 +67,7 @@ def _get_pdb_sequence(chain: Chain.Chain) -> tuple[str, list[tuple[str, int, str
     seq: list[str] = []
     res_ids: list[tuple[str, int, str]] = []
     for res in chain:
-        if is_aa(res) and "CA" in res:
+        if _is_protein_residue(res) and "CA" in res:
             resname = res.get_resname().strip().upper()
             if resname in protein_letters_3to1:
                 seq.append(protein_letters_3to1[resname])
@@ -74,6 +81,46 @@ def _get_pdb_sequence(chain: Chain.Chain) -> tuple[str, list[tuple[str, int, str
     return "".join(seq), res_ids
 
 
+def _resolve_chain_fasta(fasta_seq: str, target_chain_id: str) -> str:
+    """Resolves the exact single-chain reference sequence from single- or multi-FASTA."""
+    records: dict[str, str] = {}
+    curr_id: str | None = None
+    curr_lines: list[str] = []
+    has_headers = False
+
+    for raw_line in fasta_seq.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            has_headers = True
+            if curr_id is not None and curr_lines:
+                records[curr_id] = "".join(curr_lines).upper()
+            curr_id = line[1:].split()[0].strip()
+            curr_lines = []
+        else:
+            curr_lines.append(line)
+    if curr_id is not None and curr_lines:
+        records[curr_id] = "".join(curr_lines).upper()
+
+    if not has_headers:
+        clean_raw = "".join(
+            line.strip().upper() for line in fasta_seq.splitlines() if line.strip()
+        )
+        if not clean_raw:
+            raise ValueError("FATAL: Empty FASTA sequence provided to loop healing!")
+        return clean_raw
+
+    if len(records) == 1:
+        return next(iter(records.values()))
+    if target_chain_id in records:
+        return records[target_chain_id]
+    raise KeyError(
+        f"FATAL: Multi-FASTA has no matching record for target chain '{target_chain_id}'! "
+        f"Available headers: {sorted(records.keys())}"
+    )
+
+
 def detect_gaps_and_clamp(
     fasta_seq: str,
     crystal_path: Path,
@@ -81,7 +128,7 @@ def detect_gaps_and_clamp(
     out_protein: Path,
     out_hetatm: Path,
     out_clamped_fasta: Path,
-) -> None:
+) -> str:
     cryst_str = str(crystal_path).lower()
     parser_struct = (
         MMCIFParser(QUIET=True)
@@ -110,11 +157,7 @@ def detect_gaps_and_clamp(
     io.set_structure(st[0])
     io.save(str(out_hetatm), HetatmSelect())
 
-    clean_fasta = "".join(
-        line.strip().upper()
-        for line in fasta_seq.splitlines()
-        if not line.startswith(">")
-    )
+    clean_fasta = _resolve_chain_fasta(fasta_seq, str(best_chain.id))
     pdb_seq, pdb_res_ids = _get_pdb_sequence(best_chain)
 
     aligner = Align.PairwiseAligner()
@@ -139,6 +182,7 @@ def detect_gaps_and_clamp(
             raw_pairs.append(
                 {
                     "fasta_resSeq": int(f_idx),
+                    "crystal_hetflag": str(pid[0]),
                     "crystal_seq": int(pid[1]),
                     "crystal_icode": str(pid[2]),
                 }
@@ -177,6 +221,7 @@ def detect_gaps_and_clamp(
     clamped_superposition_pairs = [
         {
             "af2_resSeq": int(p["fasta_resSeq"]) - clamped_offset,
+            "crystal_hetflag": str(p["crystal_hetflag"]),
             "crystal_seq": int(p["crystal_seq"]),
             "crystal_icode": str(p["crystal_icode"]),
         }
@@ -185,7 +230,7 @@ def detect_gaps_and_clamp(
 
     output_data = {
         "fasta_length": len(clamped_seq),
-        "chain_id": best_chain.id,
+        "chain_id": str(best_chain.id),
         "first_resolved": first_resolved,
         "last_resolved": last_resolved,
         "internal_gaps": internal_gaps,
@@ -198,8 +243,12 @@ def detect_gaps_and_clamp(
     with open(out_clamped_fasta, "w", encoding="utf-8") as f:
         f.write(f">clamped\n{clamped_seq}\n")
 
+    return str(best_chain.id)
 
-def prep_colabfold_template(protein_pdb: Path, fasta_path: Path) -> None:
+
+def prep_colabfold_template(
+    protein_pdb: Path, fasta_path: Path, target_chain_id: str
+) -> None:
     os.makedirs("custom_templates", exist_ok=True)
     with open(fasta_path, "r", encoding="utf-8") as f:
         lines = [line.strip() for line in f if not line.startswith(">")]
@@ -210,18 +259,43 @@ def prep_colabfold_template(protein_pdb: Path, fasta_path: Path) -> None:
 
     p = PDBParser(QUIET=True)
     st = p.get_structure("tmpl", str(protein_pdb))
-    for model in st:
-        for chain in model:
-            chain.id = "A"
-            break
-        break
+    if target_chain_id not in st[0]:
+        raise KeyError(
+            f"FATAL: Target chain '{target_chain_id}' not found in {protein_pdb} for ColabFold template!"
+        )
+    tmpl_st = Structure.Structure("tmpl")
+    tmpl_model = Model.Model(0)
+    target_chain_copy = st[0][target_chain_id].copy()
+    target_chain_copy.id = "A"
+    tmpl_model.add(target_chain_copy)
+    tmpl_st.add(tmpl_model)
 
     tmpl_pdb = Path("custom_templates/tmpl.pdb")
     io = PDBIO()
-    io.set_structure(st)
+    io.set_structure(tmpl_st)
     io.save(str(tmpl_pdb))
     convert_pdb_to_mmcif(tmpl_pdb)
     tmpl_pdb.unlink()
+
+
+def _canonicalize_modified_residue(res: Residue) -> Residue:
+    """Normalizes MSE -> MET and CSE -> CYS in-place on a copied residue for Amber/OpenMM."""
+    rname = res.get_resname().strip().upper()
+    if rname == "MSE":
+        res.resname = "MET"
+        for atom in res:
+            if atom.name.strip().upper() == "SE":
+                atom.name = "SD"
+                atom.fullname = " SD "
+                atom.element = "S"
+    elif rname == "CSE":
+        res.resname = "CYS"
+        for atom in res:
+            if atom.name.strip().upper() == "SE":
+                atom.name = "SG"
+                atom.fullname = " SG "
+                atom.element = "S"
+    return res
 
 
 def graft_loops_onto_crystal(
@@ -234,18 +308,31 @@ def graft_loops_onto_crystal(
     crystal_st = parser_pdb.get_structure("crystal", str(crystal_pdb))
     af2_st = parser_pdb.get_structure("af2", str(af2_model_pdb))
 
-    c_chain = list(crystal_st.get_chains())[0]
+    target_chain_id = str(mapping["chain_id"])
+    if target_chain_id not in crystal_st[0]:
+        raise KeyError(
+            f"FATAL: Target chain '{target_chain_id}' missing in {crystal_pdb}!"
+        )
+    c_chain = crystal_st[0][target_chain_id]
     a_chain = list(af2_st.get_chains())[0]
 
     af2_to_cryst = {
-        int(p["af2_resSeq"]): (" ", int(p["crystal_seq"]), str(p["crystal_icode"]))
+        int(p["af2_resSeq"]): (
+            str(p["crystal_hetflag"]) if "crystal_hetflag" in p else " ",
+            int(p["crystal_seq"]),
+            str(p["crystal_icode"]),
+        )
         for p in mapping["superposition_pairs"]
     }
 
     c_atoms_global = []
     a_atoms_global = []
     for pair in mapping["superposition_pairs"]:
-        c_res_id = (" ", int(pair["crystal_seq"]), str(pair["crystal_icode"]))
+        c_res_id = (
+            str(pair["crystal_hetflag"]) if "crystal_hetflag" in pair else " ",
+            int(pair["crystal_seq"]),
+            str(pair["crystal_icode"]),
+        )
         a_res_id = (" ", int(pair["af2_resSeq"]), " ")
         if c_res_id in c_chain and a_res_id in a_chain:
             if "CA" in c_chain[c_res_id] and "CA" in a_chain[a_res_id]:
@@ -325,13 +412,19 @@ def graft_loops_onto_crystal(
         elif i in af2_to_cryst:
             c_res_id = af2_to_cryst[i]
             if c_res_id in c_chain:
-                res = c_chain[c_res_id].copy()
+                res = _canonicalize_modified_residue(c_chain[c_res_id].copy())
                 res.id = (" ", i, " ")
                 hybrid_chain.add(res)
 
     for other_chain in crystal_st[0]:
-        if other_chain.id != c_chain.id:
-            hybrid_model.add(other_chain.copy())
+        if other_chain.id != target_chain_id:
+            chain_copy = Chain.Chain(other_chain.id)
+            for orig_res in other_chain:
+                res_copy = _canonicalize_modified_residue(orig_res.copy())
+                if orig_res.get_resname().strip().upper() in ("MSE", "CSE"):
+                    res_copy.id = (" ", orig_res.get_id()[1], orig_res.get_id()[2])
+                chain_copy.add(res_copy)
+            hybrid_model.add(chain_copy)
 
     io = PDBIO()
     io.set_structure(hybrid_st)
@@ -367,6 +460,7 @@ def heal_seams_openmm(stitched_pdb: Path, map_json: Path, out_pdb: Path) -> str:
     force.addPerParticleParameter("y0")
     force.addPerParticleParameter("z0")
 
+    target_chain_id = str(mapping["chain_id"])
     restrained = 0
     for atom in fixer.topology.atoms():
         raw_res_id = str(atom.residue.id).strip()
@@ -375,8 +469,11 @@ def heal_seams_openmm(stitched_pdb: Path, map_json: Path, out_pdb: Path) -> str:
                 f"FATAL: Non-numeric residue ID '{raw_res_id}' encountered in {stitched_pdb}!"
             )
         res_id = int(raw_res_id)
+        is_target_relax = (
+            str(atom.residue.chain.id) == target_chain_id and res_id in relax_residues
+        )
 
-        if res_id not in relax_residues and atom.element.symbol != "H":
+        if not is_target_relax and atom.element.symbol != "H":
             pos = fixer.positions[atom.index]
             force.addParticle(atom.index, (pos[0], pos[1], pos[2]))
             restrained += 1
@@ -449,7 +546,7 @@ def main() -> None:
     hetatm_pdb = Path("hetatm_only.pdb")
     clamped_fasta = Path("clamped_sequence.fasta")
 
-    detect_gaps_and_clamp(
+    target_chain_id = detect_gaps_and_clamp(
         fasta_seq=str(args.fasta_seq),
         crystal_path=Path(args.crystal).resolve(),
         out_gaps=gaps_json,
@@ -458,7 +555,11 @@ def main() -> None:
         out_clamped_fasta=clamped_fasta,
     )
 
-    prep_colabfold_template(protein_pdb=protein_pdb, fasta_path=clamped_fasta)
+    prep_colabfold_template(
+        protein_pdb=protein_pdb,
+        fasta_path=clamped_fasta,
+        target_chain_id=target_chain_id,
+    )
 
     cmd_cf = [
         "colabfold_batch",

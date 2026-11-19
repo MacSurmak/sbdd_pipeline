@@ -57,12 +57,15 @@ def _find_exact_frame_by_time(
         raise ValueError(
             f"FATAL: Trajectory for replicate '{rep_name}' contains 0 frames!"
         )
-    dt_ns = (
-        abs(float(u.trajectory[1].time - u.trajectory[0].time)) / 1000.0
-        if n_frames >= 2
-        else 0.01
-    )
-    tol_ns = max(0.005, 0.51 * dt_ns)
+    if n_frames >= 2:
+        dt_ns = abs(float(u.trajectory[1].time - u.trajectory[0].time)) / 1000.0
+        if dt_ns <= 0.0:
+            raise ValueError(
+                f"FATAL: Non-positive trajectory frame interval ({dt_ns} ns) in replicate '{rep_name}'!"
+            )
+        tol_ns = 0.51 * dt_ns
+    else:
+        tol_ns = 0.001
 
     best_idx = -1
     best_err = float("inf")
@@ -96,6 +99,12 @@ def main() -> None:
         nargs="+",
         required=True,
         help="Replicate labels matching --xtcs order",
+    )
+    parser.add_argument(
+        "--template_sdfs",
+        nargs="*",
+        default=[],
+        help="Node-local staged SubstanceState template SDFs",
     )
     parser.add_argument("--outdir", default=".", help="Local output scratch directory")
     args = parser.parse_args()
@@ -151,6 +160,18 @@ def main() -> None:
                 f"FATAL: Duplicate replicate identifier '{rep_lbl}' in medoid extraction!"
             )
         xtc_by_rep[rep_lbl] = xtc_p
+
+    staged_tmpls: list[Path] = []
+    for raw_t in args.template_sdfs:
+        for t_tok in str(raw_t).split():
+            t_c = t_tok.strip()
+            if t_c:
+                p_t = Path(t_c).resolve()
+                if not p_t.exists() or p_t.stat().st_size == 0:
+                    raise FileNotFoundError(
+                        f"FATAL: Staged template SDF missing or empty: {p_t}"
+                    )
+                staged_tmpls.append(p_t)
 
     lig_spec = spec["ligand"] if "ligand" in spec else None
     cofactors_spec = spec["cofactors"] if "cofactors" in spec else []
@@ -220,9 +241,16 @@ def main() -> None:
                     f"FATAL: Molecule '{res_clean}' not found in frame {m_frame} of {system_name}!"
                 )
 
-            tmpl_mol = read_first_sdf_mol(
-                Path(str(mol_spec["template_sdf"])), sanitize=False
-            )
+            if "template_idx" in mol_spec and staged_tmpls:
+                t_idx = int(mol_spec["template_idx"])
+                if t_idx < 0 or t_idx >= len(staged_tmpls):
+                    raise IndexError(
+                        f"FATAL: template_idx={t_idx} out of range for staged templates ({len(staged_tmpls)})!"
+                    )
+                tmpl_path = staged_tmpls[t_idx]
+            else:
+                tmpl_path = Path(str(mol_spec["template_sdf"])).resolve()
+            tmpl_mol = read_first_sdf_mol(tmpl_path, sanitize=False)
             raw_positions = mol_atoms.positions
 
             if is_ion:
@@ -237,12 +265,7 @@ def main() -> None:
                 )
             else:
                 mda_elements = [
-                    deduce_atom_element(
-                        str(a.name),
-                        str(a.element) if hasattr(a, "element") and a.element else "",
-                        True,
-                    )
-                    for a in mol_atoms
+                    deduce_atom_element(str(a.name), "", True) for a in mol_atoms
                 ]
                 restored_pose = transfer_array_to_template(
                     template_mol=tmpl_mol,

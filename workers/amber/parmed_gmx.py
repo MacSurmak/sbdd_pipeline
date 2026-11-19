@@ -29,14 +29,28 @@ from core.chem.constants import (
 
 
 def _assign_atomic_numbers(struct: pmd.Structure) -> None:
-    """Assigns canonical atomic numbers from initial pre-HMR atomic masses."""
+    """
+    Preserves canonical atomic numbers from AMBER prmtop (%FLAG ATOMIC_NUMBER)
+    and resolves any unpopulated (Z <= 0) atoms strictly via IUPAC mass bounds.
+    """
     for a in struct.atoms:
+        existing_z = int(a.atomic_number) if a.atomic_number is not None else 0
+        if existing_z > 0:
+            if a.atom_type is not None:
+                a.atom_type.atomic_number = existing_z
+            continue
         m = float(a.mass)
-        at_num = 53
+        at_num: int | None = None
         for upper_mass, candidate_z in MASS_TO_ATOMIC_NUMBER:
             if m < upper_mass:
                 at_num = candidate_z
                 break
+        if at_num is None:
+            res_lbl = a.residue.name if a.residue else "UNK"
+            raise ValueError(
+                f"FATAL: Unable to resolve atomic number for atom '{a.name}' (residue '{res_lbl}') "
+                f"with mass {m:.4f} Da!"
+            )
         a.atomic_number = at_num
         if a.atom_type is not None:
             a.atom_type.atomic_number = at_num

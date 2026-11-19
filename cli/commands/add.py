@@ -22,7 +22,7 @@ from Bio.PDB.Structure import Structure
 from rdkit import Chem
 from rich.console import Console
 from sqlalchemy.orm import Session
-from core.chem.constants import STANDARD_PROTEIN_RESIDUES
+from core.chem.constants import STANDARD_PROTEIN_RESIDUES, format_pdb_resname
 from core.chem.identity import (
     format_stereo_tag as _format_stereo_tag,
     get_microstate_identity,
@@ -429,10 +429,12 @@ def add_receptor(
 
         base_name = name if (len(struct_paths) == 1 and name) else struct_path.stem
         safe_cofactors = (
-            [c.strip().upper() for c in cofactors] if cofactors is not None else []
+            [format_pdb_resname(c) for c in cofactors] if cofactors is not None else []
         )
-        safe_ions = [i.strip().upper() for i in ions] if ions is not None else []
-        lig_code = ligand.strip().upper() if ligand else None
+        safe_ions = (
+            [format_pdb_resname(i) for i in ions] if ions is not None else []
+        )
+        lig_code = format_pdb_resname(ligand) if ligand else None
         source_type = "crystal"
 
         frames_dir = cwd / "targets" / target_name / "frames"
@@ -563,7 +565,7 @@ def add_receptor(
                         sub_dir = cwd / "substances" / parent_inchikey
                         sub_dir.mkdir(parents=True, exist_ok=True)
 
-                        base_sdf = sub_dir / f"{clean_res_name}_base.sdf"
+                        base_sdf = sub_dir / f"{clean_res_name}_{state_hash}_base.sdf"
                         if not base_sdf.exists():
                             shutil.copy2(tmp_extract_sdf, base_sdf)
 
@@ -832,11 +834,10 @@ def add_ligand(
 
             mol.SetProp("_Name", mol_title)
 
-            # Canonical physical substance storage: substances/<inchikey>/<res>_base.sdf
+            # Canonical physical substance storage: substances/<inchikey>/LIG_base.sdf
             sub_dir = cwd / "substances" / parent_inchikey
             sub_dir.mkdir(parents=True, exist_ok=True)
-            alnum_res = "".join(c for c in mol_title if c.isalnum())[:4].upper()
-            clean_res = alnum_res if alnum_res else "LIG"
+            clean_res = "LIG"
             base_sdf = sub_dir / f"{clean_res}_base.sdf"
             if not base_sdf.exists() or force:
                 with Chem.SDWriter(str(base_sdf)) as w:

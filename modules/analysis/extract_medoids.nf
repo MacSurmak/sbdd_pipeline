@@ -8,7 +8,7 @@ process EXTRACT_MEDOID_COMPLEXES {
     tag "${meta.id}"
 
     input:
-    tuple val(meta), path(ref_pdb), path(xtc_files, stageAs: 'trajs_*/*'), path(spec_json)
+    tuple val(meta), path(ref_pdb), path(xtc_files, stageAs: 'trajs_*/*'), path(template_sdfs, stageAs: 'tmpls_*/*'), path(spec_json)
 
     output:
     path("targets/**"), emit: published_frames
@@ -17,12 +17,14 @@ process EXTRACT_MEDOID_COMPLEXES {
 
     script:
     def reps_arg = meta.replicate_names instanceof List ? meta.replicate_names.join(' ') : meta.replicate_names
+    def tmpl_arg = (template_sdfs && template_sdfs.size() > 0) ? "--template_sdfs ${template_sdfs}" : ""
     """
     python3 ${projectDir}/workers/analysis/medoids_extractor.py \\
         --spec ${spec_json} \\
         --ref_pdb ${ref_pdb} \\
         --xtcs ${xtc_files} \\
         --rep_names ${reps_arg} \\
+        ${tmpl_arg} \\
         --outdir .
     """
 }

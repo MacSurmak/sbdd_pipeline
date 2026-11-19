@@ -36,6 +36,15 @@ def _read_mae_lines(mae_path: Path) -> list[str]:
     return resolved.read_text(encoding="utf-8", errors="ignore").splitlines()
 
 
+def _tokenize_mae_line(line: str) -> list[str]:
+    """Tokenizes a Maestro .mae row treating only double quotes ('\"') as delimiters (allowing apostrophes like C1')."""
+    lex = shlex.shlex(line, posix=True)
+    lex.whitespace_split = True
+    lex.quotes = '"'
+    lex.commenters = ""
+    return list(lex)
+
+
 def parse_mae_atom_coords(mae_path: Path) -> list[tuple[float, float, float]]:
     """
     Extracts 3D Cartesian coordinates (x, y, z) from all `m_atom[N] { ... }` blocks
@@ -86,7 +95,7 @@ def parse_mae_atom_coords(mae_path: Path) -> list[tuple[float, float, float]]:
             if not in_data_rows:
                 headers.append(line.split()[0])
             else:
-                tokens = shlex.split(line)
+                tokens = _tokenize_mae_line(line)
                 if len(tokens) > max(x_idx, y_idx, z_idx):
                     coords.append(
                         (

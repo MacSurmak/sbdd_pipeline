@@ -60,8 +60,9 @@ workflow ANALYZE_WF {
             ]
             def ref_pdb = file(item.ref_pdb)
             def xtcs = item.clean_xtcs.collect { file(it) }
+            def tmpl_sdfs = item.template_sdfs ? item.template_sdfs.collect { file(it) } : []
             def spec_json = file(item.spec_json)
-            [ meta, ref_pdb, xtcs, spec_json ]
+            [ meta, ref_pdb, xtcs, tmpl_sdfs, spec_json ]
         }
 
         EXTRACT_MEDOID_COMPLEXES(ch_medoids_in)
