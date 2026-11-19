@@ -309,10 +309,15 @@ def run_md_setup(
                 state = s.pose.substance_state
                 state_mol2 = state.path_mol2
                 state_frcmod = state.path_frcmod
-                if not state_mol2 or not state_frcmod or not Path(str(state_mol2)).exists():
+                if (
+                    not state_mol2
+                    or not state_frcmod
+                    or not Path(str(state_mol2)).exists()
+                    or not Path(str(state_frcmod)).exists()
+                ):
                     session.close()
                     raise FileNotFoundError(
-                        f"FATAL: SubstanceState '{state.state_hash}' missing GAFF2 topology."
+                        f"FATAL: SubstanceState '{state.state_hash}' missing topology files (mol2/frcmod)."
                     )
                 if not state.path_sdf or not Path(str(state.path_sdf)).exists():
                     session.close()
@@ -352,10 +357,15 @@ def run_md_setup(
                 state = c.substance_state
                 c_mol2 = state.path_mol2
                 c_frcmod = state.path_frcmod
-                if not c_mol2 or not c_frcmod or not Path(str(c_mol2)).exists():
+                if (
+                    not c_mol2
+                    or not c_frcmod
+                    or not Path(str(c_mol2)).exists()
+                    or not Path(str(c_frcmod)).exists()
+                ):
                     session.close()
                     raise FileNotFoundError(
-                        f"FATAL: Cofactor SubstanceState '{state.state_hash}' missing GAFF2 topology."
+                        f"FATAL: Cofactor SubstanceState '{state.state_hash}' missing topology files (mol2/frcmod)."
                     )
                 if not state.path_sdf or not Path(str(state.path_sdf)).exists():
                     session.close()
@@ -423,7 +433,7 @@ def run_md_setup(
         sys.exit(1)
 
     sys_map: dict[str, System] = {str(s.name): s for s in raw_systems}
-    registered = 0
+    registered_ids: set[str] = set()
     lines = receipt_file.read_text().strip().splitlines()
     for line in lines:
         if not line.strip():
@@ -447,11 +457,24 @@ def run_md_setup(
             raise KeyError(
                 f"FATAL: System '{sys_id}' from {receipt_file} was not in md_setup plan!"
             )
+        for p_str in (gro, top, ndx):
+            p_chk = Path(p_str).resolve()
+            if not p_chk.exists() or p_chk.stat().st_size == 0:
+                session.close()
+                raise FileNotFoundError(
+                    f"FATAL: Published MD setup deliverable missing or empty for '{sys_id}': {p_chk}"
+                )
         s = sys_map[sys_id]
         s.path_gro = gro
         s.path_top = top
         s.path_ndx = ndx
         if dry_prmtop:
+            dry_p = Path(dry_prmtop).resolve()
+            if not dry_p.exists() or dry_p.stat().st_size == 0:
+                session.close()
+                raise FileNotFoundError(
+                    f"FATAL: Published dry topology missing or empty for '{sys_id}': {dry_p}"
+                )
             s.path_dry_prmtop = dry_prmtop
 
         env = s.environment_dict
@@ -459,13 +482,15 @@ def run_md_setup(
         s.environment_dict = env
 
         s.state = "ready"
-        registered += 1
+        registered_ids.add(sys_id)
 
-    if registered != len(plan_list):
+    missing_sys_ids = sorted(set(sys_map.keys()) - registered_ids)
+    if missing_sys_ids:
         session.close()
         raise RuntimeError(
-            f"FATAL: Incomplete MD setup receipt {receipt_file}: registered {registered}/{len(plan_list)} system(s)!"
+            f"FATAL: Incomplete MD setup receipt {receipt_file}: missing system(s) {missing_sys_ids}!"
         )
+    registered = len(registered_ids)
 
     session.commit()
     session.close()

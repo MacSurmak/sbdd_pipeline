@@ -168,7 +168,12 @@ def query_trajectories(
             )
         query = query.filter(Trajectory.name.in_(traj_names))
 
-    if target_statuses:
-        query = query.filter(Trajectory.status.in_(list(target_statuses)))
+    if target_statuses is not None:
+        if isinstance(target_statuses, str):
+            raise TypeError(
+                "FATAL: target_statuses must be a sequence of status strings (e.g. ('cleaned',)), not a bare str!"
+            )
+        if target_statuses:
+            query = query.filter(Trajectory.status.in_(list(target_statuses)))
 
     return query.order_by(Trajectory.replicate, Trajectory.id).all()

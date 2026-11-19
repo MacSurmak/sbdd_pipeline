@@ -19,7 +19,7 @@ HARDWARE & SCIENTIFIC INVARIANTS ENFORCED:
 """
 
 from pathlib import Path
-from core.config.base import ConfigDict, optional_section, require_section
+from core.config.base import ConfigDict, optional_section, parse_bool, require_section
 
 
 def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDict:
@@ -48,9 +48,9 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
     if "enabled" not in gnina_cfg or gnina_cfg["enabled"] is None:
         raise ValueError("FATAL: 'gnina.enabled' boolean is required in gnina.yaml!")
 
-    g_en = bool(glide_cfg["enabled"])
-    u_en = bool(unidock_cfg["enabled"])
-    n_en = bool(gnina_cfg["enabled"])
+    g_en = parse_bool(glide_cfg["enabled"], "glide.enabled")
+    u_en = parse_bool(unidock_cfg["enabled"], "unidock.enabled")
+    n_en = parse_bool(gnina_cfg["enabled"], "gnina.enabled")
     if not (g_en or u_en):
         raise ValueError(
             "FATAL: At least one pose sampling engine (glide in glide.yaml or unidock in unidock.yaml) must be enabled!"
@@ -119,8 +119,14 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
         "glide_precision": str(glide_cfg["precision"]).strip().upper() if g_en else "SP",
         "poses_per_lig": int(str(glide_cfg["poses_per_lig"])) if g_en else 3,
         "glide_forcefield": str(glide_cfg["forcefield"]) if g_en else "OPLS4",
-        "glide_epik_penalties": bool(glide_cfg["epik_penalties"]) if g_en else True,
-        "glide_postdock": bool(glide_cfg["postdock"]) if g_en else True,
+        "glide_epik_penalties": (
+            parse_bool(glide_cfg["epik_penalties"], "glide.epik_penalties")
+            if g_en
+            else True
+        ),
+        "glide_postdock": (
+            parse_bool(glide_cfg["postdock"], "glide.postdock") if g_en else True
+        ),
         "glide_recep_vscale": float(str(glide_cfg["recep_vscale"])) if g_en else 1.0,
         "glide_lig_vscale": float(str(glide_cfg["lig_vscale"])) if g_en else 1.0,
         "glide_recep_ccut": float(str(glide_cfg["recep_ccut"])) if g_en else 0.25,
@@ -134,7 +140,9 @@ def build_screen_config_dict(config: ConfigDict, project_dir: Path) -> ConfigDic
         if u_en
         else 5.0,
         "unidock_epik_penalties": (
-            "true" if bool(unidock_cfg["epik_penalties"]) else "false"
+            "true"
+            if parse_bool(unidock_cfg["epik_penalties"], "unidock.epik_penalties")
+            else "false"
         )
         if u_en
         else "true",
@@ -230,7 +238,7 @@ def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
 
     mem_cfg = optional_section(config, "membrane")
     is_mem = (
-        bool(mem_cfg["enabled"])
+        parse_bool(mem_cfg["enabled"], "membrane.enabled")
         if ("enabled" in mem_cfg and mem_cfg["enabled"] is not None)
         else False
     )
@@ -260,8 +268,12 @@ def build_screen_args(config: ConfigDict, project_dir: Path) -> list[str]:
     unidock_cfg = require_section(config, "unidock", "unidock.yaml")
     gnina_cfg = require_section(config, "gnina", "gnina.yaml")
 
-    if bool(unidock_cfg["enabled"]):
+    if parse_bool(unidock_cfg["enabled"], "unidock.enabled"):
         u_res = require_section(unidock_cfg, "resources", "unidock.yaml")
+        if "slurm_gres" not in u_res or u_res["slurm_gres"] is None:
+            raise ValueError(
+                "FATAL: 'unidock.resources.slurm_gres' must be explicitly specified (e.g. 'gpu:1')!"
+            )
         u_cpus = int(str(u_res["cpus"]))
         u_mem = int(str(u_res["memory_gb"]))
         u_gres = str(u_res["slurm_gres"]).strip()
@@ -285,8 +297,12 @@ def build_screen_args(config: ConfigDict, project_dir: Path) -> list[str]:
             ]
         )
 
-    if bool(gnina_cfg["enabled"]):
+    if parse_bool(gnina_cfg["enabled"], "gnina.enabled"):
         g_res = require_section(gnina_cfg, "resources", "gnina.yaml")
+        if "slurm_gres" not in g_res or g_res["slurm_gres"] is None:
+            raise ValueError(
+                "FATAL: 'gnina.resources.slurm_gres' must be explicitly specified!"
+            )
         g_cpus = int(str(g_res["cpus"]))
         g_mem = int(str(g_res["memory_gb"]))
         g_gres = str(g_res["slurm_gres"]).strip()
@@ -305,7 +321,7 @@ def build_screen_args(config: ConfigDict, project_dir: Path) -> list[str]:
             ]
         )
 
-    if bool(glide_cfg["enabled"]):
+    if parse_bool(glide_cfg["enabled"], "glide.enabled"):
         gl_res = require_section(glide_cfg, "resources", "glide.yaml")
         gl_cpus = int(str(gl_res["cpus"]))
         gl_mem = int(str(gl_res["memory_gb"]))

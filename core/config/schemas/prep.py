@@ -10,7 +10,7 @@ ARCHITECTURAL ROLE:
 """
 
 from typing import Final
-from core.config.base import ConfigDict, optional_section, require_section
+from core.config.base import ConfigDict, optional_section, parse_bool, require_section
 
 VALID_PPM_MEMBRANE_CODES: Final[frozenset[str]] = frozenset(
     {
@@ -81,7 +81,11 @@ def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
         )
 
     mem_cfg = optional_section(config, "membrane")
-    is_mem = bool(mem_cfg["enabled"]) if "enabled" in mem_cfg else False
+    is_mem = (
+        parse_bool(mem_cfg["enabled"], "membrane.enabled")
+        if ("enabled" in mem_cfg and mem_cfg["enabled"] is not None)
+        else False
+    )
     mem_type = ""
     mem_topo = ""
     mem_chains = ""
@@ -122,7 +126,7 @@ def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
         "target_ph": float(str(prep_cfg["target_ph"])),
         "ph_tolerance": float(str(prep_cfg["ph_tolerance"])),
         "minimize_rmsd": float(str(prep_cfg["minimize_rmsd"])),
-        "cap_termini": bool(prep_cfg["cap_termini"]),
+        "cap_termini": parse_bool(prep_cfg["cap_termini"], "preparation.cap_termini"),
         "membrane": is_mem,
         "membrane_type": mem_type,
         "membrane_topo": mem_topo,

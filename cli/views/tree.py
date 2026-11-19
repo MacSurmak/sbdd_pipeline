@@ -111,10 +111,12 @@ def print_tree(
             return
 
         sub_root = Tree(
-            f"[bold blue]Substance Lineage Inspection: {sub_obj.name}[/bold blue] [dim]({sub_obj.inchikey})[/dim]"
+            f"[bold blue]Substance Lineage Inspection: {escape(sub_obj.name)}[/bold blue] [dim]({sub_obj.inchikey})[/dim]"
         )
         batch_prov = sub_obj.batch_id if sub_obj.batch_id else "none"
-        sub_root.add(f"Batch Provenance: [bold cyan]{batch_prov}[/bold cyan]")
+        sub_root.add(
+            f"Batch Provenance: [bold cyan]{escape(batch_prov)}[/bold cyan]"
+        )
         _render_detailed_substance_node(sub_root, sub_obj, session)
 
         d_poses = (
@@ -204,7 +206,7 @@ def print_tree(
                         if s.pose
                         else " [dim](Apo)[/dim]"
                     )
-                    cofs = [c.substance.name for c in s.cofactors if c.substance]
+                    cofs = [escape(c.substance.name) for c in s.cofactors if c.substance]
                     cofs_label = (
                         f" [yellow]+[{','.join(cofs)}][/yellow]" if cofs else ""
                     )
@@ -335,7 +337,9 @@ def print_tree(
             func.sum(case((Substance.state == "ready", 1), else_=0)).label("ready_cnt"),
             func.sum(case((Substance.state == "raw", 1), else_=0)).label("raw_cnt"),
         )
-        .filter(Substance.batch_id != "crystal_extract")
+        .filter(
+            (Substance.batch_id != "crystal_extract") | (Substance.batch_id.is_(None))
+        )
         .group_by(Substance.batch_id)
     )
     if batch_filter:
@@ -398,7 +402,7 @@ def print_tree(
                     _render_detailed_substance_node(batch_node, sub, session)
             else:
                 batch_node.add(
-                    f"[dim]Run 'sbdd tree --batch {b_tag}' to inspect all {total_cnt} substances or 'sbdd tree --substance <name>' for a specific molecule.[/dim]"
+                    f"[dim]Run 'sbdd tree --batch {escape(b_tag)}' to inspect all {total_cnt} substances or 'sbdd tree --substance <name>' for a specific molecule.[/dim]"
                 )
 
     session.close()

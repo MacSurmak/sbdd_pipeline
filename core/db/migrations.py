@@ -28,7 +28,7 @@ from core.db.models import (
     TrajectoryCluster,
 )
 
-SCHEMA_VERSION: Final[int] = 2
+SCHEMA_VERSION: Final[int] = 3
 
 
 def _backfill_substance_state_metadata(conn: Connection) -> None:
@@ -121,6 +121,11 @@ def migrate_schema(engine: Engine) -> None:
         cursor_st = conn.exec_driver_sql("PRAGMA table_info(substance_states)")
         existing_st_cols = {row[1] for row in cursor_st.fetchall()}
         if existing_st_cols:
+            for col_name in ("path_sdf", "path_mol2", "path_frcmod"):
+                if col_name not in existing_st_cols:
+                    conn.exec_driver_sql(
+                        f"ALTER TABLE substance_states ADD COLUMN {col_name} VARCHAR"
+                    )
             if "forcefield" not in existing_st_cols:
                 conn.exec_driver_sql(
                     "ALTER TABLE substance_states ADD COLUMN forcefield VARCHAR(32)"
@@ -129,28 +134,7 @@ def migrate_schema(engine: Engine) -> None:
                 conn.exec_driver_sql(
                     "ALTER TABLE substance_states ADD COLUMN charge_method VARCHAR(32)"
                 )
-            if "path_frcmod" in existing_st_cols:
-                _backfill_substance_state_metadata(conn)
-            idx_rows = conn.exec_driver_sql(
-                "PRAGMA index_list(substance_states)"
-            ).fetchall()
-            has_unique_idx = False
-            for idx_row in idx_rows:
-                if int(idx_row[2]) == 1:
-                    idx_cols = [
-                        str(c[2])
-                        for c in conn.exec_driver_sql(
-                            f"PRAGMA index_info('{idx_row[1]}')"
-                        ).fetchall()
-                    ]
-                    if idx_cols == ["substance_id", "state_hash"]:
-                        has_unique_idx = True
-                        break
-            if not has_unique_idx:
-                conn.exec_driver_sql(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_substance_state_hash "
-                    "ON substance_states(substance_id, state_hash)"
-                )
+            _backfill_substance_state_metadata(conn)
 
     Base.metadata.create_all(
         engine,
@@ -180,8 +164,10 @@ def migrate_schema(engine: Engine) -> None:
             isolation_level="AUTOCOMMIT"
         ) as raw_conn:
             raw_conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            in_tx = False
             try:
                 raw_conn.exec_driver_sql("BEGIN IMMEDIATE")
+                in_tx = True
                 raw_conn.exec_driver_sql(
                     "ALTER TABLE docked_poses RENAME TO _docked_poses_legacy"
                 )
@@ -193,8 +179,10 @@ def migrate_schema(engine: Engine) -> None:
                     )
                 raw_conn.exec_driver_sql("DROP TABLE _docked_poses_legacy")
                 raw_conn.exec_driver_sql("COMMIT")
+                in_tx = False
             except SQLAlchemyError:
-                raw_conn.exec_driver_sql("ROLLBACK")
+                if in_tx:
+                    raw_conn.exec_driver_sql("ROLLBACK")
                 raise
             finally:
                 raw_conn.exec_driver_sql("PRAGMA foreign_keys=ON")
@@ -239,4 +227,26 @@ def migrate_schema(engine: Engine) -> None:
                 "DELETE FROM substance_states WHERE state = 'raw' AND id NOT IN ("
                 "SELECT substance_state_id FROM poses WHERE substance_state_id IS NOT NULL)"
             )
+        cursor_st_post = conn.exec_driver_sql("PRAGMA table_info(substance_states)")
+        if cursor_st_post.fetchall():
+            idx_rows = conn.exec_driver_sql(
+                "PRAGMA index_list(substance_states)"
+            ).fetchall()
+            has_unique_idx = False
+            for idx_row in idx_rows:
+                if int(idx_row[2]) == 1:
+                    idx_cols = [
+                        str(c[2])
+                        for c in conn.exec_driver_sql(
+                            f"PRAGMA index_info('{idx_row[1]}')"
+                        ).fetchall()
+                    ]
+                    if idx_cols == ["substance_id", "state_hash"]:
+                        has_unique_idx = True
+                        break
+            if not has_unique_idx:
+                conn.exec_driver_sql(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_substance_state_hash "
+                    "ON substance_states(substance_id, state_hash)"
+                )
         conn.exec_driver_sql(f"PRAGMA user_version = {SCHEMA_VERSION}")

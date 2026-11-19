@@ -193,11 +193,8 @@ def render_screening_tables(
         if t_str not in best_by_title:
             best_by_title[t_str] = r
         else:
-            prev_u = (
-                float(best_by_title[t_str]["ult_score"])
-                if best_by_title[t_str]["ult_score"] is not None
-                else -1.0
-            )
+            prev_raw = best_by_title[t_str]["ult_score"]
+            prev_u = float(prev_raw) if prev_raw is not None else -1.0
             if u_val > prev_u:
                 best_by_title[t_str] = r
 
@@ -633,7 +630,7 @@ def render_stratification_table(
     sys_name: str,
     clustering_name: str,
     boltz_total: float,
-    clusters_list: list[dict[str, int | float]],
+    clusters_list: list[dict[str, int | float | str | None]],
     out_plot: Path,
     out_ts: Path,
 ) -> None:
@@ -650,13 +647,19 @@ def render_stratification_table(
     table.add_column("Std Dev (kcal/mol)", justify="right")
 
     for c_info in clusters_list:
+        if c_info["delta_g_mean"] is None:
+            dg_cell = "[dim]transient (excluded)[/dim]"
+            std_cell = "-"
+        else:
+            dg_cell = f"{float(str(c_info['delta_g_mean'])):.2f} +- {float(str(c_info['delta_g_sem'])):.2f}"
+            std_cell = f"{float(str(c_info['delta_g_std'])):.2f}"
         table.add_row(
-            f"Basin #{int(c_info['cluster_id'])}",
-            str(int(c_info["plateau_samples"])),
-            str(int(c_info["total_samples"])),
-            f"{float(c_info['population_fraction']) * 100.0:.1f}%",
-            f"{float(c_info['delta_g_mean']):.2f} +- {float(c_info['delta_g_sem']):.2f}",
-            f"{float(c_info['delta_g_std']):.2f}",
+            f"Basin #{int(str(c_info['cluster_id']))}",
+            str(int(str(c_info["plateau_samples"]))),
+            str(int(str(c_info["total_samples"]))),
+            f"{float(str(c_info['population_fraction'])) * 100.0:.1f}%",
+            dg_cell,
+            std_cell,
         )
 
     console.print(table)

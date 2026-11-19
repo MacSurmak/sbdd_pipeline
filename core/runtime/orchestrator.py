@@ -84,14 +84,11 @@ def _coerce_param_scalar(raw_val: str) -> str | int | float | bool:
         return True
     if s.lower() == "false":
         return False
-    if s.lstrip("-").isdigit():
+    unsigned = s[1:] if s.startswith("-") else s
+    if unsigned.isdigit():
         return int(s)
-    parts = s.lstrip("-").split(".")
-    if (
-        len(parts) == 2
-        and parts[0].isdigit()
-        and parts[1].isdigit()
-    ):
+    parts = unsigned.split(".")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
         return float(s)
     return s
 
@@ -169,12 +166,13 @@ def _resolve_entrypoint_session_id(
         return None
     plan_pat = re.compile(rf"(?:^|[/\\\s]){re.escape(plan_name)}(?:\s|$)")
     entry_pat = re.compile(rf"(?:^|\s)--entry\s+{re.escape(entrypoint)}(?:\s|$)")
+    use_legacy_entry = not plan_name.endswith(".nf_params.json")
     lines = history_file.read_text(encoding="utf-8", errors="ignore").splitlines()
     for line in reversed(lines):
         parts = line.split("\t")
         if len(parts) >= 7 and (
             plan_pat.search(parts[6]) is not None
-            or entry_pat.search(parts[6]) is not None
+            or (use_legacy_entry and entry_pat.search(parts[6]) is not None)
         ):
             session_id = parts[5].strip()
             if (

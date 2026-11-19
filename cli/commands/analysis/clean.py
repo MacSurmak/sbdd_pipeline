@@ -3,9 +3,8 @@
 MODULE: cli.commands.analysis.clean
 =========================================================================================
 ARCHITECTURAL ROLE:
-  CLI handlers for trajectory PBC repair & solvent stripping (`sbdd traj-clean`),
-  trajectory quality-control status flagging (`sbdd traj-flag`), and standalone
-  trajectory analysis (`sbdd md-analyze`).
+  CLI handlers for trajectory PBC repair & solvent stripping (`sbdd traj-clean`)
+  and trajectory quality-control status flagging (`sbdd traj-flag`).
 =========================================================================================
 """
 

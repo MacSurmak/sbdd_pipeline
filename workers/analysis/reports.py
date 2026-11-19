@@ -83,6 +83,10 @@ def main() -> None:
     umap_2d = np.load(Path(args.umap).resolve())
     proj = np.load(Path(args.projections).resolve())
     labels = np.load(Path(args.labels).resolve())
+    if proj.ndim != 2 or proj.shape[1] < 2:
+        raise ValueError(
+            f"FATAL: Projection matrix in {args.projections} must have at least 2 components, got shape {proj.shape}!"
+        )
 
     with open(Path(args.medoids_json).resolve(), "r", encoding="utf-8") as f:
         medoids = json.load(f)

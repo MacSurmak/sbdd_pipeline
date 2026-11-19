@@ -18,6 +18,7 @@ from pathlib import Path
 from core.config.base import (
     SLURM_GRES_CONF_PATH,
     ConfigDict,
+    parse_bool,
     require_section,
     resolve_cluster_gpu_shards,
 )
@@ -145,7 +146,7 @@ def build_md_setup_config_dict(config: ConfigDict) -> ConfigDict:
     declash = require_section(md_cfg, "declash", "md.yaml")
     prod_cfg = require_section(md_cfg, "production", "md.yaml")
 
-    is_mem = bool(mem_cfg["enabled"])
+    is_mem = parse_bool(mem_cfg["enabled"], "membrane.enabled")
     rf_list = (
         [str(x) for x in sys_build["restraint_forces"]]
         if isinstance(sys_build["restraint_forces"], list)
@@ -166,7 +167,7 @@ def build_md_setup_config_dict(config: ConfigDict) -> ConfigDict:
         "box_padding": float(str(sys_build["box_padding"])),
         "ss_cutoff": float(str(sys_build["ss_cutoff"])),
         "salt_conc": float(str(sys_build["salt_conc"])),
-        "hmr": bool(sys_build["hmr"]),
+        "hmr": parse_bool(sys_build["hmr"], "md_simulation.system_build.hmr"),
         "hmr_mass": float(str(sys_build["hmr_mass"])),
         "membrane": is_mem,
         "upper_lipids": "",
@@ -237,7 +238,8 @@ def build_md_setup_args(config: ConfigDict) -> list[str]:
         raise ValueError(
             "FATAL: 'md_simulation.system_build.hmr_mass' must be > 1.008 Da!"
         )
-    args.extend(["--hmr", "true" if bool(sys_build["hmr"]) else "false"])
+    hmr_en = parse_bool(sys_build["hmr"], "md_simulation.system_build.hmr")
+    args.extend(["--hmr", "true" if hmr_en else "false"])
 
     mem_cfg = require_section(config, "membrane", "membrane.yaml")
     if "enabled" not in mem_cfg or mem_cfg["enabled"] is None:
@@ -245,7 +247,7 @@ def build_md_setup_args(config: ConfigDict) -> list[str]:
             "FATAL: 'membrane' section with explicit 'enabled' boolean is required in membrane.yaml!"
         )
 
-    if bool(mem_cfg["enabled"]):
+    if parse_bool(mem_cfg["enabled"], "membrane.enabled"):
         args.extend(["--membrane", "true"])
         lipids = require_section(mem_cfg, "lipids", "membrane.yaml")
         upper = require_section(lipids, "upper_leaflet", "membrane.yaml")
@@ -444,7 +446,9 @@ def build_dynamics_args(config: ConfigDict, project_dir: Path) -> list[str]:
     if float(str(prod_cfg["tau_t"])) <= 0.0:
         raise ValueError("FATAL: 'md_simulation.production.tau_t' must be positive!")
 
-    if float(str(prod_cfg["dt_ps"])) > 0.0025 and not bool(sys_build["hmr"]):
+    if float(str(prod_cfg["dt_ps"])) > 0.0025 and not parse_bool(
+        sys_build["hmr"], "md_simulation.system_build.hmr"
+    ):
         raise ValueError(
             "FATAL: Timestep dt_ps > 0.0025 ps requires 'md_simulation.system_build.hmr: true' in md.yaml!"
         )

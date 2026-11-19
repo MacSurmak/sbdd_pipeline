@@ -189,7 +189,17 @@ def run_mmpbsa(
         f"[bold cyan]Running standalone MM-PBSA on {len(plan_items)} clean trajectory(ies)...[/bold cyan]"
     )
 
+    val_mmpbsa_cfg = validate_mmpbsa_config(configs)
     nf_args = build_nextflow_args(configs, cwd, entrypoint="md-analyze")
+    if "--mmpbsa_cpus" not in nf_args:
+        nf_args.extend(
+            [
+                "--mmpbsa_cpus",
+                str(val_mmpbsa_cfg["cpus"]),
+                "--mmpbsa_mem_gb",
+                str(val_mmpbsa_cfg["memory_gb"]),
+            ]
+        )
     nf_args.extend(["--mmpbsa_plan", str(plan_file.resolve())])
     if urgent:
         nf_args.extend(["--queue", "urgent"])
@@ -236,7 +246,6 @@ def run_mmpbsa(
 
     unique_sys_names = sorted(list(set(str(item["rec_id"]) for item in plan_items)))
     registered_runs = 0
-    val_mmpbsa_cfg = validate_mmpbsa_config(configs)
     eff_temp = float(str(val_mmpbsa_cfg["temperature"]))
     eff_salt = float(str(val_mmpbsa_cfg["salt_conc"]))
     val_sampling = validate_analysis_sampling_config(configs)
@@ -479,6 +488,7 @@ def run_stratify(
             time_map_path=time_map_p,
             manifest_records=rep_manifest_data,
             temp_k=effective_temp,
+            plateau_enabled=bool(plateau_cfg["enabled"]),
             paradigm=str(plateau_cfg["paradigm"]),
             smoothing_tau_ns=float(str(plateau_cfg["smoothing_tau_ns"])),
             significance_z_crit=float(str(plateau_cfg["significance_z_crit"])),
@@ -493,7 +503,7 @@ def run_stratify(
         )
 
         boltz_total = float(str(strat_data["boltzmann_total_delta_g"]))
-        setattr(m_run, "delta_g_boltzmann_total", boltz_total)
+        m_run.delta_g_boltzmann_total = boltz_total
 
         clusters_list = (
             strat_data["clusters"]
@@ -504,15 +514,20 @@ def run_stratify(
             else []
         )
         cluster_stats_map = {
-            int(item["cluster_id"]): item for item in clusters_list
+            int(str(item["cluster_id"])): item for item in clusters_list
         }
         for tc in target_c_run.clusters:
-            tc_idx = int(str(tc.cluster_index))
+            tc_idx = int(tc.cluster_index)
             if tc_idx in cluster_stats_map:
                 c_info = cluster_stats_map[tc_idx]
-                setattr(tc, "delta_g_mean", float(c_info["delta_g_mean"]))
-                setattr(tc, "delta_g_sem", float(c_info["delta_g_sem"]))
-                setattr(tc, "delta_g_std", float(c_info["delta_g_std"]))
+                if c_info["delta_g_mean"] is None:
+                    tc.delta_g_mean = None
+                    tc.delta_g_sem = None
+                    tc.delta_g_std = None
+                else:
+                    tc.delta_g_mean = float(str(c_info["delta_g_mean"]))
+                    tc.delta_g_sem = float(str(c_info["delta_g_sem"]))
+                    tc.delta_g_std = float(str(c_info["delta_g_std"]))
 
         session.commit()
         render_stratification_table(

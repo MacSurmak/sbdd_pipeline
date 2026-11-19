@@ -244,40 +244,6 @@ def add_mmpbsa_groups(ndx_path: Path, pdb_path: Path, ligand_name: str) -> None:
         write_ndx_group(f, "MMPBSA_REC", rec_ids)
 
 
-def add_pocket_group(
-    ndx_path: Path, pdb_path: Path, ligand_name: str, pocket_radius: float
-) -> None:
-    """Selects protein residues within `pocket_radius` A of ligand plus ligand itself."""
-    if not ligand_name or not ligand_name.strip():
-        raise ValueError(
-            "FATAL: ligand_name must be explicitly provided to generate the Pocket group."
-        )
-    if pocket_radius <= 0.0:
-        raise ValueError(
-            f"FATAL: pocket_radius must be positive, got: {pocket_radius}"
-        )
-
-    u = mda.Universe(str(pdb_path))
-    lig_res = ligand_name.strip().upper()
-    lig_atoms = u.select_atoms(f"resname {lig_res}")
-    if len(lig_atoms) == 0:
-        raise ValueError(
-            f"FATAL: Ligand residue '{lig_res}' not found in {pdb_path.name} for Pocket group!"
-        )
-
-    pocket = u.select_atoms(
-        f"(same residue as (protein and around {pocket_radius} resname {lig_res})) or resname {lig_res}"
-    )
-    if len(pocket) == 0:
-        raise ValueError(
-            f"FATAL: Pocket selection around '{lig_res}' resolved to 0 atoms in {pdb_path.name}!"
-        )
-
-    atom_ids = [int(a.index) + 1 for a in pocket.atoms]
-    with open(ndx_path, "a", encoding="utf-8") as f:
-        write_ndx_group(f, "Pocket", atom_ids)
-
-
 def add_thermostat_groups_topological(
     ndx_path: Path, top_file: Path, n_dry_atoms: int
 ) -> None:

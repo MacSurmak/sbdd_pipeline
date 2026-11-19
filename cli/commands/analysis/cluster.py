@@ -213,8 +213,20 @@ def run_extract_medoids(
                 f"FATAL: No cleaned trajectories found for system '{sys_obj.name}'!"
             )
 
-        ref_pdb_path = Path(str(all_trajs[0].path_ref_pdb)).resolve()
-        clean_xtcs = [str(Path(str(t.path_clean_xtc)).resolve()) for t in all_trajs]
+        if all_trajs[0].path_ref_pdb is None:
+            session.close()
+            raise FileNotFoundError(
+                f"FATAL: Trajectory '{all_trajs[0].name}' is missing path_ref_pdb in 3NF DB!"
+            )
+        ref_pdb_path = Path(all_trajs[0].path_ref_pdb).resolve()
+        clean_xtcs: list[str] = []
+        for t in all_trajs:
+            if t.path_clean_xtc is None:
+                session.close()
+                raise FileNotFoundError(
+                    f"FATAL: Trajectory '{t.name}' is missing path_clean_xtc in 3NF DB!"
+                )
+            clean_xtcs.append(str(Path(t.path_clean_xtc).resolve()))
         rep_names = [f"rep_{t.replicate}" for t in all_trajs]
 
         clusters_spec = [
@@ -641,9 +653,21 @@ def run_cluster(
     plan_items = []
     for sys_id, t_list in by_sys.items():
         sys_obj = session.query(System).filter(System.id == sys_id).one()
-        clean_xtcs = [str(Path(str(t.path_clean_xtc)).resolve()) for t in t_list]
+        clean_xtcs: list[str] = []
+        for t in t_list:
+            if t.path_clean_xtc is None:
+                session.close()
+                raise FileNotFoundError(
+                    f"FATAL: Trajectory '{t.name}' is missing path_clean_xtc in 3NF DB!"
+                )
+            clean_xtcs.append(str(Path(t.path_clean_xtc).resolve()))
         rep_names = [f"rep_{t.replicate}" for t in t_list]
-        ref_pdb = str(Path(str(t_list[0].path_ref_pdb)).resolve())
+        if t_list[0].path_ref_pdb is None:
+            session.close()
+            raise FileNotFoundError(
+                f"FATAL: Trajectory '{t_list[0].name}' is missing path_ref_pdb in 3NF DB!"
+            )
+        ref_pdb = str(Path(t_list[0].path_ref_pdb).resolve())
         ndx_raw = str(sys_obj.path_ndx) if sys_obj.path_ndx is not None else ""
         ndx_path = (
             str(Path(ndx_raw).resolve())
@@ -704,8 +728,9 @@ def run_cluster(
     )
     if ret_code != 0:
         session.close()
-        console.print("[bold red]Nextflow clustering execution failed.[/bold red]")
-        sys.exit(ret_code)
+        raise RuntimeError(
+            f"FATAL: Nextflow clustering execution failed with exit code {ret_code}."
+        )
 
     if not receipt_file.exists() or receipt_file.stat().st_size == 0:
         session.close()

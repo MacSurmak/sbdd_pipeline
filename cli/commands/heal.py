@@ -121,7 +121,8 @@ def run_heal(
         )
         sys.exit(1)
 
-    healed_count = 0
+    planned_frame_names = {str(item["frame_id"]) for item in heal_plan}
+    healed_names: set[str] = set()
     with open(receipt, "r", encoding="utf-8") as f:
         for line in f:
             if not line.strip():
@@ -133,6 +134,11 @@ def run_heal(
                     f"FATAL: Corrupted line in {receipt} (expected 2 columns): '{line.strip()}'"
                 )
             frame_name, healed_path = parts
+            if frame_name not in planned_frame_names:
+                session.close()
+                raise KeyError(
+                    f"FATAL: Healed frame '{frame_name}' from {receipt} was not in heal plan!"
+                )
             h_path = Path(healed_path).resolve()
             if not h_path.exists() or h_path.stat().st_size == 0:
                 session.close()
@@ -148,18 +154,19 @@ def run_heal(
             frame.path = str(h_path)
             frame.state = "raw"
             frame.source_type = "crystal_healed"
-            healed_count += 1
+            healed_names.add(frame_name)
 
-    if healed_count != len(heal_plan):
+    missing_healed = sorted(planned_frame_names - healed_names)
+    if missing_healed:
         session.close()
         raise RuntimeError(
-            f"FATAL: Incomplete healing receipt {receipt}: verified {healed_count}/{len(heal_plan)} frame(s)!"
+            f"FATAL: Incomplete healing receipt {receipt}: missing frame(s) {missing_healed}!"
         )
 
     session.commit()
     session.close()
 
     console.print(
-        f"\n[bold green]✓ Successfully healed {healed_count} frame(s)! They are now in 'raw' state.[/bold green]"
+        f"\n[bold green]✓ Successfully healed {len(healed_names)} frame(s)! They are now in 'raw' state.[/bold green]"
     )
     console.print("[dim]Use 'sbdd prep' to process them for docking or MD.[/dim]")

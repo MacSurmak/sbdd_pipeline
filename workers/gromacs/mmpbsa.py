@@ -33,7 +33,7 @@ def sanitize_mmpbsa_delta_csv(csv_path: Path) -> None:
     delta_start_idx: int | None = None
     for idx, line in enumerate(lines):
         line_upper = line.upper()
-        if "DELTA" in line_upper and ("," in line or "COMPLEX" in line_upper):
+        if "DELTA" in line_upper and "ENERGY" in line_upper:
             delta_start_idx = idx
             break
 

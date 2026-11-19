@@ -146,7 +146,6 @@ def main() -> None:
         "--ref-pdb",
         help="Explicit path to dry reference .pdb (optional, if already cleaned)",
     )
-    p_add_traj.add_argument("--force", action="store_true", help="Overwrite if exists")
     # 0.4 tree
     p_tree = subparsers.add_parser(
         "tree", aliases=["ls"], help="Show database lineage tree"
@@ -180,11 +179,6 @@ def main() -> None:
             "--no-resume",
             action="store_true",
             help="Start from scratch without -resume",
-        )
-        p.add_argument(
-            "--clean-scratch",
-            action="store_true",
-            help="Delete /shared/work upon completion (default: False)",
         )
         p.add_argument(
             "--urgent",

@@ -72,9 +72,6 @@ def main() -> None:
 
     reps_list = [str(item["replicate"]) for item in time_map]
     time_list = [float(item["time_ns"]) for item in time_map]
-    raw_frame_list = [
-        int(item["raw_frame"]) if "raw_frame" in item else -1 for item in time_map
-    ]
     reps_arr = np.array(reps_list)
     unique_reps = sorted(list(set(reps_list)))
     n_heavy_atoms = coords.shape[1] // 3
@@ -118,8 +115,12 @@ def main() -> None:
         agg.set_params(n_clusters=None)
         labels = agg.fit_predict(dists)
     elif algo == "auto_kmeans":
+        if n_frames < 3:
+            raise ValueError(
+                f"FATAL: auto_kmeans silhouette selection requires at least 3 frames, got: {n_frames}!"
+            )
         k_components = min(proj.shape[1], 6)
-        max_k = min(8, max(2, n_frames // min_size))
+        max_k = min(8, n_frames - 1, max(2, n_frames // min_size))
         best_k = 2
         best_score = -1.0
         for k_cand in range(2, max_k + 1):
@@ -209,7 +210,6 @@ def main() -> None:
                 "population_count": pop_count,
                 "population_pct": pop_pct,
                 "medoid_frame": medoid_frame,
-                "medoid_raw_frame": raw_frame_list[medoid_frame],
                 "medoid_time_ns": time_list[medoid_frame],
                 "medoid_replicate": reps_list[medoid_frame],
                 "compactness_spread": round(spread, 3),

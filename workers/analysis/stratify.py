@@ -14,6 +14,7 @@ ARCHITECTURAL ROLE:
 
 import argparse
 import json
+import math
 from pathlib import Path
 import matplotlib
 
@@ -23,10 +24,23 @@ import numpy as np
 import pandas as pd
 from core.chem.constants import BOLTZMANN_KCAL_MOL_K
 
-type StratifyClusterStat = dict[str, int | float]
+type StratifyClusterStat = dict[str, int | float | str | None]
 type StratifySummary = dict[
     str, str | int | float | list[StratifyClusterStat]
 ]
+
+
+def _nearest_indices(sorted_ref: np.ndarray, query: np.ndarray) -> np.ndarray:
+    """Finds exact nearest-neighbor indices in ascending `sorted_ref` for every value in `query`."""
+    n_ref = len(sorted_ref)
+    if n_ref == 0:
+        raise ValueError("FATAL: Reference timestamp grid is empty!")
+    if n_ref == 1:
+        return np.zeros(len(query), dtype=np.int64)
+    right = np.clip(np.searchsorted(sorted_ref, query, side="left"), 0, n_ref - 1)
+    left = np.clip(right - 1, 0, n_ref - 1)
+    use_left = np.abs(query - sorted_ref[left]) <= np.abs(sorted_ref[right] - query)
+    return np.where(use_left, left, right).astype(np.int64)
 
 
 def zero_phase_ema(y: np.ndarray, times: np.ndarray, decay_ns: float) -> np.ndarray:
@@ -75,7 +89,11 @@ def detect_plateaus_exclusion(
     quiescent intervals with minimum dwell time and cluster continuity.
     """
     n = len(times)
-    dt = (times[-1] - times[0]) / float(max(1, n - 1))
+    if n < 2 or float(times[-1] - times[0]) <= 0.0:
+        raise ValueError(
+            f"FATAL: Plateau detection requires >= 2 strictly increasing timestamps, got n={n}!"
+        )
+    dt = float(times[-1] - times[0]) / float(n - 1)
     smoothed = zero_phase_ema(rmsd, times, tau_ns)
     sigma_thermal = compute_replicate_mad(rmsd, smoothed)
 
@@ -175,15 +193,30 @@ def load_replicate_mmpbsa_from_manifest(
 
         frame_col = next((c for c in df.columns if "FRAME" in c.upper()), df.columns[0])
 
+        raw_dg = np.asarray(
+            pd.to_numeric(pd.Series(df[target_col]), errors="coerce"),
+            dtype=np.float64,
+        )
+        if len(raw_dg) == 0 or not bool(np.all(np.isfinite(raw_dg))):
+            raise ValueError(
+                f"FATAL: Non-finite (NaN/Inf) or empty energy values detected in {csv_f} for '{rep_key}'!"
+            )
+        raw_frames = np.asarray(
+            pd.to_numeric(pd.Series(df[frame_col]), errors="coerce"),
+            dtype=np.float64,
+        )
+        if not bool(np.all(np.isfinite(raw_frames))):
+            raise ValueError(
+                f"FATAL: Non-finite frame indices detected in {csv_f} for '{rep_key}'!"
+            )
+
         df_clean = pd.DataFrame(
             {
-                "sample_idx": np.arange(len(df)),
-                "energy_frame": pd.to_numeric(df[frame_col], errors="coerce")
-                .fillna(0)
-                .astype(int),
-                "delta_g": pd.to_numeric(df[target_col], errors="coerce"),
+                "sample_idx": np.arange(len(raw_dg), dtype=np.int64),
+                "energy_frame": raw_frames.astype(np.int64),
+                "delta_g": raw_dg,
             }
-        ).dropna()
+        )
 
         rep_dfs[rep_key] = df_clean
 
@@ -200,6 +233,7 @@ def stratify_system_mmpbsa(
     time_map_path: Path,
     manifest_records: list[dict[str, str]],
     temp_k: float,
+    plateau_enabled: bool,
     paradigm: str,
     smoothing_tau_ns: float,
     significance_z_crit: float,
@@ -233,7 +267,6 @@ def stratify_system_mmpbsa(
 
     df_coords = pd.DataFrame(time_map)
     df_coords["cluster_id"] = labels
-    df_coords["rep_frame"] = df_coords.groupby("replicate").cumcount() + 1
 
     rep_rows_map: dict[str, list[tuple[float, int]]] = {}
     for tm_item, lbl_val in zip(time_map, labels):
@@ -289,22 +322,24 @@ def stratify_system_mmpbsa(
         r_vals = np.asarray(df_r_clean["RMSD"].to_numpy(), dtype=np.float64)
 
         c_times, c_labels = rep_coords_arrays[rep_key]
-        nearest_idx = np.clip(
-            np.searchsorted(c_times, r_times, side="left"), 0, len(c_labels) - 1
-        )
+        nearest_idx = _nearest_indices(c_times, r_times)
         r_clusters = c_labels[nearest_idx]
 
-        p_mask, sm_vals, _sigma_th = detect_plateaus_exclusion(
-            times=r_times,
-            rmsd=r_vals,
-            cluster_arr=r_clusters,
-            paradigm=paradigm,
-            tau_ns=float(smoothing_tau_ns),
-            z_crit=float(significance_z_crit),
-            buffer_ns=float(dilation_buffer_ns),
-            min_dwell_ns=float(min_dwell_ns),
-            enforce_cluster=bool(enforce_cluster_continuity),
-        )
+        if plateau_enabled:
+            p_mask, sm_vals, _sigma_th = detect_plateaus_exclusion(
+                times=r_times,
+                rmsd=r_vals,
+                cluster_arr=r_clusters,
+                paradigm=paradigm,
+                tau_ns=float(smoothing_tau_ns),
+                z_crit=float(significance_z_crit),
+                buffer_ns=float(dilation_buffer_ns),
+                min_dwell_ns=float(min_dwell_ns),
+                enforce_cluster=bool(enforce_cluster_continuity),
+            )
+        else:
+            p_mask = np.ones(len(r_times), dtype=np.uint8)
+            sm_vals = r_vals.copy()
 
         replicate_plateau_masks[rep_key] = (r_times, p_mask)
         replicate_full_rmsd[rep_key] = (r_times, r_vals)
@@ -330,16 +365,12 @@ def stratify_system_mmpbsa(
         e_dg_rep = np.asarray(df_e_rep["delta_g"].to_numpy(), dtype=np.float64)
         r_times_full, p_mask_full = replicate_plateau_masks[rep_key]
 
+        nearest_positions = _nearest_indices(r_times_full, c_times_rep)
         for idx in range(len(df_e_rep)):
             t_sample = float(c_times_rep[idx])
             c_id = int(c_ids_rep[idx])
             d_g = float(e_dg_rep[idx])
-
-            n_pos = np.clip(
-                np.searchsorted(r_times_full, t_sample, side="left"),
-                0,
-                len(p_mask_full) - 1,
-            )
+            n_pos = int(nearest_positions[idx])
             is_plat = bool(p_mask_full[n_pos] == 1)
 
             stratified_samples.append(
@@ -363,7 +394,8 @@ def stratify_system_mmpbsa(
 
     unique_clusters = sorted(list(set(int(x) for x in df_strat["cluster_id"])))
     cluster_results: list[StratifyClusterStat] = []
-    boltzmann_terms: list[float] = []
+    boltzmann_log_terms: list[float] = []
+    kbt = BOLTZMANN_KCAL_MOL_K * temp_k
 
     total_plateau_points = sum(
         1 for row in stratified_samples if bool(row["is_plateau"])
@@ -382,11 +414,23 @@ def stratify_system_mmpbsa(
         n_all = len(all_rows)
         n_plat = len(plat_rows)
         if n_plat == 0:
-            raise ValueError(
-                f"FATAL: Conformational basin #{cid} in system '{system_name}' contains 0 equilibrium "
-                f"plateau samples (out of {n_all} total frames); refusing to fall back to non-equilibrium data!"
+            # Exclude non-equilibrium transient basins from the equilibrium partition sum
+            # without substituting transition-state energies or corrupting DB rows with fake zeros.
+            cluster_results.append(
+                {
+                    "cluster_id": int(cid),
+                    "equilibrium_state": "transient_excluded",
+                    "plateau_samples": 0,
+                    "total_samples": n_all,
+                    "population_fraction": 0.0,
+                    "delta_g_mean": None,
+                    "delta_g_sem": None,
+                    "delta_g_std": None,
+                }
             )
-        pop_fraction = n_plat / total_plateau_points
+            continue
+
+        pop_fraction = n_plat / float(total_plateau_points)
         dg_vals = np.asarray(
             [float(row["delta_g"]) for row in plat_rows], dtype=np.float64
         )
@@ -410,15 +454,12 @@ def stratify_system_mmpbsa(
                 float(std_dg / np.sqrt(len(dg_vals))) if len(dg_vals) > 1 else 0.0
             )
 
-        if pop_fraction > 0.0:
-            boltzmann_weight = pop_fraction * np.exp(
-                -mean_dg / (BOLTZMANN_KCAL_MOL_K * temp_k)
-            )
-            boltzmann_terms.append(float(boltzmann_weight))
+        boltzmann_log_terms.append(math.log(pop_fraction) - (mean_dg / kbt))
 
         cluster_results.append(
             {
                 "cluster_id": int(cid),
+                "equilibrium_state": "equilibrium",
                 "plateau_samples": n_plat,
                 "total_samples": n_all,
                 "population_fraction": round(pop_fraction, 4),
@@ -428,12 +469,19 @@ def stratify_system_mmpbsa(
             }
         )
 
-    sum_weights = sum(boltzmann_terms)
-    if sum_weights <= 0.0:
+    if not boltzmann_log_terms:
         raise ValueError(
-            f"FATAL: Non-positive Boltzmann partition sum ({sum_weights}) for system '{system_name}'!"
+            f"FATAL: Zero equilibrium basins contributed to Boltzmann partition sum for '{system_name}'!"
         )
-    boltzmann_total_dg = float(-BOLTZMANN_KCAL_MOL_K * temp_k * np.log(sum_weights))
+    max_log_term = max(boltzmann_log_terms)
+    lse = max_log_term + math.log(
+        sum(math.exp(lt - max_log_term) for lt in boltzmann_log_terms)
+    )
+    boltzmann_total_dg = -kbt * lse
+    if not math.isfinite(boltzmann_total_dg):
+        raise ValueError(
+            f"FATAL: Non-finite Boltzmann free energy ({boltzmann_total_dg}) computed for '{system_name}'!"
+        )
 
     summary_manifest: StratifySummary = {
         "system": system_name,
@@ -444,7 +492,7 @@ def stratify_system_mmpbsa(
     }
 
     with open(out_json, "w", encoding="utf-8") as jf:
-        json.dump(summary_manifest, jf, indent=2)
+        json.dump(summary_manifest, jf, indent=2, allow_nan=False)
 
     palette = (
         "#1f77b4",
@@ -486,9 +534,7 @@ def stratify_system_mmpbsa(
         _, p_mask_f = replicate_plateau_masks[r_key]
 
         c_times, c_labels = rep_coords_arrays[r_key]
-        nearest_idx = np.clip(
-            np.searchsorted(c_times, r_times_f, side="left"), 0, len(c_labels) - 1
-        )
+        nearest_idx = _nearest_indices(c_times, r_times_f)
         cluster_assigned = c_labels[nearest_idx]
 
         in_t = False
@@ -545,13 +591,21 @@ def stratify_system_mmpbsa(
     custom_lines = []
     legend_labels = []
     for c_stat in cluster_results:
-        cid = int(c_stat["cluster_id"])
+        cid = int(str(c_stat["cluster_id"]))
         c_col = color_map[cid]
         line = plt.Line2D([0], [0], color=c_col, lw=2.8)
-        lbl = (
-            f"Basin #{cid}: dG = {c_stat['delta_g_mean']:.2f} +- {c_stat['delta_g_sem']:.2f} kcal/mol "
-            f"({c_stat['population_fraction'] * 100:.1f}%, {int(c_stat['plateau_samples'])}/{int(c_stat['total_samples'])} pts)"
-        )
+        if c_stat["delta_g_mean"] is None:
+            lbl = (
+                f"Basin #{cid}: transient (excluded, "
+                f"0/{int(str(c_stat['total_samples']))} pts)"
+            )
+        else:
+            lbl = (
+                f"Basin #{cid}: dG = {float(str(c_stat['delta_g_mean'])):.2f} +- "
+                f"{float(str(c_stat['delta_g_sem'])):.2f} kcal/mol "
+                f"({float(str(c_stat['population_fraction'])) * 100:.1f}%, "
+                f"{int(str(c_stat['plateau_samples']))}/{int(str(c_stat['total_samples']))} pts)"
+            )
         custom_lines.append(line)
         legend_labels.append(lbl)
 
@@ -605,6 +659,9 @@ def main() -> None:
     parser.add_argument("--dilation_buffer_ns", type=float, required=True)
     parser.add_argument("--min_dwell_ns", type=float, required=True)
     parser.add_argument(
+        "--disable_plateau_detection", action="store_true", default=False
+    )
+    parser.add_argument(
         "--enforce_cluster_continuity", action="store_true", default=False
     )
     parser.add_argument("--out_json", default="stratification_summary.json")
@@ -626,6 +683,7 @@ def main() -> None:
         time_map_path=Path(args.time_map),
         manifest_records=manifest_records,
         temp_k=float(args.temp_k),
+        plateau_enabled=(not bool(args.disable_plateau_detection)),
         paradigm=str(args.paradigm),
         smoothing_tau_ns=float(args.smoothing_tau_ns),
         significance_z_crit=float(args.significance_z_crit),

@@ -14,7 +14,7 @@ ARCHITECTURAL ROLE:
 =========================================================================================
 """
 
-from core.config.base import ConfigDict, optional_section, require_section
+from core.config.base import ConfigDict, optional_section, parse_bool, require_section
 
 
 def validate_analysis_sampling_config(config: ConfigDict) -> dict[str, float]:
@@ -78,6 +78,9 @@ def validate_mmpbsa_config(config: ConfigDict) -> ConfigDict:
         raise ValueError(
             "FATAL: Missing required parameter 'mmpbsa.per_residue_decomp' in mmpbsa.yaml!"
         )
+    mmpbsa_out["per_residue_decomp"] = parse_bool(
+        mmpbsa_cfg["per_residue_decomp"], "mmpbsa.per_residue_decomp"
+    )
 
     if (
         "temperature" not in prod_cfg
@@ -270,6 +273,20 @@ def validate_clustering_config(config: ConfigDict) -> ConfigDict:
     if float(str(plateau_cfg["min_dwell_ns"])) <= 0.0:
         raise ValueError("FATAL: plateau_detection.min_dwell_ns must be positive!")
 
+    cluster_out["auto_promote"] = parse_bool(
+        cluster_cfg["auto_promote"], "md_simulation.clustering.auto_promote"
+    )
+    plateau_out: ConfigDict = dict(plateau_cfg)
+    plateau_out["enabled"] = parse_bool(
+        plateau_cfg["enabled"],
+        "md_simulation.clustering.plateau_detection.enabled",
+    )
+    plateau_out["enforce_cluster_continuity"] = parse_bool(
+        plateau_cfg["enforce_cluster_continuity"],
+        "md_simulation.clustering.plateau_detection.enforce_cluster_continuity",
+    )
+    cluster_out["plateau_detection"] = plateau_out
+
     return cluster_out
 
 
@@ -333,13 +350,20 @@ def build_mmpbsa_config_dict(config: ConfigDict) -> ConfigDict:
     """Validates and builds the embedded `config` dictionary for `mmpbsa_plan.json`."""
     val_m = validate_mmpbsa_config(config)
     mem_cfg = optional_section(config, "membrane")
+    is_mem = (
+        parse_bool(mem_cfg["enabled"], "membrane.enabled")
+        if ("enabled" in mem_cfg and mem_cfg["enabled"] is not None)
+        else False
+    )
     return {
         "start_ns": float(str(val_m["start_ns"])),
         "sample_interval_ps": float(str(val_m["sample_interval_ps"])),
         "temperature": float(str(val_m["temperature"])),
         "salt_conc": float(str(val_m["salt_conc"])),
-        "membrane": bool(mem_cfg["enabled"]) if "enabled" in mem_cfg else False,
-        "per_residue_decomp": bool(val_m["per_residue_decomp"]),
+        "membrane": is_mem,
+        "per_residue_decomp": parse_bool(
+            val_m["per_residue_decomp"], "mmpbsa.per_residue_decomp"
+        ),
         "method": str(val_m["method"]),
         "gb_model": int(str(val_m["gb_model"])),
         "emem": float(str(val_m["emem"])),
@@ -351,7 +375,8 @@ def build_mmpbsa_config_dict(config: ConfigDict) -> ConfigDict:
 def build_analyze_args(config: ConfigDict) -> list[str]:
     """
     Validates analysis configuration and returns strictly Slurm hardware resource
-    limits for MM-PBSA. All scientific parameters travel inside plan JSON files.
+    limits for MM-PBSA when enabled. Manual `sbdd traj-mmpbsa` explicitly supplies
+    MM-PBSA resources even if `mmpbsa.enabled` is false.
     """
     _ = build_clean_config_dict(config)
     _ = build_metrics_config_dict(config)
@@ -359,7 +384,11 @@ def build_analyze_args(config: ConfigDict) -> list[str]:
     args: list[str] = []
 
     mmpbsa_cfg = optional_section(config, "mmpbsa")
-    if mmpbsa_cfg:
+    if (
+        mmpbsa_cfg
+        and "enabled" in mmpbsa_cfg
+        and parse_bool(mmpbsa_cfg["enabled"], "mmpbsa.enabled")
+    ):
         val_m = validate_mmpbsa_config(config)
         args.extend(
             [

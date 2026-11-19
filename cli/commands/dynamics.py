@@ -236,6 +236,8 @@ def run_dynamics(
             ex_t.length_ns = total_duration_ns
             ex_t.raw_dir = str(raw_dir_p)
             ex_t.path_tpr = str(tpr_path)
+            ex_t.path_clean_xtc = None
+            ex_t.path_ref_pdb = None
             ex_t.status = "raw"
         else:
             new_traj = Trajectory(

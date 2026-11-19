@@ -53,9 +53,24 @@ def require_section(config: ConfigDict, key: str, source_hint: str) -> ConfigDic
 
 def optional_section(config: ConfigDict, key: str) -> ConfigDict:
     """Returns `config[key]` if it is a dictionary, or an empty dictionary otherwise."""
-    if key in config and isinstance(config[key], dict):
-        return config[key]
+    if key in config:
+        sec = config[key]
+        if isinstance(sec, dict):
+            return sec
     return {}
+
+
+def parse_bool(val: ConfigValue, key_path: str) -> bool:
+    """
+    Strictly validates that a YAML configuration value is a native boolean
+    (`true`/`false`), rejecting quoted strings like `'false'` or numeric types.
+    """
+    if isinstance(val, bool):
+        return val
+    raise ValueError(
+        f"FATAL: Configuration parameter '{key_path}' must be a YAML boolean (true/false), "
+        f"got {type(val).__name__}: {val!r}!"
+    )
 
 
 def resolve_cluster_gpu_shards(gres_conf_path: Path) -> int:

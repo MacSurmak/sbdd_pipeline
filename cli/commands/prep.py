@@ -225,7 +225,8 @@ def run_prep(
         sys.exit(ret_code)
 
     # Read Receipts strictly for components actually included in this plan execution
-    prep_rec_count, prep_sub_count = 0, 0
+    prep_rec_names: set[str] = set()
+    prep_sub_names: set[str] = set()
     rec_receipt = cwd / "prep_receipt.tsv"
     if rec_plan:
         if not rec_receipt.exists() or rec_receipt.stat().st_size == 0:
@@ -263,16 +264,24 @@ def run_prep(
             frame.path_pdb = str(pdb_path)
             frame.path = str(pdb_path)
             frame.state = "ready"
-            prep_rec_count += 1
-        if prep_rec_count != len(rec_plan):
+            prep_rec_names.add(orig_name)
+        missing_recs = sorted(set(frame_map.keys()) - prep_rec_names)
+        if missing_recs:
             session.close()
             raise RuntimeError(
-                f"FATAL: Incomplete receptor preparation receipt {rec_receipt}: "
-                f"verified {prep_rec_count}/{len(rec_plan)} receptor(s)!"
+                f"FATAL: Incomplete receptor preparation receipt {rec_receipt}: missing {missing_recs}!"
             )
 
     # Synchronize microstates and poses prepared by PrepWizard
     poses_receipt = cwd / "prep_poses_receipt.tsv"
+    expects_heterogens = any(bool(r["heterogens"]) for r in rec_plan)
+    if expects_heterogens and (
+        not poses_receipt.exists() or poses_receipt.stat().st_size == 0
+    ):
+        session.close()
+        raise FileNotFoundError(
+            f"FATAL: Planned holo heterogen poses, but {poses_receipt} is missing or empty!"
+        )
     if rec_plan and poses_receipt.exists() and poses_receipt.stat().st_size > 0:
         for line in poses_receipt.read_text(encoding="utf-8").strip().splitlines():
             if not line.strip():
@@ -376,6 +385,7 @@ def run_prep(
 
     sub_receipt = cwd / "prep_ligand_receipt.tsv"
     if sub_plan:
+        planned_sub_names = {str(x["name"]) for x in sub_plan}
         if not sub_receipt.exists() or sub_receipt.stat().st_size == 0:
             session.close()
             raise FileNotFoundError(
@@ -390,6 +400,10 @@ def run_prep(
                     f"FATAL: Corrupted line in {sub_receipt}: '{line}'. Expected 3 tab-separated fields."
                 )
             sub_name, rel_mae, rel_sdf = parts
+            if sub_name not in planned_sub_names:
+                raise KeyError(
+                    f"FATAL: Prepared substance '{sub_name}' in receipt was not in prep plan!"
+                )
             sub_obj = session.query(Substance).filter_by(name=sub_name).first()
             if not sub_obj:
                 raise KeyError(
@@ -410,18 +424,18 @@ def run_prep(
             sub_obj.path_mae = str(mae_path)
             sub_obj.path_sdf = str(sdf_path)
             sub_obj.state = "ready"
-            prep_sub_count += 1
-        if prep_sub_count != len(sub_plan):
+            prep_sub_names.add(sub_name)
+        missing_subs = sorted(planned_sub_names - prep_sub_names)
+        if missing_subs:
             session.close()
             raise RuntimeError(
-                f"FATAL: Incomplete ligand preparation receipt {sub_receipt}: "
-                f"verified {prep_sub_count}/{len(sub_plan)} substance(s)!"
+                f"FATAL: Incomplete ligand preparation receipt {sub_receipt}: missing {missing_subs[:20]}!"
             )
 
     session.commit()
     session.close()
 
     console.print(
-        f"\n[bold green]✓ Verified deliverables via receipts: {prep_rec_count} receptor(s), "
-        f"{prep_sub_count} substance(s) prepared![/bold green]"
+        f"\n[bold green]✓ Verified deliverables via receipts: {len(prep_rec_names)} receptor(s), "
+        f"{len(prep_sub_names)} substance(s) prepared![/bold green]"
     )
