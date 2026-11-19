@@ -13,7 +13,15 @@ md_simulation:
     ss_cutoff: 3.0
     salt_conc: 0.15
     hmr: true                          # Enable Hydrogen Mass Repartitioning for 4 fs timestep
-    hmr_mass: 3.0                      # Repartitioned hydrogen mass in Daltons (Da)
+    hmr_mode: "spectral"               # "spectral" (Two-Tier X-H SCHM-HMR) or "uniform" (classic ParmEd)
+    hmr_mass: 3.0                      # Uniform H mass (Da) or upper cap m_H_max in spectral mode
+    hmr_min_h_mass: 1.40               # Absolute lower bound on non-water hydrogen mass (Da)
+    hmr_heavy_mass_floor: 6.00         # Minimum heavy-atom mass after X-H repartitioning (Da)
+    hmr_rayleigh_c_tail: 7.0           # 2D Rayleigh tail sigma for 1-step LINCS rotation safety
+    hmr_lincs_theta_crit_deg: 20.0     # Critical 1-step X-H angular rotation limit (deg, < 30 deg)
+    hmr_resonance_margin: 0.015        # Minimum clearance |alpha - sqrt(2)| from 4:1 Leap-Frog resonance
+    hmr_alpha_max: 1.40                # Tier-1 upper ceiling on omega_max * dt below 4:1 resonance
+    hmr_alpha_ceiling: 1.60            # Tier-2 band-gap ceiling on omega_max * dt (below 3:1 = 1.732)
     disp_corr: "EnerPres"              # Long-range analytical dispersion correction (EnerPres or no)
     restraint_forces: [1000, 500, 250, 100, 50, 10]
   ligand_parametrization:

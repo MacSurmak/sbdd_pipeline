@@ -14,6 +14,7 @@ ARCHITECTURAL ROLE:
 =========================================================================================
 """
 
+import math
 from pathlib import Path
 from core.config.base import (
     SLURM_GRES_CONF_PATH,
@@ -168,7 +169,17 @@ def build_md_setup_config_dict(config: ConfigDict) -> ConfigDict:
         "ss_cutoff": float(str(sys_build["ss_cutoff"])),
         "salt_conc": float(str(sys_build["salt_conc"])),
         "hmr": parse_bool(sys_build["hmr"], "md_simulation.system_build.hmr"),
+        "hmr_mode": str(sys_build["hmr_mode"]).strip(),
         "hmr_mass": float(str(sys_build["hmr_mass"])),
+        "hmr_min_h_mass": float(str(sys_build["hmr_min_h_mass"])),
+        "hmr_heavy_mass_floor": float(str(sys_build["hmr_heavy_mass_floor"])),
+        "hmr_rayleigh_c_tail": float(str(sys_build["hmr_rayleigh_c_tail"])),
+        "hmr_lincs_theta_crit_deg": float(str(sys_build["hmr_lincs_theta_crit_deg"])),
+        "hmr_resonance_margin": float(str(sys_build["hmr_resonance_margin"])),
+        "hmr_alpha_max": float(str(sys_build["hmr_alpha_max"])),
+        "hmr_alpha_ceiling": float(str(sys_build["hmr_alpha_ceiling"])),
+        "dt_ps": float(str(prod_cfg["dt_ps"])),
+        "temperature": float(str(prod_cfg["temperature"])),
         "membrane": is_mem,
         "upper_lipids": "",
         "upper_ratio": "",
@@ -234,12 +245,80 @@ def build_md_setup_args(config: ConfigDict) -> list[str]:
         raise ValueError(
             "FATAL: 'md_simulation.system_build.hmr' boolean is required in md.yaml!"
         )
-    if float(str(sys_build["hmr_mass"])) <= 1.008:
+    if "hmr_mode" not in sys_build or sys_build["hmr_mode"] is None:
+        raise ValueError(
+            "FATAL: 'md_simulation.system_build.hmr_mode' ('spectral' or 'uniform') is required in md.yaml!"
+        )
+    hmr_mode = str(sys_build["hmr_mode"]).strip()
+    if hmr_mode not in ("spectral", "uniform"):
+        raise ValueError(
+            f"FATAL: Invalid 'md_simulation.system_build.hmr_mode': '{hmr_mode}'. Expected 'spectral' or 'uniform'."
+        )
+    hmr_mass_val = float(str(sys_build["hmr_mass"]))
+    if hmr_mass_val <= 1.008:
         raise ValueError(
             "FATAL: 'md_simulation.system_build.hmr_mass' must be > 1.008 Da!"
         )
+    for spec_key in (
+        "hmr_min_h_mass",
+        "hmr_heavy_mass_floor",
+        "hmr_rayleigh_c_tail",
+        "hmr_lincs_theta_crit_deg",
+        "hmr_resonance_margin",
+        "hmr_alpha_max",
+        "hmr_alpha_ceiling",
+    ):
+        if spec_key not in sys_build or sys_build[spec_key] is None:
+            raise ValueError(
+                f"FATAL: 'md_simulation.system_build.{spec_key}' is required in md.yaml!"
+            )
+    min_h_val = float(str(sys_build["hmr_min_h_mass"]))
+    heavy_floor_val = float(str(sys_build["hmr_heavy_mass_floor"]))
+    c_tail_val = float(str(sys_build["hmr_rayleigh_c_tail"]))
+    theta_crit_val = float(str(sys_build["hmr_lincs_theta_crit_deg"]))
+    res_margin_val = float(str(sys_build["hmr_resonance_margin"]))
+    alpha_max_val = float(str(sys_build["hmr_alpha_max"]))
+    alpha_ceil_val = float(str(sys_build["hmr_alpha_ceiling"]))
+    if min_h_val < 1.008 or min_h_val >= hmr_mass_val:
+        raise ValueError(
+            f"FATAL: 'hmr_min_h_mass' ({min_h_val}) must satisfy 1.008 <= hmr_min_h_mass < hmr_mass ({hmr_mass_val})!"
+        )
+    if heavy_floor_val < 4.5:
+        raise ValueError(
+            f"FATAL: 'hmr_heavy_mass_floor' ({heavy_floor_val}) must be >= 4.5 Da!"
+        )
+    if c_tail_val <= 0.0:
+        raise ValueError(
+            f"FATAL: 'hmr_rayleigh_c_tail' ({c_tail_val}) must be > 0!"
+        )
+    if theta_crit_val <= 0.0 or theta_crit_val >= 30.0:
+        raise ValueError(
+            f"FATAL: 'hmr_lincs_theta_crit_deg' ({theta_crit_val}) must be strictly within (0, 30) degrees!"
+        )
+    if res_margin_val <= 0.0:
+        raise ValueError(
+            f"FATAL: 'hmr_resonance_margin' ({res_margin_val}) must be > 0!"
+        )
+    if alpha_max_val <= 0.0 or alpha_max_val >= math.sqrt(2.0):
+        raise ValueError(
+            f"FATAL: 'hmr_alpha_max' ({alpha_max_val}) must be strictly below sqrt(2) ({math.sqrt(2.0):.4f})!"
+        )
+    if alpha_ceil_val <= math.sqrt(2.0) or alpha_ceil_val >= math.sqrt(3.0):
+        raise ValueError(
+            f"FATAL: 'hmr_alpha_ceiling' ({alpha_ceil_val}) must lie strictly within (sqrt(2), sqrt(3))!"
+        )
+    prod_sec = require_section(md_cfg, "production", "md.yaml")
+    for pkey in ("dt_ps", "temperature"):
+        if pkey not in prod_sec or prod_sec[pkey] is None:
+            raise ValueError(
+                f"FATAL: 'md_simulation.production.{pkey}' is required in md.yaml for HMR certification!"
+            )
+        if float(str(prod_sec[pkey])) <= 0.0:
+            raise ValueError(
+                f"FATAL: 'md_simulation.production.{pkey}' must be > 0!"
+            )
     hmr_en = parse_bool(sys_build["hmr"], "md_simulation.system_build.hmr")
-    args.extend(["--hmr", "true" if hmr_en else "false"])
+    args.extend(["--hmr", "true" if hmr_en else "false", "--hmr_mode", hmr_mode])
 
     mem_cfg = require_section(config, "membrane", "membrane.yaml")
     if "enabled" not in mem_cfg or mem_cfg["enabled"] is None:

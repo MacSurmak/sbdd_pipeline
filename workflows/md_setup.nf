@@ -40,7 +40,7 @@ workflow MD_SETUP_WF {
 
     PUBLISH_MD_SYSTEM(SETUP_MD_SYSTEM.out.system_ready)
 
-    PUBLISH_MD_SYSTEM.out.map { meta, gro, top, ndx, posre, dry_prmtop, dry_top ->
+    PUBLISH_MD_SYSTEM.out.map { meta, gro, top, ndx, posre, dry_prmtop, dry_top, hmr_report ->
         def sys_dir = file("${params.outdir}/systems/${meta.id}/md_topology").toAbsolutePath()
         def posre_list = posre instanceof List ? posre.collect { "${sys_dir}/${it.name}" }.join(',') : "${sys_dir}/${posre.name}"
         "${meta.id}\t${sys_dir}/${gro.name}\t${sys_dir}/${top.name}\t${sys_dir}/${ndx.name}\t${posre_list}\t${sys_dir}/${dry_top.name}\n"

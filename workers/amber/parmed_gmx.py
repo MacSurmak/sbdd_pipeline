@@ -26,6 +26,12 @@ from core.chem.constants import (
     SIGMA_TO_RMIN_FACTOR,
     WATER_RESIDUES,
 )
+from workers.amber.spectral_hmr import (
+    JsonVal,
+    SpectralHmrConfig,
+    apply_spectral_hmr,
+    write_hmr_report,
+)
 
 
 def _assign_atomic_numbers(struct: pmd.Structure) -> None:
@@ -244,11 +250,27 @@ def main() -> None:
         "--hmr", action="store_true", help="Enable Hydrogen Mass Repartitioning"
     )
     parser.add_argument(
+        "--hmr_mode",
+        choices=("spectral", "uniform"),
+        default=None,
+        help="HMR strategy: spectral (Two-Tier X-H SCHM-HMR) or uniform (classic ParmEd)",
+    )
+    parser.add_argument(
         "--hmr_mass",
         type=float,
         default=None,
-        help="Target hydrogen mass in Da for HMR",
+        help="Target hydrogen mass (uniform) or upper cap m_H_max (spectral) in Da",
     )
+    parser.add_argument("--dt_ps", type=float, default=None, help="Target production timestep in ps")
+    parser.add_argument("--temperature", type=float, default=None, help="Target simulation temperature in K")
+    parser.add_argument("--hmr_min_h_mass", type=float, default=None, help="Minimum H mass lower bound in Da")
+    parser.add_argument("--hmr_heavy_mass_floor", type=float, default=None, help="Minimum heavy-atom mass floor in Da")
+    parser.add_argument("--hmr_rayleigh_c_tail", type=float, default=None, help="2D Rayleigh tail sigma for LINCS")
+    parser.add_argument("--hmr_lincs_theta_crit_deg", type=float, default=None, help="Critical 1-step H rotation in deg")
+    parser.add_argument("--hmr_resonance_margin", type=float, default=None, help="Minimum clearance |alpha - sqrt(2)|")
+    parser.add_argument("--hmr_alpha_max", type=float, default=None, help="Tier-1 upper ceiling on omega_max * dt")
+    parser.add_argument("--hmr_alpha_ceiling", type=float, default=None, help="Tier-2 band-gap ceiling on omega_max * dt")
+    parser.add_argument("--hmr_report", default=None, help="Optional JSON path for HMR audit report")
     args = parser.parse_args()
 
     struct = (
@@ -259,9 +281,54 @@ def main() -> None:
     _assign_atomic_numbers(struct)
     _verify_update_groups_contiguity(struct)
 
+    report_payload: dict[str, JsonVal] = {
+        "mode": "disabled",
+        "overall_status": "HMR_DISABLED",
+    }
     if args.inpcrd:
         if args.hmr:
-            _apply_and_verify_hmr(struct, args.hmr_mass)
+            if args.hmr_mode is None:
+                raise ValueError("FATAL: --hmr requires explicit --hmr_mode ('spectral' or 'uniform')!")
+            if args.hmr_mode == "spectral":
+                required_spectral = (
+                    ("dt_ps", args.dt_ps),
+                    ("temperature", args.temperature),
+                    ("hmr_mass", args.hmr_mass),
+                    ("hmr_min_h_mass", args.hmr_min_h_mass),
+                    ("hmr_heavy_mass_floor", args.hmr_heavy_mass_floor),
+                    ("hmr_rayleigh_c_tail", args.hmr_rayleigh_c_tail),
+                    ("hmr_lincs_theta_crit_deg", args.hmr_lincs_theta_crit_deg),
+                    ("hmr_resonance_margin", args.hmr_resonance_margin),
+                    ("hmr_alpha_max", args.hmr_alpha_max),
+                    ("hmr_alpha_ceiling", args.hmr_alpha_ceiling),
+                )
+                missing_flags = [name for name, val in required_spectral if val is None]
+                if missing_flags:
+                    raise ValueError(
+                        f"FATAL: --hmr_mode spectral requires explicit CLI parameters: {missing_flags}!"
+                    )
+                spec_cfg = SpectralHmrConfig(
+                    dt_ps=float(args.dt_ps),
+                    temperature_k=float(args.temperature),
+                    max_h_mass=float(args.hmr_mass),
+                    min_h_mass=float(args.hmr_min_h_mass),
+                    heavy_mass_floor=float(args.hmr_heavy_mass_floor),
+                    rayleigh_c_tail=float(args.hmr_rayleigh_c_tail),
+                    lincs_theta_crit_deg=float(args.hmr_lincs_theta_crit_deg),
+                    resonance_margin=float(args.hmr_resonance_margin),
+                    alpha_max=float(args.hmr_alpha_max),
+                    alpha_ceiling=float(args.hmr_alpha_ceiling),
+                )
+                report_payload = apply_spectral_hmr(struct, spec_cfg)
+            else:
+                _apply_and_verify_hmr(struct, args.hmr_mass)
+                report_payload = {
+                    "mode": "uniform",
+                    "overall_status": "UNIFORM_APPLIED",
+                    "hmr_mass": float(args.hmr_mass),
+                }
+        if args.hmr_report is not None:
+            write_hmr_report(Path(args.hmr_report), report_payload)
         _verify_and_neutralize_charges(struct)
 
     _populate_explicit_14_adjusts(struct)

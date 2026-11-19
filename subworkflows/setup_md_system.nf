@@ -72,7 +72,21 @@ workflow SETUP_MD_SYSTEM {
         cfg.lipid_forcefield
     )
 
-    PARMED(TLEAP.out.amber_system, cfg.hmr, cfg.hmr_mass)
+    PARMED(
+        TLEAP.out.amber_system,
+        cfg.hmr,
+        cfg.hmr_mode,
+        cfg.hmr_mass,
+        cfg.hmr_min_h_mass,
+        cfg.hmr_heavy_mass_floor,
+        cfg.hmr_rayleigh_c_tail,
+        cfg.hmr_lincs_theta_crit_deg,
+        cfg.hmr_resonance_margin,
+        cfg.hmr_alpha_max,
+        cfg.hmr_alpha_ceiling,
+        cfg.dt_ps,
+        cfg.temperature
+    )
 
     if (cfg.membrane.toString() == 'true') {
         ch_declash_in = PARMED.out.gmx_system
@@ -100,8 +114,9 @@ workflow SETUP_MD_SYSTEM {
     ch_system_ready = ch_final_gro
         .join(NDX_POSRE.out.restraints)
         .join(TLEAP_DRY.out.dry_amber.map { meta, dry_prmtop, dry_inpcrd -> [meta, dry_prmtop] })
-        .map { meta, gro, ndx, topol, posre_files, dry_prmtop ->
-            [ meta, gro, topol, ndx, posre_files, dry_prmtop ]
+        .join(PARMED.out.hmr_report)
+        .map { meta, gro, ndx, topol, posre_files, dry_prmtop, hmr_report ->
+            [ meta, gro, topol, ndx, posre_files, dry_prmtop, hmr_report ]
         }
 
     emit:
