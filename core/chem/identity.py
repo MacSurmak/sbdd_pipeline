@@ -30,6 +30,23 @@ from rdkit.Chem.MolStandardize import rdMolStandardize
 from core.chem.formats.sdf import extract_mol_title
 
 
+def _clear_invertible_nitrogen_chiral_tags(mol: Chem.Mol) -> None:
+    """
+    Clears tetrahedral chiral tags on non-quaternary nitrogen atoms (< 4 heavy neighbors),
+    such as protonated tertiary amines [NH+]R3, which undergo rapid pyramidal inversion
+    in solution and are not configurationally locked stereocenters.
+    """
+    for atom in mol.GetAtoms():
+        if atom.GetAtomicNum() == 7:
+            heavy_deg = sum(
+                1 for nbr in atom.GetNeighbors() if nbr.GetAtomicNum() > 1
+            )
+            if heavy_deg < 4:
+                atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+                if atom.HasProp("_CIPCode"):
+                    atom.ClearProp("_CIPCode")
+
+
 def perceive_stereochemistry(mol: Chem.Mol) -> None:
     """
     Perceives 3D or 2D stereochemistry deterministically without losing wedge or
@@ -44,10 +61,12 @@ def perceive_stereochemistry(mol: Chem.Mol) -> None:
             Chem.AssignStereochemistry(
                 mol, force=False, cleanIt=True, flagPossibleStereoCenters=True
             )
+            _clear_invertible_nitrogen_chiral_tags(mol)
             return
     Chem.AssignStereochemistry(
         mol, force=True, cleanIt=True, flagPossibleStereoCenters=True
     )
+    _clear_invertible_nitrogen_chiral_tags(mol)
 
 
 def load_rdkit_mol(source: str | Path | Chem.Mol) -> Tuple[Chem.Mol, str]:

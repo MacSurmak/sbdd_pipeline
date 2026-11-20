@@ -290,6 +290,8 @@ def transfer_coordinates_to_template(
                 Chem.ChiralType.CHI_TETRAHEDRAL_CCW,
             ):
                 nbrs = [nbr.GetIdx() for nbr in a.GetNeighbors()]
+                if a.GetAtomicNum() == 7 and len(nbrs) < 4:
+                    continue
                 if len(nbrs) >= 3:
                     vol = signed_chiral_volume(tmpl_h_conf, a.GetIdx(), nbrs)
                     if abs(vol) > 0.05:
@@ -344,6 +346,16 @@ def transfer_coordinates_to_template(
             heavy_map[orig_t] = orig_s
             pos = src_conf.GetAtomPosition(orig_s)
             res_conf.SetAtomPosition(orig_t, pos)
+
+        for a in res_mol.GetAtoms():
+            if a.GetAtomicNum() == 7:
+                heavy_deg = sum(
+                    1 for nbr in a.GetNeighbors() if nbr.GetAtomicNum() > 1
+                )
+                if heavy_deg < 4:
+                    a.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+                    if a.HasProp("_CIPCode"):
+                        a.ClearProp("_CIPCode")
 
         rebuilt_mol: Chem.Mol | None = None
         rebuilt_conf: Chem.Conformer | None = None
