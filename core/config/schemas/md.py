@@ -307,6 +307,11 @@ def build_md_setup_args(config: ConfigDict) -> list[str]:
         raise ValueError(
             f"FATAL: 'hmr_alpha_ceiling' ({alpha_ceil_val}) must lie strictly within (sqrt(2), sqrt(3))!"
         )
+    if res_margin_val >= alpha_ceil_val - math.sqrt(2.0):
+        raise ValueError(
+            f"FATAL: 'hmr_resonance_margin' ({res_margin_val}) must be strictly smaller than "
+            f"'hmr_alpha_ceiling - sqrt(2)' ({alpha_ceil_val - math.sqrt(2.0):.4f})!"
+        )
     prod_sec = require_section(md_cfg, "production", "md.yaml")
     for pkey in ("dt_ps", "temperature"):
         if pkey not in prod_sec or prod_sec[pkey] is None:

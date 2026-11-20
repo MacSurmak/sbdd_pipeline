@@ -622,8 +622,8 @@ def _apply_group_h_masses(
     masses = np.array(tpl.base_masses, dtype=np.float64)
     assigned_h: set[int] = set()
 
-    for grp, m_h in zip(tpl.heavy_groups, h_masses_per_group):
-        for hv, h_tuple in zip(grp.heavy_locals, grp.h_locals_per_heavy):
+    for grp, m_h in zip(tpl.heavy_groups, h_masses_per_group, strict=True):
+        for hv, h_tuple in zip(grp.heavy_locals, grp.h_locals_per_heavy, strict=True):
             for hi in h_tuple:
                 delta = m_h - float(masses[hi])
                 masses[hi] = m_h
@@ -653,18 +653,6 @@ def _optimize_template(
     cfg: SpectralHmrConfig,
 ) -> TemplateOptResult:
     """Runs Two-Tier Strictly-XH Spectral Minimax + Band-Gap HMR on one template."""
-    mech = _FragmentMechanics(tpl)
-    hess, jac_g = mech.relax_and_compute_hessian()
-
-    u3_h_masses: list[float] = []
-    for grp in tpl.heavy_groups:
-        max_allow = grp.base_h_mass + (grp.base_heavy_mass - 4.5) / float(grp.n_h)
-        u3_h_masses.append(min(3.0, max_allow))
-    m_u3 = _apply_group_h_masses(tpl, u3_h_masses, 3.0, 4.5)
-    w_u3, _mode_u3 = _constrained_max_mode(hess, jac_g, m_u3)
-    u3_alpha = w_u3 * cfg.dt_ps
-    u3_t_lf = _leapfrog_period_fs(w_u3, cfg.dt_ps)
-
     bounds: list[tuple[float, float]] = []
     for grp in tpl.heavy_groups:
         m_lo = _rayleigh_min_h_mass(cfg, grp.r0_min_nm)
@@ -679,113 +667,169 @@ def _optimize_template(
             )
         bounds.append((m_lo, m_hi))
 
+    mech = _FragmentMechanics(tpl)
+    hess, jac_g = mech.relax_and_compute_hessian()
+
+    # Evaluate max-inertia uniform HMR baseline (m_H = upper bound, typically 3.0 Da).
+    u_max_h: list[float] = [round(hi, 4) for _lo, hi in bounds]
+    m_u3 = _apply_group_h_masses(tpl, u_max_h, cfg.max_h_mass, cfg.heavy_mass_floor)
+    u3_alphas = _constrained_all_alphas(hess, jac_g, m_u3, cfg.dt_ps)
+    w_u3, mode_u3 = _constrained_max_mode(hess, jac_g, m_u3)
+    u3_alpha = w_u3 * cfg.dt_ps
+    u3_t_lf = _leapfrog_period_fs(w_u3, cfg.dt_ps)
+    u3_min_gap = float(np.min(np.abs(u3_alphas - SQRT2))) if u3_alphas.size > 0 else 1.0
+
     n_grp = len(tpl.heavy_groups)
-    best_h: list[float] = []
-
-    if n_grp > 0:
-        def _lse_obj(vec: FloatArray, beta_val: float) -> float:
-            clamped = [min(max(float(v), lo), hi) for v, (lo, hi) in zip(vec, bounds)]
-            m_vec = _apply_group_h_masses(tpl, clamped, CAP_H_MASS_DA, cfg.heavy_mass_floor)
-            lse_w = _constrained_lse_omega(hess, jac_g, m_vec, beta_val)
-            return lse_w - 2.0e-3 * (sum(clamped) / float(n_grp))
-
-        def _obj_s1(v: FloatArray) -> float:
-            return _lse_obj(v, 0.25)
-
-        def _obj_s2(v: FloatArray) -> float:
-            return _lse_obj(v, 1.5)
-
-        start_lo = np.array([lo for lo, _hi in bounds], dtype=np.float64)
-        start_mid = np.array([0.5 * (lo + hi) for lo, hi in bounds], dtype=np.float64)
-
-        best_x = start_lo
-        best_w = float("inf")
-        for s_vec in (start_lo, start_mid):
-            res1 = minimize(
-                _obj_s1,
-                s_vec,
-                method="L-BFGS-B",
-                bounds=bounds,
-                options={"ftol": 1.0e-6, "eps": 1.0e-3, "maxiter": 60},
-            )
-            cand = [min(max(float(v), lo), hi) for v, (lo, hi) in zip(res1.x, bounds)]
-            w_cand, _mv = _constrained_max_mode(
-                hess, jac_g, _apply_group_h_masses(tpl, cand, CAP_H_MASS_DA, cfg.heavy_mass_floor)
-            )
-            if w_cand < best_w:
-                best_w = w_cand
-                best_x = np.array(cand, dtype=np.float64)
-
-        res2 = minimize(
-            _obj_s2,
-            best_x,
-            method="L-BFGS-B",
-            bounds=bounds,
-            options={"ftol": 1.0e-7, "eps": 5.0e-4, "maxiter": 60},
-        )
-        cand2 = [min(max(float(v), lo), hi) for v, (lo, hi) in zip(res2.x, bounds)]
-        w_s2, _mv2 = _constrained_max_mode(
-            hess, jac_g, _apply_group_h_masses(tpl, cand2, CAP_H_MASS_DA, cfg.heavy_mass_floor)
-        )
-        final_x = cand2 if w_s2 <= best_w else [float(v) for v in best_x]
-        best_h = [round(v, 4) for v in final_x]
-
-    m_opt = _apply_group_h_masses(tpl, best_h, CAP_H_MASS_DA, cfg.heavy_mass_floor)
-    alphas = _constrained_all_alphas(hess, jac_g, m_opt, cfg.dt_ps)
-    w_opt, mode_opt = _constrained_max_mode(hess, jac_g, m_opt)
-    alpha_opt = w_opt * cfg.dt_ps
-    min_gap = float(np.min(np.abs(alphas - SQRT2))) if alphas.size > 0 else 1.0
     used_bandgap = False
 
-    if n_grp > 0 and not (alpha_opt <= cfg.alpha_max and min_gap >= cfg.resonance_margin):
-        def _bg_obj(vec: FloatArray) -> float:
-            clamped = [min(max(float(v), lo), hi) for v, (lo, hi) in zip(vec, bounds)]
-            m_vec = _apply_group_h_masses(tpl, clamped, CAP_H_MASS_DA, cfg.heavy_mass_floor)
-            al = _constrained_all_alphas(hess, jac_g, m_vec, cfg.dt_ps)
-            if al.size == 0:
-                return 0.0
-            barrier = float(np.sum(np.exp(-45.0 * np.abs(al - SQRT2))))
-            excess = np.maximum(0.0, al - cfg.alpha_ceiling)
-            wall = 500.0 * float(np.sum(excess * excess))
-            return barrier + wall + 0.05 * float(al[0])
+    # Fast-path: preserve maximum H rotational inertia when uniform HMR already certifies.
+    if u3_alpha <= cfg.alpha_max and u3_min_gap >= cfg.resonance_margin:
+        best_h: list[float] = u_max_h
+        m_opt = m_u3
+        alphas = u3_alphas
+        w_opt = w_u3
+        mode_opt = mode_u3
+        alpha_opt = u3_alpha
+        min_gap = u3_min_gap
+    else:
+        best_h = []
+        if n_grp > 0:
+            def _lse_obj(vec: FloatArray, beta_val: float) -> float:
+                clamped = [
+                    min(max(float(v), lo), hi)
+                    for v, (lo, hi) in zip(vec, bounds, strict=True)
+                ]
+                m_vec = _apply_group_h_masses(
+                    tpl, clamped, CAP_H_MASS_DA, cfg.heavy_mass_floor
+                )
+                lse_w = _constrained_lse_omega(hess, jac_g, m_vec, beta_val)
+                return lse_w - 2.0e-3 * (sum(clamped) / float(n_grp))
 
-        bg_starts = (
-            np.array([lo for lo, _hi in bounds], dtype=np.float64),
-            np.array([min(max(1.7, lo), hi) for lo, hi in bounds], dtype=np.float64),
-            np.array([hi for _lo, hi in bounds], dtype=np.float64),
-            np.array(best_h, dtype=np.float64),
-        )
-        best_bg_h = best_h
-        best_bg_gap = min_gap if alpha_opt <= cfg.alpha_ceiling else -1.0
+            def _obj_s1(v: FloatArray) -> float:
+                return _lse_obj(v, 0.25)
 
-        for s_vec in bg_starts:
-            res_bg = minimize(
-                _bg_obj,
-                s_vec,
+            def _obj_s2(v: FloatArray) -> float:
+                return _lse_obj(v, 1.5)
+
+            start_lo = np.array([lo for lo, _hi in bounds], dtype=np.float64)
+            start_mid = np.array(
+                [0.5 * (lo + hi) for lo, hi in bounds], dtype=np.float64
+            )
+
+            best_x = start_lo
+            best_w = float("inf")
+            for s_vec in (start_lo, start_mid):
+                res1 = minimize(
+                    _obj_s1,
+                    s_vec,
+                    method="L-BFGS-B",
+                    bounds=bounds,
+                    options={"ftol": 1.0e-6, "eps": 1.0e-3, "maxiter": 60},
+                )
+                cand = [
+                    min(max(float(v), lo), hi)
+                    for v, (lo, hi) in zip(res1.x, bounds, strict=True)
+                ]
+                w_cand, _mv = _constrained_max_mode(
+                    hess,
+                    jac_g,
+                    _apply_group_h_masses(tpl, cand, CAP_H_MASS_DA, cfg.heavy_mass_floor),
+                )
+                if w_cand < best_w:
+                    best_w = w_cand
+                    best_x = np.array(cand, dtype=np.float64)
+
+            res2 = minimize(
+                _obj_s2,
+                best_x,
                 method="L-BFGS-B",
                 bounds=bounds,
-                options={"ftol": 1.0e-7, "eps": 1.0e-3, "maxiter": 80},
+                options={"ftol": 1.0e-7, "eps": 5.0e-4, "maxiter": 60},
             )
-            cand_h = [min(max(float(v), lo), hi) for v, (lo, hi) in zip(res_bg.x, bounds)]
-            al_cand = _constrained_all_alphas(
-                hess, jac_g, _apply_group_h_masses(tpl, cand_h, CAP_H_MASS_DA, cfg.heavy_mass_floor), cfg.dt_ps
+            cand2 = [
+                min(max(float(v), lo), hi)
+                for v, (lo, hi) in zip(res2.x, bounds, strict=True)
+            ]
+            w_s2, _mv2 = _constrained_max_mode(
+                hess,
+                jac_g,
+                _apply_group_h_masses(tpl, cand2, CAP_H_MASS_DA, cfg.heavy_mass_floor),
             )
-            if al_cand.size == 0:
-                continue
-            cand_max = float(al_cand[0])
-            cand_gap = float(np.min(np.abs(al_cand - SQRT2)))
-            if cand_max <= cfg.alpha_ceiling and cand_gap > best_bg_gap:
-                best_bg_gap = cand_gap
-                best_bg_h = [round(v, 4) for v in cand_h]
+            final_x = cand2 if w_s2 <= best_w else [float(v) for v in best_x]
+            best_h = [round(v, 4) for v in final_x]
 
-        if best_bg_gap >= cfg.resonance_margin:
-            best_h = best_bg_h
-            m_opt = _apply_group_h_masses(tpl, best_h, CAP_H_MASS_DA, cfg.heavy_mass_floor)
-            alphas = _constrained_all_alphas(hess, jac_g, m_opt, cfg.dt_ps)
-            w_opt, mode_opt = _constrained_max_mode(hess, jac_g, m_opt)
-            alpha_opt = w_opt * cfg.dt_ps
-            min_gap = float(np.min(np.abs(alphas - SQRT2)))
-            used_bandgap = True
+        m_opt = _apply_group_h_masses(tpl, best_h, CAP_H_MASS_DA, cfg.heavy_mass_floor)
+        alphas = _constrained_all_alphas(hess, jac_g, m_opt, cfg.dt_ps)
+        w_opt, mode_opt = _constrained_max_mode(hess, jac_g, m_opt)
+        alpha_opt = w_opt * cfg.dt_ps
+        min_gap = float(np.min(np.abs(alphas - SQRT2))) if alphas.size > 0 else 1.0
+
+        if n_grp > 0 and not (
+            alpha_opt <= cfg.alpha_max and min_gap >= cfg.resonance_margin
+        ):
+            def _bg_obj(vec: FloatArray) -> float:
+                clamped = [
+                    min(max(float(v), lo), hi)
+                    for v, (lo, hi) in zip(vec, bounds, strict=True)
+                ]
+                m_vec = _apply_group_h_masses(
+                    tpl, clamped, CAP_H_MASS_DA, cfg.heavy_mass_floor
+                )
+                al = _constrained_all_alphas(hess, jac_g, m_vec, cfg.dt_ps)
+                if al.size == 0:
+                    return 0.0
+                barrier = float(np.sum(np.exp(-45.0 * np.abs(al - SQRT2))))
+                excess = np.maximum(0.0, al - cfg.alpha_ceiling)
+                wall = 500.0 * float(np.sum(excess * excess))
+                return barrier + wall + 0.05 * float(al[0])
+
+            bg_starts = (
+                np.array([lo for lo, _hi in bounds], dtype=np.float64),
+                np.array([min(max(1.7, lo), hi) for lo, hi in bounds], dtype=np.float64),
+                np.array([hi for _lo, hi in bounds], dtype=np.float64),
+                np.array(best_h, dtype=np.float64),
+            )
+            best_bg_h = best_h
+            best_bg_gap = min_gap if alpha_opt <= cfg.alpha_ceiling else -1.0
+
+            for s_vec in bg_starts:
+                res_bg = minimize(
+                    _bg_obj,
+                    s_vec,
+                    method="L-BFGS-B",
+                    bounds=bounds,
+                    options={"ftol": 1.0e-7, "eps": 1.0e-3, "maxiter": 80},
+                )
+                cand_h = [
+                    min(max(float(v), lo), hi)
+                    for v, (lo, hi) in zip(res_bg.x, bounds, strict=True)
+                ]
+                al_cand = _constrained_all_alphas(
+                    hess,
+                    jac_g,
+                    _apply_group_h_masses(
+                        tpl, cand_h, CAP_H_MASS_DA, cfg.heavy_mass_floor
+                    ),
+                    cfg.dt_ps,
+                )
+                if al_cand.size == 0:
+                    continue
+                cand_max = float(al_cand[0])
+                cand_gap = float(np.min(np.abs(al_cand - SQRT2)))
+                if cand_max <= cfg.alpha_ceiling and cand_gap > best_bg_gap:
+                    best_bg_gap = cand_gap
+                    best_bg_h = [round(v, 4) for v in cand_h]
+
+            if best_bg_gap >= cfg.resonance_margin:
+                best_h = best_bg_h
+                m_opt = _apply_group_h_masses(
+                    tpl, best_h, CAP_H_MASS_DA, cfg.heavy_mass_floor
+                )
+                alphas = _constrained_all_alphas(hess, jac_g, m_opt, cfg.dt_ps)
+                w_opt, mode_opt = _constrained_max_mode(hess, jac_g, m_opt)
+                alpha_opt = w_opt * cfg.dt_ps
+                min_gap = float(np.min(np.abs(alphas - SQRT2)))
+                used_bandgap = True
 
     if not used_bandgap and alpha_opt <= cfg.alpha_max and min_gap >= cfg.resonance_margin:
         status = "CERTIFIED"
@@ -809,7 +853,7 @@ def _optimize_template(
     )
 
     group_results: list[GroupOptResult] = []
-    for grp, (lo, hi), m_h in zip(tpl.heavy_groups, bounds, best_h):
+    for grp, (lo, hi), m_h in zip(tpl.heavy_groups, bounds, best_h, strict=True):
         m_hv_new = grp.base_heavy_mass - float(grp.n_h) * (m_h - grp.base_h_mass)
         group_results.append(
             GroupOptResult(
@@ -887,7 +931,7 @@ def apply_spectral_hmr(
             f"Unresolved 4:1 resonance template(s): {details}"
         )
 
-    for tpl, res in zip(templates, results):
+    for tpl, res in zip(templates, results, strict=True):
         cmap = dict(res.core_mass_map)
         for inst_pairs in tpl.instances:
             for local_i, global_i in inst_pairs:
