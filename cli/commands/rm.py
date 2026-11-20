@@ -145,9 +145,36 @@ def remove_entity(name: str) -> None:
     if not deleted:
         st = session.query(SubstanceState).filter_by(state_hash=name).first()
         if st:
+            pose_ids = [p.id for p in st.poses]
+            affected_systems: dict[int, System] = {}
+            candidate_frames: dict[int, ReceptorFrame] = {}
+            for p in st.poses:
+                candidate_frames[p.receptor_frame_id] = p.receptor_frame
+                for s_lig in p.systems:
+                    affected_systems[s_lig.id] = s_lig
+                    candidate_frames[s_lig.receptor_frame_id] = s_lig.receptor_frame
+                for s_cof in p.cofactor_systems:
+                    affected_systems[s_cof.id] = s_cof
+                    candidate_frames[s_cof.receptor_frame_id] = s_cof.receptor_frame
+
+            sys_ids_to_del = set(affected_systems.keys())
+            frames_to_del: list[ReceptorFrame] = []
+            for f_obj in candidate_frames.values():
+                remaining_sys = [
+                    s for s in f_obj.systems if s.id not in sys_ids_to_del
+                ]
+                if not remaining_sys:
+                    frames_to_del.append(f_obj)
+
+            for s_obj in affected_systems.values():
+                session.delete(s_obj)
+            for f_obj in frames_to_del:
+                session.delete(f_obj)
             session.delete(st)
             console.print(
-                f"[bold green]✓ Deleted SubstanceState '{name}'.[/bold green]"
+                f"[bold green]✓ Deleted SubstanceState '{name}' "
+                f"(cascaded {len(pose_ids)} pose(s), {len(affected_systems)} system(s), "
+                f"{len(frames_to_del)} orphaned frame(s)).[/bold green]"
             )
             deleted = True
 

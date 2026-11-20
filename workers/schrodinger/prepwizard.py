@@ -25,7 +25,7 @@ from pathlib import Path
 import sys
 from typing import Final
 from schrodinger import structure
-from schrodinger.structutils import analyze, assignbondorders, build, rmsd, transform
+from schrodinger.structutils import analyze, assignbondorders, rmsd, transform
 
 SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
 PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent
@@ -74,10 +74,97 @@ def cmd_orient_complex(args: argparse.Namespace) -> None:
     complex_st.write(args.out_complex_mae)
 
 
+def _locate_heterogen_residue(
+    st: structure.Structure,
+    res_clean: str,
+    pose_name: str,
+    req_chain: str | None,
+    req_resnum: int | None,
+    source_name: str,
+) -> structure._Residue:
+    """Deterministically locates a heterogen residue by resname and optional chain/resnum."""
+    candidate_residues = [
+        r for r in st.residue if r.pdbres.strip().upper() == res_clean
+    ]
+    if not candidate_residues:
+        avail = sorted(list(set(r.pdbres.strip().upper() for r in st.residue)))
+        raise ValueError(
+            f"FATAL: Residue '{res_clean}' for pose '{pose_name}' not found in {source_name}! Available: {avail}"
+        )
+
+    if req_resnum is not None:
+        for r in candidate_residues:
+            if r.resnum == int(req_resnum) and (
+                not req_chain or r.chain.strip() == str(req_chain).strip()
+            ):
+                return r
+        raise ValueError(
+            f"FATAL: Residue '{res_clean}' at {req_chain}:{req_resnum} for pose '{pose_name}' not found in {source_name}!"
+        )
+
+    if len(candidate_residues) != 1:
+        raise ValueError(
+            f"FATAL: Ambiguous residue '{res_clean}' ({len(candidate_residues)} copies) without resnum for pose '{pose_name}'!"
+        )
+    return candidate_residues[0]
+
+
+def cmd_extract_heterogens(args: argparse.Namespace) -> None:
+    """Extracts native 3D organic heterogens from complex_mae with CCD bond order perception."""
+    complex_path = Path(args.complex_mae).resolve()
+    spec_path = Path(args.poses_spec_json).resolve()
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if not spec_path.exists():
+        raise FileNotFoundError(
+            f"FATAL: Pose specification manifest not found: {spec_path}"
+        )
+
+    poses_spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    with structure.StructureReader(str(complex_path)) as reader:
+        sts = list(reader)
+    if not sts:
+        raise ValueError(f"FATAL: No structures found in {complex_path}")
+    st = sts[0]
+    for next_st in sts[1:]:
+        st.extend(next_st)
+
+    for idx, item in enumerate(poses_spec):
+        for req_k in ("res_name", "pose_name", "chain_id", "resnum", "is_ion"):
+            if req_k not in item:
+                raise KeyError(
+                    f"FATAL: Required key '{req_k}' missing in {spec_path} entry {idx}!"
+                )
+        if bool(item["is_ion"]):
+            continue
+
+        res_clean = str(item["res_name"]).strip().upper()
+        pose_name = str(item["pose_name"])
+        matched_res = _locate_heterogen_residue(
+            st=st,
+            res_clean=res_clean,
+            pose_name=pose_name,
+            req_chain=item["chain_id"],
+            req_resnum=item["resnum"],
+            source_name=complex_path.name,
+        )
+        atoms = [a.index for a in matched_res.atom]
+        het_st = st.extract(atoms)
+        if len(het_st.molecule) > 1:
+            raise ValueError(
+                f"FATAL: Residue '{res_clean}' resolves to {len(het_st.molecule)} disconnected molecules!"
+            )
+        assignbondorders.assign_st(het_st, use_ccd=True)
+        het_st.title = res_clean
+        het_st.write(str(out_dir / f"raw_het_{idx}.sdf"))
+
+
 def cmd_prepwizard(args: argparse.Namespace) -> None:
     env = resolve_schrodinger_jobdb_env()
     complex_path = Path(args.complex_mae).resolve()
     spec_path = Path(args.poses_spec_json).resolve()
+    mapped_dir = Path(args.mapped_dir).resolve()
     out_path = Path(args.out_mae).resolve()
 
     if not spec_path.exists():
@@ -100,101 +187,42 @@ def cmd_prepwizard(args: argparse.Namespace) -> None:
                 raise KeyError(
                     f"FATAL: Required key '{req_k}' missing in {spec_path} entry {idx}!"
                 )
-        is_ion = bool(item["is_ion"])
-        if is_ion:
+        if bool(item["is_ion"]):
             continue
 
         res_clean = str(item["res_name"]).strip().upper()
         pose_name = str(item["pose_name"])
-        req_chain = item["chain_id"]
-        req_resnum = item["resnum"]
-
-        candidate_residues = [
-            r for r in st.residue if r.pdbres.strip().upper() == res_clean
-        ]
-        if not candidate_residues:
-            avail = sorted(list(set(r.pdbres.strip().upper() for r in st.residue)))
-            raise ValueError(
-                f"FATAL: Residue '{res_clean}' for pose '{pose_name}' not found in {complex_path.name}! Available: {avail}"
-            )
-
-        matched_res = None
-        if req_resnum is not None:
-            for r in candidate_residues:
-                if r.resnum == int(req_resnum) and (
-                    not req_chain or r.chain.strip() == str(req_chain).strip()
-                ):
-                    matched_res = r
-                    break
-            if matched_res is None:
-                raise ValueError(
-                    f"FATAL: Residue '{res_clean}' at {req_chain}:{req_resnum} for pose '{pose_name}' not found in {complex_path.name}!"
-                )
-        else:
-            if len(candidate_residues) != 1:
-                raise ValueError(
-                    f"FATAL: Ambiguous residue '{res_clean}' ({len(candidate_residues)} copies) without resnum for pose '{pose_name}'!"
-                )
-            matched_res = candidate_residues[0]
+        matched_res = _locate_heterogen_residue(
+            st=st,
+            res_clean=res_clean,
+            pose_name=pose_name,
+            req_chain=item["chain_id"],
+            req_resnum=item["resnum"],
+            source_name=complex_path.name,
+        )
 
         orig_chain = matched_res.chain
         orig_resnum = matched_res.resnum
         orig_pdbres = matched_res.pdbres
         atoms = [a.index for a in matched_res.atom]
-        het_st = st.extract(atoms)
-        if len(het_st.molecule) > 1:
-            raise ValueError(
-                f"FATAL: Residue '{res_clean}' resolves to {len(het_st.molecule)} disconnected molecules!"
-            )
 
-        assignbondorders.assign_st(het_st, use_ccd=True)
-        build.add_hydrogens(het_st)
-
-        het_in_mae = Path(f"het_{idx}_{res_clean}_in.mae").resolve()
-        het_out_mae = Path(f"het_{idx}_{res_clean}_epik.mae").resolve()
-        het_st.write(str(het_in_mae))
-
-        run_schrodinger_cmd(
-            get_tool("epik")
-            + [
-                "-ph",
-                str(float(args.target_ph)),
-                "-pht",
-                str(float(args.ph_tolerance)),
-                "-ms",
-                "1",
-                "-imae",
-                str(het_in_mae),
-                "-omae",
-                str(het_out_mae),
-                "-NOJOBID",
-            ],
-            env=env,
-            job_name=f"epik_{idx}_{res_clean}",
-        )
-        if not het_out_mae.exists() or het_out_mae.stat().st_size == 0:
+        mapped_sdf = mapped_dir / f"mapped_het_{idx}.sdf"
+        if not mapped_sdf.exists() or mapped_sdf.stat().st_size == 0:
             raise FileNotFoundError(
-                f"FATAL: Aqueous Epik failed to produce protonated structure for '{res_clean}' ({pose_name}): {het_out_mae}"
+                f"FATAL: Transferred canonical heterogen SDF missing for '{res_clean}' ({pose_name}): {mapped_sdf}"
             )
-
-        with structure.StructureReader(str(het_out_mae)) as epik_reader:
-            epik_sts = list(epik_reader)
-        if not epik_sts:
+        mapped_het = structure.StructureReader.read(str(mapped_sdf))
+        if len(mapped_het.molecule) != 1:
             raise ValueError(
-                f"FATAL: Epik returned zero structures for '{res_clean}' ({pose_name}) in {het_out_mae}!"
+                f"FATAL: Transferred heterogen '{res_clean}' ({pose_name}) resolved to {len(mapped_het.molecule)} molecules!"
             )
-        epik_het = epik_sts[0]
-        if len(epik_het.molecule) != 1:
-            raise ValueError(
-                f"FATAL: Epik output for '{res_clean}' ({pose_name}) resolved to {len(epik_het.molecule)} molecules!"
-            )
-        for atom_obj in epik_het.atom:
+        for atom_obj in mapped_het.atom:
             atom_obj.chain = orig_chain
             atom_obj.resnum = orig_resnum
             atom_obj.pdbres = orig_pdbres
 
         st.deleteAtoms(atoms)
-        st.extend(epik_het)
+        st.extend(mapped_het)
 
     prepped_in_path = Path("complex_epik_ready.mae").resolve()
     st.write(str(prepped_in_path))
@@ -274,6 +302,9 @@ def cmd_split_prepared(args: argparse.Namespace) -> None:
 
     poses_spec = json.loads(spec_path.read_text(encoding="utf-8"))
     extracted_records = []
+    holo_st_for_pv = st.copy()
+    holo_lig_st: structure.Structure | None = None
+    holo_lig_atoms: list[int] = []
 
     for item in poses_spec:
         res_clean = str(item["res_name"]).strip().upper()
@@ -324,6 +355,21 @@ def cmd_split_prepared(args: argparse.Namespace) -> None:
         if not is_ion:
             pose_st = reorder_structure_for_update_groups(pose_st)
 
+        if is_lig:
+            holo_lig_res = _locate_heterogen_residue(
+                st=holo_st_for_pv,
+                res_clean=res_clean,
+                pose_name=pose_name,
+                req_chain=req_chain,
+                req_resnum=req_resnum,
+                source_name=str(args.complex_mae),
+            )
+            holo_lig_atoms = [a.index for a in holo_lig_res.atom]
+            lig_copy = pose_st.copy()
+            lig_copy.title = pose_name
+            lig_copy.property["s_m_title"] = pose_name
+            holo_lig_st = lig_copy
+
         pose_st.title = res_clean
         pose_dir = Path("substances") / inchikey / "poses" / pose_name
         pose_dir.mkdir(parents=True, exist_ok=True)
@@ -348,6 +394,13 @@ def cmd_split_prepared(args: argparse.Namespace) -> None:
 
     st.write(args.out_receptor_mae)
     st.write(args.out_receptor_pdb)
+
+    if args.out_holo_pv and holo_lig_st is not None and holo_lig_atoms:
+        holo_st_for_pv.deleteAtoms(holo_lig_atoms)
+        holo_st_for_pv.property["b_glide_receptor"] = 1
+        with structure.StructureWriter(args.out_holo_pv) as pv_writer:
+            pv_writer.append(holo_st_for_pv)
+            pv_writer.append(holo_lig_st)
 
     Path(args.out_manifest).write_text(
         json.dumps(extracted_records, indent=2), encoding="utf-8"
@@ -377,12 +430,17 @@ def main() -> None:
     p_ori.add_argument("--complex_mae", required=True)
     p_ori.add_argument("--out_complex_mae", required=True)
 
+    p_eh = subparsers.add_parser("extract_heterogens")
+    p_eh.add_argument("--complex_mae", required=True)
+    p_eh.add_argument("--poses_spec_json", required=True)
+    p_eh.add_argument("--out_dir", required=True)
+
     p_pw = subparsers.add_parser("prepwizard")
     p_pw.add_argument("--complex_mae", required=True)
     p_pw.add_argument("--poses_spec_json", required=True)
+    p_pw.add_argument("--mapped_dir", required=True)
     p_pw.add_argument("--out_mae", required=True)
     p_pw.add_argument("--target_ph", required=True)
-    p_pw.add_argument("--ph_tolerance", required=True)
     p_pw.add_argument("--min_rmsd", required=True)
     p_pw.add_argument("--cap_termini", action="store_true")
 
@@ -396,6 +454,7 @@ def main() -> None:
     p_spl.add_argument("--poses_spec_json", required=True)
     p_spl.add_argument("--out_receptor_mae", required=True)
     p_spl.add_argument("--out_receptor_pdb", required=True)
+    p_spl.add_argument("--out_holo_pv", default="")
     p_spl.add_argument("--out_manifest", default="extracted_poses.json")
     p_spl.add_argument("--out_receipt", default="prep_poses_receipt.tsv")
 
@@ -404,6 +463,8 @@ def main() -> None:
         cmd_extract_complex(args)
     elif args.subcommand == "orient_complex":
         cmd_orient_complex(args)
+    elif args.subcommand == "extract_heterogens":
+        cmd_extract_heterogens(args)
     elif args.subcommand == "prepwizard":
         cmd_prepwizard(args)
     elif args.subcommand == "apply_membrane":

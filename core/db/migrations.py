@@ -17,6 +17,7 @@ WHY THIS MODULE IS SEPARATED FROM `models.py`:
 import os
 from pathlib import Path
 from typing import Final
+from sqlalchemy import Table
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import SQLAlchemyError
 from core.db.models import (
@@ -28,7 +29,7 @@ from core.db.models import (
     TrajectoryCluster,
 )
 
-SCHEMA_VERSION: Final[int] = 3
+SCHEMA_VERSION: Final[int] = 4
 
 
 def _backfill_substance_state_metadata(conn: Connection) -> None:
@@ -106,10 +107,20 @@ def migrate_schema(engine: Engine) -> None:
 
         cursor_sys = conn.exec_driver_sql("PRAGMA table_info(systems)")
         existing_sys_cols = {row[1] for row in cursor_sys.fetchall()}
-        if existing_sys_cols and "path_dry_prmtop" not in existing_sys_cols:
-            conn.exec_driver_sql(
-                "ALTER TABLE systems ADD COLUMN path_dry_prmtop VARCHAR"
-            )
+        if existing_sys_cols:
+            if "path_dry_prmtop" not in existing_sys_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE systems ADD COLUMN path_dry_prmtop VARCHAR"
+                )
+            for sys_float_col in (
+                "prime_mmgbsa_dg",
+                "prime_lig_strain",
+                "prime_total_dg",
+            ):
+                if sys_float_col not in existing_sys_cols:
+                    conn.exec_driver_sql(
+                        f"ALTER TABLE systems ADD COLUMN {sys_float_col} FLOAT"
+                    )
 
         cursor_sub = conn.exec_driver_sql("PRAGMA table_info(substances)")
         existing_sub_cols = {row[1] for row in cursor_sub.fetchall()}
@@ -134,18 +145,30 @@ def migrate_schema(engine: Engine) -> None:
                 conn.exec_driver_sql(
                     "ALTER TABLE substance_states ADD COLUMN charge_method VARCHAR(32)"
                 )
+            for st_float_col in (
+                "epik_state_penalty",
+                "epik_population_pct",
+                "epik_target_ph",
+                "epik_ph_tolerance",
+            ):
+                if st_float_col not in existing_st_cols:
+                    conn.exec_driver_sql(
+                        f"ALTER TABLE substance_states ADD COLUMN {st_float_col} FLOAT"
+                    )
             _backfill_substance_state_metadata(conn)
 
-    Base.metadata.create_all(
-        engine,
-        tables=[
+    target_tables: list[Table] = [
+        t
+        for t in (
             ClusteringRun.__table__,
             TrajectoryCluster.__table__,
             MmpbsaRun.__table__,
             DockingRun.__table__,
             DockedPose.__table__,
-        ],
-    )
+        )
+        if isinstance(t, Table)
+    ]
+    Base.metadata.create_all(engine, tables=target_tables)
 
     needs_dp_rebuild = False
     old_dp_col_names: set[str] = set()

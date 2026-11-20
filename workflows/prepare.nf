@@ -3,15 +3,50 @@
  * Standalone receptor and ligand preparation workflow with ensemble support
  */
 
+include { EPIK_SUBSTANCE   } from '../modules/schrodinger/epik_states'
 include { PREPARE_RECEPTOR } from '../subworkflows/prepare_receptor'
 include { PREPARE_LIGANDS  } from '../subworkflows/prepare_ligands'
 
 workflow PREPARE_WF {
-    if (!params.plan) { error "FATAL: Parameter --plan (JSON) is required for database-driven preparation." }
-    
+    if (params.states_plan) {
+        def sPlanFile = file(params.states_plan)
+        if (!sPlanFile.exists()) { error "FATAL: States plan file not found at ${params.states_plan}" }
+        def sPlanData = new groovy.json.JsonSlurperClassic().parseText(sPlanFile.text)
+        def sCfg = sPlanData.config
+        def sItems = sPlanData.substances ?: []
+
+        ch_epik_in = Channel.fromList(sItems).map { item ->
+            def spec_f = file(item.spec_json)
+            if (!spec_f.exists()) { error "FATAL: Substance Epik spec JSON not found: ${item.spec_json}" }
+            def meta = [
+                id: item.res_name,
+                inchikey: item.inchikey,
+                project: params.project_name
+            ]
+            [ meta, spec_f.toAbsolutePath() ]
+        }
+
+        EPIK_SUBSTANCE(
+            ch_epik_in,
+            sCfg.target_ph,
+            sCfg.ph_tolerance,
+            sCfg.epik_max_states,
+            params.outdir
+        )
+
+        EPIK_SUBSTANCE.out.receipt.collectFile(
+            name: 'prep_states_receipt.tsv',
+            storeDir: params.outdir,
+            keepHeader: false
+        )
+        return
+    }
+
+    if (!params.plan) { error "FATAL: Parameter --plan (JSON) or --states_plan (JSON) is required for database-driven preparation." }
+
     def planFile = file(params.plan)
     if (!planFile.exists()) { error "FATAL: Plan file not found at ${params.plan}" }
-    
+
     def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
     def cfg = planData.config
 
@@ -34,6 +69,7 @@ workflow PREPARE_WF {
                 native_ligand: target.native_ligand ?: "",
                 cofactors: target.cofactors ?: [],
                 heterogens: target.heterogens ?: [],
+                state_sdfs: target.state_sdfs ?: [],
                 spec_json: target.spec_json
             ]
 

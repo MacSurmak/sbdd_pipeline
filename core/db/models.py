@@ -215,6 +215,10 @@ class SubstanceState(Base):
     state: Mapped[str] = mapped_column(String, default="raw", nullable=False)
     forcefield: Mapped[str | None] = mapped_column(String(32), nullable=True)
     charge_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    epik_state_penalty: Mapped[float | None] = mapped_column(Float, nullable=True)
+    epik_population_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    epik_target_ph: Mapped[float | None] = mapped_column(Float, nullable=True)
+    epik_ph_tolerance: Mapped[float | None] = mapped_column(Float, nullable=True)
     path_sdf: Mapped[str | None] = mapped_column(String, nullable=True)
     path_mol2: Mapped[str | None] = mapped_column(String, nullable=True)
     path_frcmod: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -318,6 +322,9 @@ class System(Base):
     path_top: Mapped[str | None] = mapped_column(String, nullable=True)
     path_ndx: Mapped[str | None] = mapped_column(String, nullable=True)
     path_dry_prmtop: Mapped[str | None] = mapped_column(String, nullable=True)
+    prime_mmgbsa_dg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prime_lig_strain: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prime_total_dg: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )

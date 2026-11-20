@@ -670,3 +670,49 @@ def render_stratification_table(
     )
     console.print(f"[dim]Plot:[/dim] {out_plot}")
     console.print(f"[dim]Timeseries:[/dim] {out_ts}\n")
+
+
+def render_prep_summary_table(
+    prep_rows: list[dict[str, str | int | float | None]],
+) -> None:
+    """Renders the post-preparation summary table with Epik states and Prime MM-GBSA energies."""
+    if not prep_rows:
+        return
+
+    table = Table(
+        title="Prepared Systems Summary (Epik Microstates & Prime MM-GBSA)",
+        show_header=True,
+    )
+    table.add_column("Target", style="magenta")
+    table.add_column("System", style="bold cyan")
+    table.add_column("Ligand (State / q)", style="bold")
+    table.add_column("Cofactors", style="yellow")
+    table.add_column("Epik Pen (Pop %)", justify="right")
+    table.add_column("Prime dG_bind", justify="right", style="bold green")
+    table.add_column("Lig Strain", justify="right")
+    table.add_column("Total dG (Bind+Epik)", justify="right", style="bold magenta")
+
+    for r in prep_rows:
+        pen_v = r["epik_penalty"]
+        pop_v = r["epik_pop_pct"]
+        if pen_v is not None and pop_v is not None:
+            epik_cell = f"+{float(pen_v):.2f} ({float(pop_v):.1f}%)"
+        elif pen_v is not None:
+            epik_cell = f"+{float(pen_v):.2f}"
+        else:
+            epik_cell = "-"
+
+        table.add_row(
+            str(r["target"]),
+            str(r["system"]),
+            str(r["ligand_desc"]),
+            str(r["cofactors_desc"]),
+            epik_cell,
+            format_metric(r["prime_dg"]),
+            format_metric(r["prime_strain"]),
+            format_metric(r["prime_total_dg"]),
+        )
+
+    console.print()
+    console.print(table)
+    console.print()

@@ -17,9 +17,10 @@
 include { EXTRACT_COMPLEX } from "../modules/schrodinger/extract_complex"
 include { IMMERS          } from "../modules/membrane/immers"
 include { ORIENT_COMPLEX  } from "../modules/schrodinger/orient_complex"
-include { PREPWIZARD      } from "../modules/schrodinger/prepwizard"
-include { APPLY_MEMBRANE   } from "../modules/membrane/apply_membrane"
-include { SPLIT_PREPARED   } from "../modules/schrodinger/split_prepared"
+include { PREPWIZARD                         } from "../modules/schrodinger/prepwizard"
+include { APPLY_MEMBRANE                     } from "../modules/membrane/apply_membrane"
+include { SPLIT_PREPARED                     } from "../modules/schrodinger/split_prepared"
+include { PRIME_MMGBSA as PREP_PRIME_MMGBSA  } from "../modules/schrodinger/prime_mmgbsa"
 
 workflow PREPARE_RECEPTOR {
     take:
@@ -29,9 +30,9 @@ workflow PREPARE_RECEPTOR {
     main:
     def membrane_enabled = cfg.membrane
     def target_ph = cfg.target_ph
-    def ph_tol = cfg.ph_tolerance
     def min_rmsd = cfg.minimize_rmsd
     def cap_termini = cfg.cap_termini
+    def prime_job_type = cfg.prime_job_type
 
     EXTRACT_COMPLEX(
         ch_receptor,
@@ -64,13 +65,13 @@ workflow PREPARE_RECEPTOR {
     }
 
     ch_prep_with_spec = ch_prep_in.map { meta, complex_mae ->
-        [ meta, complex_mae, file(meta.spec_json) ]
+        def st_sdfs = meta.state_sdfs ? meta.state_sdfs.collect { file(it) } : []
+        [ meta, complex_mae, file(meta.spec_json), st_sdfs ]
     }
 
     PREPWIZARD(
         ch_prep_with_spec,
         target_ph,
-        ph_tol,
         min_rmsd,
         cap_termini
     )
@@ -101,6 +102,19 @@ workflow PREPARE_RECEPTOR {
 
     ch_receipt_data.collectFile(name: 'prep_receipt.tsv', storeDir: params.outdir, newLine: true)
     SPLIT_PREPARED.out.poses_receipt.collectFile(name: 'prep_poses_receipt.tsv', storeDir: params.outdir, newLine: true)
+
+    PREP_PRIME_MMGBSA(
+        SPLIT_PREPARED.out.holo_pv,
+        prime_job_type,
+        membrane_enabled
+    )
+
+    PREP_PRIME_MMGBSA.out.scores_csv
+        .map { meta, scores_csv ->
+            def mmgbsa_dir = file("${params.outdir}/targets/${meta.target}/frames/${meta.name}/mmgbsa").toAbsolutePath()
+            "${meta.name}\t${mmgbsa_dir}/${scores_csv.name}"
+        }
+        .collectFile(name: 'prep_mmgbsa_receipt.tsv', storeDir: params.outdir, newLine: true)
 
     emit:
     prepared_mae     = SPLIT_PREPARED.out.prepared_mae

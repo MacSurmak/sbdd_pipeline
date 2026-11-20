@@ -35,6 +35,7 @@ console: Final[Console] = Console()
 
 PLAN_FLAG_KEYS: Final[tuple[str, ...]] = (
     "plan",
+    "states_plan",
     "heal_plan",
     "dock_plan",
     "redock_plan",

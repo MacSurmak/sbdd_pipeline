@@ -71,9 +71,17 @@ def _render_detailed_substance_node(
     for st in states:
         st_color = "green" if st.state == "ready" else "yellow"
         q_label = f"q={st.formal_charge:+d}" if st.formal_charge != 0 else "neutral"
+        epik_info = ""
+        if st.epik_state_penalty is not None:
+            pop_str = (
+                f", {st.epik_population_pct:.1f}%"
+                if st.epik_population_pct is not None
+                else ""
+            )
+            epik_info = f" [dim](Epik: +{st.epik_state_penalty:.2f} kcal/mol{pop_str})[/dim]"
         param_status = _format_param_status(st)
         state_node = sub_node.add(
-            f"State: [magenta]{st.state_hash}[/magenta] [{st_color}]\\[{st.state}][/{st_color}] [cyan]({q_label})[/cyan]{param_status} [dim]SMILES: {escape(st.isomeric_smiles)}[/dim]"
+            f"State: [magenta]{st.state_hash}[/magenta] [{st_color}]\\[{st.state}][/{st_color}] [cyan]({q_label})[/cyan]{epik_info}{param_status} [dim]SMILES: {escape(st.isomeric_smiles)}[/dim]"
         )
 
         poses = (
@@ -210,8 +218,21 @@ def print_tree(
                     cofs_label = (
                         f" [yellow]+[{','.join(cofs)}][/yellow]" if cofs else ""
                     )
+                    prime_label = ""
+                    if s.prime_mmgbsa_dg is not None:
+                        tot_str = (
+                            f", Total={s.prime_total_dg:.2f}"
+                            if s.prime_total_dg is not None
+                            else ""
+                        )
+                        str_str = (
+                            f", Strain={s.prime_lig_strain:.2f}"
+                            if s.prime_lig_strain is not None
+                            else ""
+                        )
+                        prime_label = f" [bold magenta][Prime dG={s.prime_mmgbsa_dg:.2f}{tot_str}{str_str} kcal/mol][/bold magenta]"
                     sys_node = s_branch.add(
-                        f"[{s_color}]{s.name}[/{s_color}] [dim](state={s.state})[/dim] on [cyan]{s.receptor_frame.name}[/cyan]{pose_label}{cofs_label}"
+                        f"[{s_color}]{s.name}[/{s_color}] [dim](state={s.state})[/dim] on [cyan]{s.receptor_frame.name}[/cyan]{pose_label}{cofs_label}{prime_label}"
                     )
 
                     trajs = (

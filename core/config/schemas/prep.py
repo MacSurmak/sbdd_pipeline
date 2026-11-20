@@ -11,6 +11,7 @@ ARCHITECTURAL ROLE:
 
 from typing import Final
 from core.config.base import ConfigDict, optional_section, parse_bool, require_section
+from core.config.schemas.docking import build_rescore_config_dict
 
 VALID_PPM_MEMBRANE_CODES: Final[frozenset[str]] = frozenset(
     {
@@ -46,7 +47,14 @@ def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
     structured dictionary to be embedded directly in `prep_plan.json`.
     """
     prep_cfg = require_section(config, "preparation", "project.yaml")
-    for yaml_k in ("target_ph", "ph_tolerance", "minimize_rmsd", "cap_termini"):
+    for yaml_k in (
+        "target_ph",
+        "ph_tolerance",
+        "epik_max_states",
+        "max_state_combinations",
+        "minimize_rmsd",
+        "cap_termini",
+    ):
         if yaml_k not in prep_cfg or prep_cfg[yaml_k] is None:
             raise ValueError(f"FATAL: 'preparation.{yaml_k}' is required!")
     if float(str(prep_cfg["ph_tolerance"])) <= 0.0:
@@ -55,6 +63,13 @@ def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
             f"got {prep_cfg['ph_tolerance']}! Epik interprets -pht as an energy window (pHt * 1.36 kcal/mol); "
             f"0.0 drops dominant physiological microstates."
         )
+    epik_max_states = int(str(prep_cfg["epik_max_states"]))
+    max_state_combos = int(str(prep_cfg["max_state_combinations"]))
+    if epik_max_states <= 0 or max_state_combos <= 0:
+        raise ValueError(
+            "FATAL: 'preparation.epik_max_states' and 'preparation.max_state_combinations' must be positive integers!"
+        )
+    rescore_cfg = build_rescore_config_dict(config)
 
     glide_cfg = require_section(config, "glide", "glide.yaml")
     lp_cfg = require_section(glide_cfg, "ligprep", "glide.yaml")
@@ -125,12 +140,15 @@ def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
     return {
         "target_ph": float(str(prep_cfg["target_ph"])),
         "ph_tolerance": float(str(prep_cfg["ph_tolerance"])),
+        "epik_max_states": epik_max_states,
+        "max_state_combinations": max_state_combos,
         "minimize_rmsd": float(str(prep_cfg["minimize_rmsd"])),
         "cap_termini": parse_bool(prep_cfg["cap_termini"], "preparation.cap_termini"),
         "membrane": is_mem,
         "membrane_type": mem_type,
         "membrane_topo": mem_topo,
         "membrane_chains": mem_chains,
+        "prime_job_type": str(rescore_cfg["job_type"]),
         "ligand_ph": float(str(lp_cfg["target_ph"])),
         "ligand_ph_tol": float(str(lp_cfg["ph_tolerance"])),
         "ligprep_ff": int(str(lp_cfg["force_field"])),
@@ -142,14 +160,19 @@ def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
 def build_prep_args(config: ConfigDict) -> list[str]:
     """
     Validates preparation config and returns strictly the Slurm hardware resource limits
-    (`ligprep_cpus`, `ligprep_mem_gb`) required by `conf/modules.config`.
+    (`ligprep_cpus`, `ligprep_mem_gb`, `rescore_cpus`, `rescore_mem_gb`) required by `conf/modules.config`.
     """
     _ = build_prep_config_dict(config)
     glide_cfg = require_section(config, "glide", "glide.yaml")
     lp_cfg = require_section(glide_cfg, "ligprep", "glide.yaml")
+    rescore_cfg = build_rescore_config_dict(config)
     return [
         "--ligprep_cpus",
         str(int(str(lp_cfg["cpus"]))),
         "--ligprep_mem_gb",
         str(int(str(lp_cfg["memory_gb"]))),
+        "--rescore_cpus",
+        str(int(str(rescore_cfg["cpus"]))),
+        "--rescore_mem_gb",
+        str(int(str(rescore_cfg["memory_gb"]))),
     ]
