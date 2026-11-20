@@ -21,20 +21,19 @@ PHYSICAL INVARIANTS:
 =========================================================================================
 """
 
+from collections import defaultdict
+from dataclasses import dataclass
 import hashlib
 import json
 import math
-from collections import defaultdict
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, TypeAlias
 
-import numpy as np
-import parmed as pmd
-from numpy.typing import NDArray
-from scipy.optimize import minimize
-
 from core.chem.constants import WATER_RESIDUES
+import numpy as np
+from numpy.typing import NDArray
+import parmed as pmd
+from scipy.optimize import minimize
 
 # GROMACS internal units: nm, ps, kJ/mol, Da (1 kJ/mol == 1 Da * nm^2 / ps^2).
 KB_KJ_MOL_K: Final[float] = 0.00831446261815324
@@ -43,10 +42,11 @@ ANG_TO_NM: Final[float] = 0.1
 SQRT2: Final[float] = math.sqrt(2.0)
 SQRT3: Final[float] = math.sqrt(3.0)
 HESSIAN_STEP_NM: Final[float] = 1.0e-5
+ANHARMONIC_STEP_Q: Final[float] = 1.0e-3
+QUANT_EPS: Final[float] = 1.0e-9
+LSE_BETA_ALPHA: Final[float] = 400.0
 MASS_CONSERVATION_TOL_DA: Final[float] = 1.0e-4
 MASS_BOUND_TOL_DA: Final[float] = 1.0e-6
-ACTIVE_MODE_AMP_THRESHOLD: Final[float] = 0.01
-MAX_ACTIVE_ROUNDS: Final[int] = 3
 
 FloatArray: TypeAlias = NDArray[np.float64]
 IntArray: TypeAlias = NDArray[np.int32]
@@ -70,6 +70,23 @@ class SpectralHmrConfig:
 
     def __post_init__(self) -> None:
         """Fail-Fast validation of all physical and spectral invariants at domain boundary."""
+        numeric_fields: tuple[tuple[str, float], ...] = (
+            ("dt_ps", self.dt_ps),
+            ("temperature_k", self.temperature_k),
+            ("max_h_mass", self.max_h_mass),
+            ("min_h_mass", self.min_h_mass),
+            ("heavy_mass_floor", self.heavy_mass_floor),
+            ("rayleigh_c_tail", self.rayleigh_c_tail),
+            ("lincs_theta_crit_deg", self.lincs_theta_crit_deg),
+            ("resonance_margin", self.resonance_margin),
+            ("alpha_max", self.alpha_max),
+            ("alpha_ceiling", self.alpha_ceiling),
+        )
+        for field_name, field_val in numeric_fields:
+            if not math.isfinite(field_val):
+                raise ValueError(
+                    f"FATAL: SpectralHmrConfig.{field_name} must be finite, got {field_val}!"
+                )
         if self.dt_ps <= 0.0:
             raise ValueError(
                 f"FATAL: SpectralHmrConfig.dt_ps must be > 0, got {self.dt_ps}!"
@@ -176,6 +193,8 @@ class TemplateOptResult:
     opt_alpha: float
     opt_t_lf_fs: float
     min_gap_4to1: float
+    anharmonic_shift_alpha: float
+    effective_margin: float
     dt_cert_fs: float
     top6_alphas: tuple[float, ...]
     bottleneck_atoms: tuple[str, ...]
@@ -184,18 +203,18 @@ class TemplateOptResult:
 
 
 def _quantize_lo(val: float) -> float:
-    """Rounds lower bound strictly upward to 0.0001 Da so feasibility is never violated."""
-    return math.ceil(val * 10000.0) / 10000.0
+    """Rounds lower bound strictly upward to 0.0001 Da with IEEE-754 guard epsilon."""
+    return math.ceil(val * 10000.0 - QUANT_EPS) / 10000.0
 
 
 def _quantize_hi(val: float) -> float:
-    """Rounds upper bound strictly downward to 0.0001 Da so heavy-atom floor is never violated."""
-    return math.floor(val * 10000.0) / 10000.0
+    """Rounds upper bound strictly downward to 0.0001 Da with IEEE-754 guard epsilon."""
+    return math.floor(val * 10000.0 + QUANT_EPS) / 10000.0
 
 
 def _quantize_in_bounds(val: float, lo: float, hi: float) -> float:
     """Quantizes a candidate hydrogen mass strictly inside [lo, hi] at 0.0001 Da resolution."""
-    q_val = math.floor(val * 10000.0) / 10000.0
+    q_val = math.floor(val * 10000.0 + QUANT_EPS) / 10000.0
     return min(max(q_val, lo), hi)
 
 
@@ -562,8 +581,8 @@ class _FragmentMechanics:
 
         return energy, grad.ravel()
 
-    def relax_and_compute_hessian(self) -> tuple[FloatArray, FloatArray]:
-        """Relaxes fragment from input 3D coordinates and returns (Hessian, X-H Jacobian)."""
+    def relax_and_compute_hessian(self) -> tuple[FloatArray, FloatArray, FloatArray]:
+        """Relaxes fragment from input 3D coordinates and returns (x_eq_flat, Hessian, X-H Jacobian)."""
         x0 = np.array(self.tpl.coords_nm, dtype=np.float64)
         res = minimize(
             self.energy_and_grad,
@@ -601,7 +620,7 @@ class _FragmentMechanics:
             jac_g[row, 3 * hi : 3 * hi + 3] = unit
             jac_g[row, 3 * hv : 3 * hv + 3] = -unit
 
-        return hess, jac_g
+        return x_base, hess, jac_g
 
 
 def _constrained_dynamical_matrix(
@@ -733,38 +752,74 @@ def _leapfrog_period_fs(omega_rad_ps: float, dt_ps: float) -> float:
     return (2.0 * math.pi / omega_lf) * 1000.0
 
 
-def _select_active_groups(
-    tpl: FragmentTemplate,
-    alphas: FloatArray,
-    evecs: FloatArray,
-    target_alpha: float,
-    resonance_margin: float,
-) -> set[int]:
-    """Identifies core heavy groups with >= 1% energy amplitude in any violating mode."""
-    active: set[int] = set()
-    n_atoms = len(tpl.atom_names)
-    for k in range(alphas.size):
-        ak = float(alphas[k])
-        if ak > target_alpha or abs(ak - SQRT2) < resonance_margin:
-            amps = np.sum(evecs[:, k].reshape(n_atoms, 3) ** 2, axis=1)
-            for g_idx, grp in enumerate(tpl.heavy_groups):
-                grp_amp = 0.0
-                for hv, h_tuple in zip(
-                    grp.heavy_locals, grp.h_locals_per_heavy, strict=True
-                ):
-                    grp_amp += float(amps[hv])
-                    for hi in h_tuple:
-                        grp_amp += float(amps[hi])
-                if grp_amp >= ACTIVE_MODE_AMP_THRESHOLD:
-                    active.add(g_idx)
-    return active
+def _anharmonic_alpha_shift(
+    mech: _FragmentMechanics,
+    x_eq_flat: FloatArray,
+    masses: FloatArray,
+    alpha_k: float,
+    evec_k: FloatArray,
+    cfg: SpectralHmrConfig,
+) -> float:
+    """
+    Computes exact thermal anharmonic frequency shift Delta_alpha(k, T) along
+    mass-weighted normal mode k via Landau-Lifshitz perturbation theory:
+        |d_omega / omega| = |3*g4/(8*w^2) - 5*g3^2/(12*w^4)| * (2*k_B*T / w^2)
+    where g3, g4 are the 3rd and 4th directional potential derivatives along q.
+    """
+    if alpha_k <= 1.0e-6:
+        return 0.0
+    omega_k = alpha_k / cfg.dt_ps
+    inv_sqrt_m = np.repeat(1.0 / np.sqrt(masses), 3)
+    u_vec = evec_k * inv_sqrt_m
+
+    def _dir_grad(q_disp: float) -> float:
+        _e, grad = mech.energy_and_grad(x_eq_flat + q_disp * u_vec)
+        return float(np.dot(u_vec, grad))
+
+    h = ANHARMONIC_STEP_Q
+    f0 = _dir_grad(0.0)
+    fp1 = _dir_grad(h)
+    fm1 = _dir_grad(-h)
+    fp2 = _dir_grad(2.0 * h)
+    fm2 = _dir_grad(-2.0 * h)
+
+    g3 = (fp1 + fm1 - 2.0 * f0) / (2.0 * h * h)
+    g4 = (fp2 - 2.0 * fp1 + 2.0 * fm1 - fm2) / (12.0 * h * h * h)
+
+    w2 = omega_k * omega_k
+    w4 = w2 * w2
+    kbt = KB_KJ_MOL_K * cfg.temperature_k
+    amp_sq = (2.0 * kbt) / w2
+    rel_shift = abs((3.0 * g4) / (8.0 * w2) - (5.0 * g3 * g3) / (12.0 * w4)) * amp_sq
+    return alpha_k * rel_shift
+
+
+def _constrained_lse_alpha(
+    hess: FloatArray,
+    jac_g: FloatArray,
+    masses: FloatArray,
+    dt_ps: float,
+    beta_alpha: float,
+) -> float:
+    """Smooth upper bound on alpha_max via LogSumExp in dimensionless alpha units."""
+    al = _constrained_all_alphas(hess, jac_g, masses, dt_ps)
+    if al.size == 0:
+        return 0.0
+    a_max = float(al[0])
+    top = al[al >= 0.70 * a_max]
+    return a_max + (1.0 / beta_alpha) * float(
+        np.log(np.sum(np.exp(beta_alpha * (top - a_max))))
+    )
 
 
 def _optimize_template(
     tpl: FragmentTemplate,
     cfg: SpectralHmrConfig,
 ) -> TemplateOptResult:
-    """Runs Direct Active-Set Spectral HMR (Tier 1 + Tier 2) keeping non-resonant groups at m_hi."""
+    """
+    Runs exact SLSQP KKT Euclidean projection from m_hi onto the certified
+    resonance-free set using the Landau-Lifshitz temperature-dependent margin.
+    """
     bounds: list[tuple[float, float]] = []
     for grp in tpl.heavy_groups:
         m_lo_raw = _rayleigh_min_h_mass(cfg, grp.r0_min_nm)
@@ -781,20 +836,42 @@ def _optimize_template(
         bounds.append((m_lo, m_hi))
 
     mech = _FragmentMechanics(tpl)
-    hess, jac_g = mech.relax_and_compute_hessian()
-    target_alpha = min(cfg.alpha_max, SQRT2 - cfg.resonance_margin)
+    x_eq_flat, hess, jac_g = mech.relax_and_compute_hessian()
 
-    # Start directly at maximum allowed H inertia (m_hi) on every group.
-    m_hi_vec: list[float] = [hi for _lo, hi in bounds]
-    m_u_max = _apply_group_h_masses(tpl, m_hi_vec, cfg.max_h_mass, cfg.heavy_mass_floor)
+    m_hi_list: list[float] = [hi for _lo, hi in bounds]
+    m_hi_arr = np.array(m_hi_list, dtype=np.float64)
+    m_lo_arr = np.array([lo for lo, _hi in bounds], dtype=np.float64)
+    weights = np.array(
+        [float(len(grp.heavy_locals) * grp.n_h) for grp in tpl.heavy_groups],
+        dtype=np.float64,
+    )
+
+    m_u_max = _apply_group_h_masses(tpl, m_hi_list, cfg.max_h_mass, cfg.heavy_mass_floor)
     u_alphas, u_evecs = _constrained_spectrum(hess, jac_g, m_u_max, cfg.dt_ps)
     u_alpha = float(u_alphas[0]) if u_alphas.size > 0 else 0.0
     u_w = u_alpha / cfg.dt_ps
     u_t_lf = _leapfrog_period_fs(u_w, cfg.dt_ps)
     u_min_gap = float(np.min(np.abs(u_alphas - SQRT2))) if u_alphas.size > 0 else 1.0
 
+    # Compute exact Landau-Lifshitz thermal anharmonic shift on the leading mode.
+    delta_anharm = (
+        _anharmonic_alpha_shift(
+            mech, x_eq_flat, m_u_max, u_alpha, u_evecs[:, 0], cfg
+        )
+        if u_alphas.size > 0
+        else 0.0
+    )
+    eff_margin = cfg.resonance_margin + delta_anharm
+    if eff_margin >= cfg.alpha_ceiling - SQRT2:
+        raise ValueError(
+            f"FATAL: Effective resonance margin ({eff_margin:.4f} = {cfg.resonance_margin:.4f} + "
+            f"{delta_anharm:.4f} anharmonic) on template '{tpl.res_name}' leaves no Tier-2 window "
+            f"below alpha_ceiling ({cfg.alpha_ceiling:.4f}) at T={cfg.temperature_k:.2f} K!"
+        )
+    target_alpha = min(cfg.alpha_max, SQRT2 - eff_margin)
+
     n_grp = len(tpl.heavy_groups)
-    best_h: list[float] = list(m_hi_vec)
+    best_h: list[float] = list(m_hi_list)
     m_opt = m_u_max
     alphas = u_alphas
     evecs = u_evecs
@@ -802,192 +879,168 @@ def _optimize_template(
     min_gap = u_min_gap
     used_bandgap = False
 
-    def _assemble_full_h(active_idx: list[int], sub_vec: FloatArray) -> list[float]:
-        full = list(m_hi_vec)
-        for g_idx, val in zip(active_idx, sub_vec, strict=True):
-            lo_g, hi_g = bounds[g_idx]
-            full[g_idx] = _quantize_in_bounds(float(val), lo_g, hi_g)
-        return full
+    def _quantize_vec(vec: FloatArray) -> list[float]:
+        return [
+            _quantize_in_bounds(float(v), lo, hi)
+            for v, (lo, hi) in zip(vec, bounds, strict=True)
+        ]
 
-    # Only optimize active resonant groups when the max-inertia baseline violates Tier 1.
-    if n_grp > 0 and not (
-        alpha_opt <= target_alpha and min_gap >= cfg.resonance_margin
-    ):
-        active_set: set[int] = set()
-        for _round in range(MAX_ACTIVE_ROUNDS):
-            newly_active = _select_active_groups(
-                tpl, alphas, evecs, target_alpha, cfg.resonance_margin
+    def _inertia_obj(vec: FloatArray) -> float:
+        diff = m_hi_arr - vec
+        return float(np.sum(weights * diff * diff))
+
+    def _inertia_jac(vec: FloatArray) -> FloatArray:
+        return -2.0 * weights * (m_hi_arr - vec)
+
+    def _tier1_ineq(vec: FloatArray) -> float:
+        clamped = [
+            min(max(float(v), lo), hi) for v, (lo, hi) in zip(vec, bounds, strict=True)
+        ]
+        m_vec = _apply_group_h_masses(tpl, clamped, cfg.max_h_mass, cfg.heavy_mass_floor)
+        return target_alpha - _constrained_lse_alpha(
+            hess, jac_g, m_vec, cfg.dt_ps, LSE_BETA_ALPHA
+        )
+
+    def _tier2_gap_ineq(vec: FloatArray) -> float:
+        clamped = [
+            min(max(float(v), lo), hi) for v, (lo, hi) in zip(vec, bounds, strict=True)
+        ]
+        m_vec = _apply_group_h_masses(tpl, clamped, cfg.max_h_mass, cfg.heavy_mass_floor)
+        al = _constrained_all_alphas(hess, jac_g, m_vec, cfg.dt_ps)
+        if al.size == 0:
+            return 1.0
+        return float(np.min(np.abs(al - SQRT2))) - eff_margin
+
+    def _tier2_ceil_ineq(vec: FloatArray) -> float:
+        clamped = [
+            min(max(float(v), lo), hi) for v, (lo, hi) in zip(vec, bounds, strict=True)
+        ]
+        m_vec = _apply_group_h_masses(tpl, clamped, cfg.max_h_mass, cfg.heavy_mass_floor)
+        return cfg.alpha_ceiling - _constrained_lse_alpha(
+            hess, jac_g, m_vec, cfg.dt_ps, LSE_BETA_ALPHA
+        )
+
+    def _bg_barrier_obj(vec: FloatArray) -> float:
+        clamped = [
+            min(max(float(v), lo), hi) for v, (lo, hi) in zip(vec, bounds, strict=True)
+        ]
+        m_vec = _apply_group_h_masses(tpl, clamped, cfg.max_h_mass, cfg.heavy_mass_floor)
+        al = _constrained_all_alphas(hess, jac_g, m_vec, cfg.dt_ps)
+        if al.size == 0:
+            return 0.0
+        barrier = float(np.sum(np.exp(-45.0 * np.abs(al - SQRT2))))
+        excess = np.maximum(0.0, al - cfg.alpha_ceiling)
+        return barrier + 500.0 * float(np.sum(excess * excess)) + 0.05 * float(al[0])
+
+    # Tier 1: Exact SLSQP KKT Euclidean projection onto alpha_max <= target_alpha.
+    if n_grp > 0 and not (alpha_opt <= target_alpha and min_gap >= eff_margin):
+        best_t1_h: list[float] | None = None
+        best_t1_loss = float("inf")
+
+        for start_vec in (m_hi_arr, m_lo_arr):
+            res_t1 = minimize(
+                _inertia_obj,
+                start_vec,
+                jac=_inertia_jac,
+                method="SLSQP",
+                bounds=bounds,
+                constraints=[{"type": "ineq", "fun": _tier1_ineq}],
+                options={"ftol": 1.0e-9, "eps": 1.0e-4, "maxiter": 120},
             )
-            if not newly_active:
-                newly_active = set(range(n_grp))
-            if newly_active.issubset(active_set) and active_set:
-                active_set = set(range(n_grp))
-            else:
-                active_set.update(newly_active)
-
-            active_sorted = sorted(active_set)
-            sub_bounds = [bounds[g] for g in active_sorted]
-
-            def _lse_sub_obj(sub_vec: FloatArray, beta_val: float) -> float:
-                full = list(m_hi_vec)
-                for g_idx, val in zip(active_sorted, sub_vec, strict=True):
-                    lo_g, hi_g = bounds[g_idx]
-                    full[g_idx] = min(max(float(val), lo_g), hi_g)
-                m_vec = _apply_group_h_masses(
-                    tpl, full, cfg.max_h_mass, cfg.heavy_mass_floor
-                )
-                return _constrained_lse_omega(hess, jac_g, m_vec, beta_val)
-
-            def _obj_s1(v: FloatArray) -> float:
-                return _lse_sub_obj(v, 0.25)
-
-            def _obj_s2(v: FloatArray) -> float:
-                return _lse_sub_obj(v, 1.5)
-
-            sub_lo = np.array([lo for lo, _hi in sub_bounds], dtype=np.float64)
-            sub_hi = np.array([hi for _lo, hi in sub_bounds], dtype=np.float64)
-
-            best_sub = sub_lo
-            best_a = float("inf")
-            for s_vec in (sub_hi, sub_lo):
-                res1 = minimize(
-                    _obj_s1,
-                    s_vec,
-                    method="L-BFGS-B",
-                    bounds=sub_bounds,
-                    options={"ftol": 1.0e-6, "eps": 1.0e-3, "maxiter": 60},
-                )
-                cand_full = _assemble_full_h(active_sorted, res1.x)
-                al_cand = _constrained_all_alphas(
-                    hess,
-                    jac_g,
-                    _apply_group_h_masses(
-                        tpl, cand_full, cfg.max_h_mass, cfg.heavy_mass_floor
-                    ),
-                    cfg.dt_ps,
-                )
-                a_cand = float(al_cand[0]) if al_cand.size > 0 else 0.0
-                if a_cand < best_a:
-                    best_a = a_cand
-                    best_sub = np.array(
-                        [cand_full[g] for g in active_sorted], dtype=np.float64
-                    )
-
-            res2 = minimize(
-                _obj_s2,
-                best_sub,
-                method="L-BFGS-B",
-                bounds=sub_bounds,
-                options={"ftol": 1.0e-7, "eps": 5.0e-4, "maxiter": 60},
+            cand_h = _quantize_vec(res_t1.x)
+            m_cand = _apply_group_h_masses(
+                tpl, cand_h, cfg.max_h_mass, cfg.heavy_mass_floor
             )
-            cand2_full = _assemble_full_h(active_sorted, res2.x)
-            al2 = _constrained_all_alphas(
-                hess,
-                jac_g,
-                _apply_group_h_masses(
-                    tpl, cand2_full, cfg.max_h_mass, cfg.heavy_mass_floor
-                ),
-                cfg.dt_ps,
-            )
-            a2 = float(al2[0]) if al2.size > 0 else 0.0
-            chosen_full = (
-                cand2_full if a2 <= best_a else _assemble_full_h(active_sorted, best_sub)
-            )
+            al_cand = _constrained_all_alphas(hess, jac_g, m_cand, cfg.dt_ps)
+            a_cand = float(al_cand[0]) if al_cand.size > 0 else 0.0
+            gap_cand = float(np.min(np.abs(al_cand - SQRT2))) if al_cand.size > 0 else 1.0
+            if a_cand <= target_alpha and gap_cand >= eff_margin:
+                loss_cand = _inertia_obj(np.array(cand_h, dtype=np.float64))
+                if loss_cand < best_t1_loss:
+                    best_t1_loss = loss_cand
+                    best_t1_h = cand_h
 
+        if best_t1_h is not None:
+            best_h = best_t1_h
             m_opt = _apply_group_h_masses(
-                tpl, chosen_full, cfg.max_h_mass, cfg.heavy_mass_floor
+                tpl, best_h, cfg.max_h_mass, cfg.heavy_mass_floor
             )
             alphas, evecs = _constrained_spectrum(hess, jac_g, m_opt, cfg.dt_ps)
             alpha_opt = float(alphas[0]) if alphas.size > 0 else 0.0
             min_gap = float(np.min(np.abs(alphas - SQRT2))) if alphas.size > 0 else 1.0
-            best_h = chosen_full
+        else:
+            # Tier 2: Find band-gap feasible seed, then SLSQP-project onto band-gap set.
+            bg_starts = (
+                m_lo_arr,
+                np.array(
+                    [min(max(1.7, lo), hi) for lo, hi in bounds], dtype=np.float64
+                ),
+                m_hi_arr,
+            )
+            best_seed_h: list[float] | None = None
+            best_seed_gap = -1.0
 
-            if alpha_opt <= target_alpha and min_gap >= cfg.resonance_margin:
-                break
-
-            if len(active_set) == n_grp:
-                break
-
-        # Tier 2: Band-Gap Detuning strictly on active groups if Tier 1 could not clear 4:1.
-        if not (alpha_opt <= target_alpha and min_gap >= cfg.resonance_margin):
-            tier2_sets: list[list[int]] = [sorted(active_set)]
-            if len(active_set) < n_grp:
-                tier2_sets.append(list(range(n_grp)))
-
-            for bg_active in tier2_sets:
-                bg_bounds = [bounds[g] for g in bg_active]
-
-                def _bg_sub_obj(sub_vec: FloatArray) -> float:
-                    full = list(m_hi_vec)
-                    for g_idx, val in zip(bg_active, sub_vec, strict=True):
-                        lo_g, hi_g = bounds[g_idx]
-                        full[g_idx] = min(max(float(val), lo_g), hi_g)
-                    m_vec = _apply_group_h_masses(
-                        tpl, full, cfg.max_h_mass, cfg.heavy_mass_floor
-                    )
-                    al = _constrained_all_alphas(hess, jac_g, m_vec, cfg.dt_ps)
-                    if al.size == 0:
-                        return 0.0
-                    barrier = float(np.sum(np.exp(-45.0 * np.abs(al - SQRT2))))
-                    excess = np.maximum(0.0, al - cfg.alpha_ceiling)
-                    wall = 500.0 * float(np.sum(excess * excess))
-                    return barrier + wall + 0.05 * float(al[0])
-
-                bg_starts = (
-                    np.array([lo for lo, _hi in bg_bounds], dtype=np.float64),
-                    np.array(
-                        [min(max(1.7, lo), hi) for lo, hi in bg_bounds],
-                        dtype=np.float64,
-                    ),
-                    np.array([hi for _lo, hi in bg_bounds], dtype=np.float64),
-                    np.array([best_h[g] for g in bg_active], dtype=np.float64),
+            for s_vec in bg_starts:
+                res_bg = minimize(
+                    _bg_barrier_obj,
+                    s_vec,
+                    method="L-BFGS-B",
+                    bounds=bounds,
+                    options={"ftol": 1.0e-7, "eps": 1.0e-3, "maxiter": 80},
                 )
-                best_bg_full = list(best_h)
-                best_bg_gap = min_gap if alpha_opt <= cfg.alpha_ceiling else -1.0
+                cand_h = _quantize_vec(res_bg.x)
+                m_cand = _apply_group_h_masses(
+                    tpl, cand_h, cfg.max_h_mass, cfg.heavy_mass_floor
+                )
+                al_cand = _constrained_all_alphas(hess, jac_g, m_cand, cfg.dt_ps)
+                if al_cand.size == 0:
+                    continue
+                a_cand = float(al_cand[0])
+                gap_cand = float(np.min(np.abs(al_cand - SQRT2)))
+                if a_cand <= cfg.alpha_ceiling and gap_cand > best_seed_gap:
+                    best_seed_gap = gap_cand
+                    best_seed_h = cand_h
 
-                for s_vec in bg_starts:
-                    res_bg = minimize(
-                        _bg_sub_obj,
-                        s_vec,
-                        method="L-BFGS-B",
-                        bounds=bg_bounds,
-                        options={"ftol": 1.0e-7, "eps": 1.0e-3, "maxiter": 80},
-                    )
-                    cand_full = _assemble_full_h(bg_active, res_bg.x)
-                    al_cand = _constrained_all_alphas(
-                        hess,
-                        jac_g,
-                        _apply_group_h_masses(
-                            tpl, cand_full, cfg.max_h_mass, cfg.heavy_mass_floor
-                        ),
-                        cfg.dt_ps,
-                    )
-                    if al_cand.size == 0:
-                        continue
-                    cand_max = float(al_cand[0])
-                    cand_gap = float(np.min(np.abs(al_cand - SQRT2)))
-                    if cand_max <= cfg.alpha_ceiling and cand_gap > best_bg_gap:
-                        best_bg_gap = cand_gap
-                        best_bg_full = cand_full
+            if best_seed_h is not None and best_seed_gap >= eff_margin:
+                res_t2 = minimize(
+                    _inertia_obj,
+                    np.array(best_seed_h, dtype=np.float64),
+                    jac=_inertia_jac,
+                    method="SLSQP",
+                    bounds=bounds,
+                    constraints=[
+                        {"type": "ineq", "fun": _tier2_gap_ineq},
+                        {"type": "ineq", "fun": _tier2_ceil_ineq},
+                    ],
+                    options={"ftol": 1.0e-9, "eps": 1.0e-4, "maxiter": 120},
+                )
+                proj_h = _quantize_vec(res_t2.x)
+                m_proj = _apply_group_h_masses(
+                    tpl, proj_h, cfg.max_h_mass, cfg.heavy_mass_floor
+                )
+                al_proj = _constrained_all_alphas(hess, jac_g, m_proj, cfg.dt_ps)
+                a_proj = float(al_proj[0]) if al_proj.size > 0 else 0.0
+                gap_proj = (
+                    float(np.min(np.abs(al_proj - SQRT2))) if al_proj.size > 0 else 1.0
+                )
+                best_h = (
+                    proj_h
+                    if (a_proj <= cfg.alpha_ceiling and gap_proj >= eff_margin)
+                    else best_seed_h
+                )
+                m_opt = _apply_group_h_masses(
+                    tpl, best_h, cfg.max_h_mass, cfg.heavy_mass_floor
+                )
+                alphas, evecs = _constrained_spectrum(hess, jac_g, m_opt, cfg.dt_ps)
+                alpha_opt = float(alphas[0]) if alphas.size > 0 else 0.0
+                min_gap = (
+                    float(np.min(np.abs(alphas - SQRT2))) if alphas.size > 0 else 1.0
+                )
+                used_bandgap = True
 
-                if best_bg_gap >= cfg.resonance_margin:
-                    best_h = best_bg_full
-                    m_opt = _apply_group_h_masses(
-                        tpl, best_h, cfg.max_h_mass, cfg.heavy_mass_floor
-                    )
-                    alphas, evecs = _constrained_spectrum(hess, jac_g, m_opt, cfg.dt_ps)
-                    alpha_opt = float(alphas[0]) if alphas.size > 0 else 0.0
-                    min_gap = (
-                        float(np.min(np.abs(alphas - SQRT2)))
-                        if alphas.size > 0
-                        else 1.0
-                    )
-                    used_bandgap = True
-                    break
-
-    if not used_bandgap and alpha_opt <= cfg.alpha_max and min_gap >= cfg.resonance_margin:
+    if not used_bandgap and alpha_opt <= cfg.alpha_max and min_gap >= eff_margin:
         status = "CERTIFIED"
-    elif used_bandgap and alpha_opt <= cfg.alpha_ceiling and min_gap >= cfg.resonance_margin:
+    elif used_bandgap and alpha_opt <= cfg.alpha_ceiling and min_gap >= eff_margin:
         status = "CERTIFIED_BG"
     else:
         status = "FAIL_RESONANCE"
@@ -1004,9 +1057,7 @@ def _optimize_template(
     else:
         bottleneck = ()
 
-    dt_cert_fs = (
-        (target_alpha / w_opt) * 1000.0 if w_opt > 1.0e-9 else 0.0
-    )
+    dt_cert_fs = (target_alpha / w_opt) * 1000.0 if w_opt > 1.0e-9 else 0.0
 
     group_results: list[GroupOptResult] = []
     for grp, (lo, hi), m_h in zip(tpl.heavy_groups, bounds, best_h, strict=True):
@@ -1034,6 +1085,8 @@ def _optimize_template(
         opt_alpha=round(alpha_opt, 4),
         opt_t_lf_fs=round(_leapfrog_period_fs(w_opt, cfg.dt_ps), 2),
         min_gap_4to1=round(min_gap, 4),
+        anharmonic_shift_alpha=round(delta_anharm, 5),
+        effective_margin=round(eff_margin, 5),
         dt_cert_fs=round(dt_cert_fs, 3),
         top6_alphas=tuple(round(float(a), 4) for a in alphas[:6]),
         bottleneck_atoms=bottleneck,
@@ -1158,6 +1211,8 @@ def apply_spectral_hmr(
                 "opt_alpha": r.opt_alpha,
                 "opt_t_lf_fs": r.opt_t_lf_fs,
                 "min_gap_4to1": r.min_gap_4to1,
+                "anharmonic_shift_alpha": r.anharmonic_shift_alpha,
+                "effective_margin": r.effective_margin,
                 "dt_cert_fs": r.dt_cert_fs,
                 "top6_alphas": list(r.top6_alphas),
                 "bottleneck_atoms": list(r.bottleneck_atoms),
