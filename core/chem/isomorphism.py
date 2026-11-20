@@ -236,6 +236,8 @@ def transfer_coordinates_to_template(
         )
 
     tmpl = Chem.Mol(template_mol)
+    for idx, a in enumerate(tmpl.GetAtoms()):
+        a.SetIntProp("_orig_idx", idx)
     tmpl_conf = tmpl.GetConformer()
     tmpl_n_atoms = tmpl.GetNumAtoms()
     res_mol = Chem.Mol(tmpl)
@@ -266,8 +268,6 @@ def transfer_coordinates_to_template(
             pos = src_conf.GetAtomPosition(i)
             res_conf.SetAtomPosition(i, pos)
     else:
-        for idx, a in enumerate(tmpl.GetAtoms()):
-            a.SetIntProp("_orig_idx", idx)
         for idx, a in enumerate(src.GetAtoms()):
             a.SetIntProp("_orig_src_idx", idx)
 
@@ -357,7 +357,7 @@ def transfer_coordinates_to_template(
             rebuilt_mol = added_h_mol
             rebuilt_conf = added_h_mol.GetConformer()
             for r_idx, r_atom in enumerate(added_h_mol.GetAtoms()):
-                if r_atom.HasProp("_orig_idx"):
+                if r_atom.GetAtomicNum() > 1 and r_atom.HasProp("_orig_idx"):
                     heavy_orig_to_rebuilt[r_atom.GetIntProp("_orig_idx")] = r_idx
 
         for orig_t, orig_s in heavy_map.items():
