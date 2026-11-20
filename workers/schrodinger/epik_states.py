@@ -18,6 +18,8 @@ import math
 from pathlib import Path
 import sys
 from typing import Final
+from rdkit import Chem
+from rdkit.Chem import rdDistGeom
 from schrodinger import structure
 
 SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
@@ -26,6 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from core.chem.constants import BOLTZMANN_KCAL_MOL_K
+from core.chem.formats.sdf import write_v2000_sdf
 from core.chem.identity import get_microstate_identity
 from workers.schrodinger.common import (
     get_tool,
@@ -33,6 +36,31 @@ from workers.schrodinger.common import (
     resolve_schrodinger_jobdb_env,
     run_schrodinger_cmd,
 )
+
+
+def _build_deterministic_3d_mae(smiles: str, res_name: str, out_mae: Path) -> None:
+    """Builds a deterministic 3D Maestro input structure from canonical isomeric SMILES."""
+    mol_2d = Chem.MolFromSmiles(smiles)
+    if mol_2d is None:
+        raise ValueError(
+            f"FATAL: RDKit failed to parse canonical SMILES for '{res_name}': {smiles}"
+        )
+    mol_3d = Chem.AddHs(mol_2d)
+    embed_params = rdDistGeom.ETKDGv3()
+    embed_params.randomSeed = 42
+    embed_rc = rdDistGeom.EmbedMolecule(mol_3d, embed_params)
+    if embed_rc != 0:
+        raise RuntimeError(
+            f"FATAL: RDKit ETKDGv3 failed to generate a 3D conformer for '{res_name}' (rc={embed_rc})!"
+        )
+    mol_3d.SetProp("_Name", res_name)
+
+    tmp_sdf = out_mae.with_suffix(".sdf")
+    write_v2000_sdf(tmp_sdf, [mol_3d])
+    st = structure.StructureReader.read(str(tmp_sdf))
+    tmp_sdf.unlink(missing_ok=True)
+    st.title = res_name
+    st.write(str(out_mae))
 
 
 def _extract_state_penalty(st: structure.Structure, res_name: str) -> float:
@@ -80,8 +108,8 @@ def main() -> None:
     res_name = str(spec["res_name"]).strip().upper()
     smiles = str(spec["smiles"]).strip()
 
-    in_smi = Path("input_substance.smi").resolve()
-    in_smi.write_text(f"{smiles} {res_name}\n", encoding="utf-8")
+    in_mae = Path("input_substance.mae").resolve()
+    _build_deterministic_3d_mae(smiles, res_name, in_mae)
     out_mae = Path("epik_states.mae").resolve()
 
     env = resolve_schrodinger_jobdb_env()
@@ -94,8 +122,8 @@ def main() -> None:
             str(float(args.ph_tolerance)),
             "-ms",
             str(int(args.max_states)),
-            "-ismi",
-            str(in_smi),
+            "-imae",
+            str(in_mae),
             "-omae",
             str(out_mae),
             "-NOJOBID",
