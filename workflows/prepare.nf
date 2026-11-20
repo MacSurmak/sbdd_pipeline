@@ -39,72 +39,71 @@ workflow PREPARE_WF {
             storeDir: params.outdir,
             keepHeader: false
         )
-        return
-    }
+    } else if (params.plan) {
+        def planFile = file(params.plan)
+        if (!planFile.exists()) { error "FATAL: Plan file not found at ${params.plan}" }
 
-    if (!params.plan) { error "FATAL: Parameter --plan (JSON) or --states_plan (JSON) is required for database-driven preparation." }
+        def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
+        def cfg = planData.config
 
-    def planFile = file(params.plan)
-    if (!planFile.exists()) { error "FATAL: Plan file not found at ${params.plan}" }
+        // 1. Process Receptors if present in plan
+        def receptorList = planData.receptors ?: []
 
-    def planData = new groovy.json.JsonSlurperClassic().parseText(planFile.text)
-    def cfg = planData.config
-
-    // 1. Process Receptors if present in plan
-    def receptorList = planData.receptors ?: []
-
-    if (receptorList) {
-        ch_targets = Channel.fromList(receptorList).map { target ->
-            def rec_path = file(target.path)
-            if (!rec_path.exists()) {
-                error "FATAL: Path explicitly provided by DB does not exist: ${target.path}"
-            }
-
-            def meta = [
-                id: target.name,
-                name: target.name,
-                target: target.target_name,
-                prep_mode: target.prep_mode,
-                project: params.project_name,
-                native_ligand: target.native_ligand ?: "",
-                cofactors: target.cofactors ?: [],
-                heterogens: target.heterogens ?: [],
-                state_sdfs: target.state_sdfs ?: [],
-                spec_json: target.spec_json
-            ]
-
-            [ meta, rec_path.toAbsolutePath() ]
-        }
-
-        PREPARE_RECEPTOR(ch_targets, cfg)
-    }
-
-    // 2. Process Ligands in pre-planned batches if present in plan
-    def batchList = planData.ligprep_batches ?: []
-    if (batchList) {
-        ch_lig_batches = Channel.fromList(batchList).map { batch_entry ->
-            def sdf_files = batch_entry.sdfs.collect { sdf_p ->
-                def lig_path = file(sdf_p)
-                if (!lig_path.exists()) {
-                    error "FATAL: Ligand file path does not exist: ${sdf_p}"
+        if (receptorList) {
+            ch_targets = Channel.fromList(receptorList).map { target ->
+                def rec_path = file(target.path)
+                if (!rec_path.exists()) {
+                    error "FATAL: Path explicitly provided by DB does not exist: ${target.path}"
                 }
-                lig_path.toAbsolutePath()
+
+                def meta = [
+                    id: target.name,
+                    name: target.name,
+                    target: target.target_name,
+                    prep_mode: target.prep_mode,
+                    project: params.project_name,
+                    native_ligand: target.native_ligand ?: "",
+                    cofactors: target.cofactors ?: [],
+                    heterogens: target.heterogens ?: [],
+                    state_sdfs: target.state_sdfs ?: [],
+                    spec_json: target.spec_json
+                ]
+
+                [ meta, rec_path.toAbsolutePath() ]
             }
-            def spec_json = file(batch_entry.spec_json).toAbsolutePath()
-            def meta = [
-                id: "b${batch_entry.batch_idx}",
-                batch_idx: batch_entry.batch_idx,
-                project: params.project_name
-            ]
-            [ meta, spec_json, sdf_files ]
+
+            PREPARE_RECEPTOR(ch_targets, cfg)
         }
 
-        PREPARE_LIGANDS(ch_lig_batches, cfg, params.outdir)
+        // 2. Process Ligands in pre-planned batches if present in plan
+        def batchList = planData.ligprep_batches ?: []
+        if (batchList) {
+            ch_lig_batches = Channel.fromList(batchList).map { batch_entry ->
+                def sdf_files = batch_entry.sdfs.collect { sdf_p ->
+                    def lig_path = file(sdf_p)
+                    if (!lig_path.exists()) {
+                        error "FATAL: Ligand file path does not exist: ${sdf_p}"
+                    }
+                    lig_path.toAbsolutePath()
+                }
+                def spec_json = file(batch_entry.spec_json).toAbsolutePath()
+                def meta = [
+                    id: "b${batch_entry.batch_idx}",
+                    batch_idx: batch_entry.batch_idx,
+                    project: params.project_name
+                ]
+                [ meta, spec_json, sdf_files ]
+            }
 
-        PREPARE_LIGANDS.out.receipt.collectFile(
-            name: 'prep_ligand_receipt.tsv',
-            storeDir: params.outdir,
-            keepHeader: false
-        )
+            PREPARE_LIGANDS(ch_lig_batches, cfg, params.outdir)
+
+            PREPARE_LIGANDS.out.receipt.collectFile(
+                name: 'prep_ligand_receipt.tsv',
+                storeDir: params.outdir,
+                keepHeader: false
+            )
+        }
+    } else {
+        error "FATAL: Parameter --plan (JSON) or --states_plan (JSON) is required for database-driven preparation."
     }
 }
