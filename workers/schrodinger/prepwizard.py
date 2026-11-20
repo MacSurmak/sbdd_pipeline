@@ -315,35 +315,14 @@ def cmd_split_prepared(args: argparse.Namespace) -> None:
         req_chain = item["chain_id"] if "chain_id" in item else None
         req_resnum = item["resnum"] if "resnum" in item else None
 
-        candidate_residues = [
-            r for r in st.residue if r.pdbres.strip().upper() == res_clean
-        ]
-        if not candidate_residues:
-            avail = sorted(list(set(r.pdbres.strip().upper() for r in st.residue)))
-            raise ValueError(
-                f"FATAL: Residue '{res_clean}' for pose '{pose_name}' not found! Available: {avail}"
-            )
-
-        matched_res = None
-        if req_resnum is not None:
-            for r in candidate_residues:
-                if r.resnum == int(req_resnum) and (
-                    not req_chain or r.chain.strip() == str(req_chain).strip()
-                ):
-                    matched_res = r
-                    break
-            if matched_res is None:
-                raise ValueError(
-                    f"FATAL: Residue '{res_clean}' at {req_chain}:{req_resnum} for pose '{pose_name}' "
-                    f"not found in prepared complex {args.complex_mae}!"
-                )
-        else:
-            if len(candidate_residues) != 1:
-                raise ValueError(
-                    f"FATAL: Ambiguous residue '{res_clean}' ({len(candidate_residues)} copies) without resnum "
-                    f"for pose '{pose_name}' in prepared complex {args.complex_mae}!"
-                )
-            matched_res = candidate_residues[0]
+        matched_res = _locate_heterogen_residue(
+            st=st,
+            res_clean=res_clean,
+            pose_name=pose_name,
+            req_chain=req_chain,
+            req_resnum=req_resnum,
+            source_name=str(args.complex_mae),
+        )
 
         atoms = [a.index for a in matched_res.atom]
         pose_st = st.extract(atoms)

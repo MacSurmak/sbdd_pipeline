@@ -25,11 +25,13 @@ from core.db.models import (
     ClusteringRun,
     DockedPose,
     DockingRun,
+    EpikRun,
+    EpikRunState,
     MmpbsaRun,
     TrajectoryCluster,
 )
 
-SCHEMA_VERSION: Final[int] = 4
+SCHEMA_VERSION: Final[int] = 5
 
 
 def _backfill_substance_state_metadata(conn: Connection) -> None:
@@ -113,6 +115,7 @@ def migrate_schema(engine: Engine) -> None:
                     "ALTER TABLE systems ADD COLUMN path_dry_prmtop VARCHAR"
                 )
             for sys_float_col in (
+                "epik_state_penalty",
                 "prime_mmgbsa_dg",
                 "prime_lig_strain",
                 "prime_total_dg",
@@ -145,21 +148,23 @@ def migrate_schema(engine: Engine) -> None:
                 conn.exec_driver_sql(
                     "ALTER TABLE substance_states ADD COLUMN charge_method VARCHAR(32)"
                 )
-            for st_float_col in (
+            for legacy_st_col in (
                 "epik_state_penalty",
                 "epik_population_pct",
                 "epik_target_ph",
                 "epik_ph_tolerance",
             ):
-                if st_float_col not in existing_st_cols:
+                if legacy_st_col in existing_st_cols:
                     conn.exec_driver_sql(
-                        f"ALTER TABLE substance_states ADD COLUMN {st_float_col} FLOAT"
+                        f"ALTER TABLE substance_states DROP COLUMN {legacy_st_col}"
                     )
             _backfill_substance_state_metadata(conn)
 
     target_tables: list[Table] = [
         t
         for t in (
+            EpikRun.__table__,
+            EpikRunState.__table__,
             ClusteringRun.__table__,
             TrajectoryCluster.__table__,
             MmpbsaRun.__table__,

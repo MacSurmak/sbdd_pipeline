@@ -11,6 +11,7 @@ from core.db import (
     ClusteringRun,
     DockedPose,
     DockingRun,
+    EpikRun,
     Pose,
     ReceptorFrame,
     Substance,
@@ -166,11 +167,26 @@ def remove_entity(name: str) -> None:
                 if not remaining_sys:
                     frames_to_del.append(f_obj)
 
+            affected_epik_run_ids = {ers.epik_run_id for ers in st.epik_run_states}
+            frame_ids_to_del = {f_obj.id for f_obj in frames_to_del}
+
             for s_obj in affected_systems.values():
-                session.delete(s_obj)
+                if s_obj.receptor_frame_id not in frame_ids_to_del:
+                    session.delete(s_obj)
+            session.flush()
+
             for f_obj in frames_to_del:
                 session.delete(f_obj)
+            session.flush()
+
             session.delete(st)
+            session.flush()
+
+            for er_id in sorted(affected_epik_run_ids):
+                er_obj = session.query(EpikRun).filter(EpikRun.id == er_id).first()
+                if er_obj is not None and len(er_obj.run_states) == 0:
+                    session.delete(er_obj)
+
             console.print(
                 f"[bold green]✓ Deleted SubstanceState '{name}' "
                 f"(cascaded {len(pose_ids)} pose(s), {len(affected_systems)} system(s), "

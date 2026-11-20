@@ -20,6 +20,8 @@ from core.chem.identity import get_microstate_identity
 from core.config import ConfigDict, build_nextflow_args, load_project_configs
 from core.config.schemas.prep import build_prep_config_dict
 from core.db import (
+    EpikRun,
+    EpikRunState,
     Pose,
     ReceptorFrame,
     Substance,
@@ -32,6 +34,15 @@ from core.runtime.executor import assert_permanent_path
 from core.runtime.orchestrator import execute_nextflow
 
 console: Final[Console] = Console()
+
+
+@dataclass(frozen=True)
+class EpikStateEntry:
+    """Run-scoped Epik microstate result pairing a 3NF SubstanceState with its pH penalty."""
+
+    state: SubstanceState
+    state_penalty: float
+    population_pct: float
 
 
 @dataclass(frozen=True)
@@ -48,6 +59,10 @@ class PlannedPoseSpec:
     is_ligand: bool
     is_ion: bool
     orig_pose_id: int
+    orig_origin: str
+    orig_parent_pose_id: int | None
+    epik_state_penalty: float | None
+    epik_population_pct: float | None
 
 
 @dataclass(frozen=True)
@@ -61,10 +76,32 @@ class PlannedBranch:
     branch_frame_name: str
     branch_system_name: str
     source_type: str
+    parent_frame_id: int | None
+    source_trajectory_id: int | None
+    feature_group: str | None
+    align_group: str | None
+    dim_reduction_method: str | None
+    cluster_rank: int | None
+    population: float | None
+    compactness_spread: float | None
+    orig_sys_origin: str
+    orig_sys_environment: str
     raw_path: str
     is_branched: bool
     has_ligand: bool
     poses: tuple[PlannedPoseSpec, ...]
+
+
+def _get_single_raw_system(session: Session, frame: ReceptorFrame) -> System | None:
+    """Fail-Fast lookup ensuring a raw ReceptorFrame owns at most one System record."""
+    sys_list = session.query(System).filter_by(receptor_frame_id=frame.id).all()
+    if len(sys_list) > 1:
+        names = [s.name for s in sys_list]
+        raise ValueError(
+            f"FATAL: Raw ReceptorFrame '{frame.name}' is linked to {len(sys_list)} System records ({names}); "
+            "expected at most 1 System per raw ReceptorFrame before preparation!"
+        )
+    return sys_list[0] if sys_list else None
 
 
 def _cached_epik_states_for_substance(
@@ -72,28 +109,48 @@ def _cached_epik_states_for_substance(
     sub_obj: Substance,
     target_ph: float,
     ph_tol: float,
-) -> list[SubstanceState]:
-    """Returns cached aqueous Epik states matching exact `(target_ph, ph_tol)` if valid on disk."""
-    candidates = (
-        session.query(SubstanceState)
-        .filter_by(substance_id=sub_obj.id, state="ready")
-        .order_by(SubstanceState.epik_state_penalty.asc(), SubstanceState.state_hash.asc())
+    max_states: int,
+) -> list[EpikStateEntry]:
+    """
+    Returns cached aqueous Epik states matching exact `(target_ph, ph_tol, max_states)`
+    from the 3NF `epik_runs` / `epik_run_states` cache if all SDFs exist on disk.
+    """
+    candidate_runs = (
+        session.query(EpikRun)
+        .filter_by(substance_id=sub_obj.id, max_states=max_states)
         .all()
     )
-    matched: list[SubstanceState] = []
-    for st in candidates:
+    matched_run: EpikRun | None = None
+    for run in candidate_runs:
         if (
-            st.epik_target_ph is not None
-            and st.epik_ph_tolerance is not None
-            and abs(st.epik_target_ph - target_ph) <= 1e-4
-            and abs(st.epik_ph_tolerance - ph_tol) <= 1e-4
-            and st.epik_state_penalty is not None
-            and st.path_sdf is not None
-            and Path(st.path_sdf).exists()
-            and Path(st.path_sdf).stat().st_size > 0
+            abs(run.target_ph - target_ph) <= 1e-4
+            and abs(run.ph_tolerance - ph_tol) <= 1e-4
         ):
-            matched.append(st)
-    return matched
+            matched_run = run
+            break
+    if matched_run is None or not matched_run.run_states:
+        return []
+
+    entries: list[EpikStateEntry] = []
+    for ers in matched_run.run_states:
+        st = ers.substance_state
+        if (
+            st is None
+            or st.state != "ready"
+            or st.path_sdf is None
+            or not Path(st.path_sdf).exists()
+            or Path(st.path_sdf).stat().st_size == 0
+        ):
+            return []
+        entries.append(
+            EpikStateEntry(
+                state=st,
+                state_penalty=float(ers.state_penalty),
+                population_pct=float(ers.population_pct),
+            )
+        )
+
+    return sorted(entries, key=lambda e: (e.state_penalty, e.state.state_hash))
 
 
 def _enumerate_bound_substances(
@@ -105,17 +162,18 @@ def _enumerate_bound_substances(
     urgent: bool,
     local: bool,
     resume: bool,
-) -> dict[int, list[SubstanceState]]:
+) -> dict[int, list[EpikStateEntry]]:
     """
     Phase 1: Runs aqueous Epik strictly once per unique bound organic Substance
     (`ligand` and `cofactor` treated identically) from 2D `Substance.smiles`.
     """
     target_ph = float(str(prep_cfg["target_ph"]))
     ph_tol = float(str(prep_cfg["ph_tolerance"]))
+    max_states = int(str(prep_cfg["epik_max_states"]))
 
     bound_subs: dict[int, Substance] = {}
     for frame in raw_frames:
-        sys_obj = session.query(System).filter_by(receptor_frame_id=frame.id).first()
+        sys_obj = _get_single_raw_system(session, frame)
         if not sys_obj:
             continue
         if sys_obj.pose and sys_obj.pose.substance:
@@ -125,10 +183,12 @@ def _enumerate_bound_substances(
             if cof.substance and cof.substance.substance_type != "ion":
                 bound_subs[cof.substance.id] = cof.substance
 
-    states_by_sub_id: dict[int, list[SubstanceState]] = {}
+    states_by_sub_id: dict[int, list[EpikStateEntry]] = {}
     to_enumerate: list[Substance] = []
     for sub_id, sub_obj in sorted(bound_subs.items()):
-        cached = _cached_epik_states_for_substance(session, sub_obj, target_ph, ph_tol)
+        cached = _cached_epik_states_for_substance(
+            session, sub_obj, target_ph, ph_tol, max_states
+        )
         if cached:
             states_by_sub_id[sub_id] = cached
         else:
@@ -171,7 +231,7 @@ def _enumerate_bound_substances(
 
     console.print(
         f"[bold cyan]Phase 1: Enumerating aqueous Epik microstates for {len(to_enumerate)} "
-        f"bound organic substance(s) (pH {target_ph:.1f} +- {ph_tol:.1f})...[/bold cyan]"
+        f"bound organic substance(s) (pH {target_ph:.1f} +- {ph_tol:.1f}, max_states={max_states})...[/bold cyan]"
     )
 
     nf_args = build_nextflow_args(configs, cwd, entrypoint="prepare")
@@ -200,7 +260,7 @@ def _enumerate_bound_substances(
             f"FATAL: Execution receipt {receipt_file} was not emitted by Nextflow!"
         )
 
-    received_by_inchikey: dict[str, list[SubstanceState]] = {}
+    received_by_inchikey: dict[str, list[EpikStateEntry]] = {}
     for raw_line in receipt_file.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line:
@@ -241,10 +301,6 @@ def _enumerate_bound_substances(
                 isomeric_smiles=r_iso_smi,
                 formal_charge=formal_q,
                 state="ready",
-                epik_state_penalty=pen_val,
-                epik_population_pct=pop_val,
-                epik_target_ph=target_ph,
-                epik_ph_tolerance=ph_tol,
                 path_sdf=str(sdf_p),
             )
             session.add(st_entity)
@@ -253,16 +309,18 @@ def _enumerate_bound_substances(
             st_entity.isomeric_smiles = r_iso_smi
             st_entity.formal_charge = formal_q
             st_entity.state = "ready"
-            st_entity.epik_state_penalty = pen_val
-            st_entity.epik_population_pct = pop_val
-            st_entity.epik_target_ph = target_ph
-            st_entity.epik_ph_tolerance = ph_tol
             st_entity.path_sdf = str(sdf_p)
             session.flush()
 
         if r_ikey not in received_by_inchikey:
             received_by_inchikey[r_ikey] = []
-        received_by_inchikey[r_ikey].append(st_entity)
+        received_by_inchikey[r_ikey].append(
+            EpikStateEntry(
+                state=st_entity,
+                state_penalty=pen_val,
+                population_pct=pop_val,
+            )
+        )
 
     missing_ikeys = sorted(set(sub_by_inchikey.keys()) - set(received_by_inchikey.keys()))
     if missing_ikeys:
@@ -271,26 +329,58 @@ def _enumerate_bound_substances(
             f"FATAL: Incomplete Epik receipt {receipt_file}: missing substances {missing_ikeys}!"
         )
 
-    session.commit()
-    for ikey, st_list in received_by_inchikey.items():
+    for ikey, entry_list in received_by_inchikey.items():
         sub_obj = sub_by_inchikey[ikey]
-        st_list_sorted = sorted(
-            st_list,
-            key=lambda s: (
-                s.epik_state_penalty if s.epik_state_penalty is not None else 0.0,
-                s.state_hash,
-            ),
+        existing_runs = (
+            session.query(EpikRun)
+            .filter_by(substance_id=sub_obj.id, max_states=max_states)
+            .all()
         )
-        states_by_sub_id[sub_obj.id] = st_list_sorted
+        for old_run in existing_runs:
+            if (
+                abs(old_run.target_ph - target_ph) <= 1e-4
+                and abs(old_run.ph_tolerance - ph_tol) <= 1e-4
+            ):
+                session.delete(old_run)
+        session.flush()
+
+        new_run = EpikRun(
+            substance_id=sub_obj.id,
+            target_ph=target_ph,
+            ph_tolerance=ph_tol,
+            max_states=max_states,
+        )
+        session.add(new_run)
+        session.flush()
+
+        entry_list_sorted = sorted(
+            entry_list,
+            key=lambda e: (e.state_penalty, e.state.state_hash),
+        )
+        for entry in entry_list_sorted:
+            session.add(
+                EpikRunState(
+                    epik_run_id=new_run.id,
+                    substance_state_id=entry.state.id,
+                    state_penalty=entry.state_penalty,
+                    population_pct=entry.population_pct,
+                )
+            )
+        states_by_sub_id[sub_obj.id] = entry_list_sorted
+
+    session.commit()
+    for ikey in sorted(received_by_inchikey.keys()):
+        sub_obj = sub_by_inchikey[ikey]
+        entry_list_sorted = states_by_sub_id[sub_obj.id]
         states_desc = ", ".join(
-            f"q={s.formal_charge:+d} (+{s.epik_state_penalty:.2f} kcal/mol, {s.epik_population_pct:.1f}%)"
-            if s.formal_charge != 0
-            else f"q=0 (+{s.epik_state_penalty:.2f} kcal/mol, {s.epik_population_pct:.1f}%)"
-            for s in st_list_sorted
+            f"q={e.state.formal_charge:+d} (+{e.state_penalty:.2f} kcal/mol, {e.population_pct:.1f}%)"
+            if e.state.formal_charge != 0
+            else f"q=0 (+{e.state_penalty:.2f} kcal/mol, {e.population_pct:.1f}%)"
+            for e in entry_list_sorted
         )
         console.print(
             f"  [green]✓[/green] {sub_obj.substance_type.upper()} [bold]{sub_obj.name}[/bold]: "
-            f"{len(st_list_sorted)} state(s) -> {states_desc}"
+            f"{len(entry_list_sorted)} state(s) -> {states_desc}"
         )
 
     return states_by_sub_id
@@ -299,12 +389,16 @@ def _enumerate_bound_substances(
 def _format_branch_tag(
     branched_items: list[tuple[str, SubstanceState, list[SubstanceState]]],
 ) -> str:
-    """Formats a deterministic, human-readable branch suffix for multi-state combinations."""
+    """Formats a deterministic, alphanumeric branch suffix safe for Schrodinger/Slurm job names."""
     tokens: list[str] = []
     for res_name, chosen_st, all_sts in branched_items:
         q_val = chosen_st.formal_charge
         same_q_count = sum(1 for s in all_sts if s.formal_charge == q_val)
-        q_str = f"q{q_val:+d}" if q_val != 0 else "q0"
+        q_str = (
+            f"qp{q_val}"
+            if q_val > 0
+            else (f"qm{abs(q_val)}" if q_val < 0 else "q0")
+        )
         if same_q_count > 1:
             tokens.append(f"{res_name}_{q_str}_{chosen_st.state_hash[:4]}")
         else:
@@ -397,7 +491,7 @@ def run_prep(
     prep_cfg = build_prep_config_dict(configs)
     max_combos = int(str(prep_cfg["max_state_combinations"]))
 
-    states_by_sub_id: dict[int, list[SubstanceState]] = {}
+    states_by_sub_id: dict[int, list[EpikStateEntry]] = {}
     if raw_frames:
         states_by_sub_id = _enumerate_bound_substances(
             session=session,
@@ -414,9 +508,10 @@ def run_prep(
     branch_map: dict[str, PlannedBranch] = {}
     planned_pose_map: dict[str, PlannedPoseSpec] = {}
     holo_branch_names: set[str] = set()
+    planned_sys_names: set[str] = set()
 
     for frame in raw_frames:
-        sys_obj = session.query(System).filter_by(receptor_frame_id=frame.id).first()
+        sys_obj = _get_single_raw_system(session, frame)
         ordered_poses: list[tuple[Pose, bool]] = []
         if sys_obj and sys_obj.pose:
             ordered_poses.append((sys_obj.pose, True))
@@ -424,7 +519,7 @@ def run_prep(
             for cof in sys_obj.cofactors:
                 ordered_poses.append((cof, False))
 
-        state_choices_per_pose: list[list[SubstanceState]] = []
+        state_choices_per_pose: list[list[EpikStateEntry]] = []
         for p_obj, _is_lig in ordered_poses:
             sub = p_obj.substance
             if sub is None:
@@ -433,7 +528,15 @@ def run_prep(
                     f"FATAL: Pose '{p_obj.name}' has no parent Substance in 3NF DB!"
                 )
             if sub.substance_type == "ion":
-                state_choices_per_pose.append([p_obj.substance_state])
+                state_choices_per_pose.append(
+                    [
+                        EpikStateEntry(
+                            state=p_obj.substance_state,
+                            state_penalty=0.0,
+                            population_pct=100.0,
+                        )
+                    ]
+                )
             else:
                 if sub.id not in states_by_sub_id or not states_by_sub_id[sub.id]:
                     session.close()
@@ -459,26 +562,52 @@ def run_prep(
         for combo in combos:
             if is_branched:
                 branched_items: list[tuple[str, SubstanceState, list[SubstanceState]]] = []
-                for (p_obj, _is_lig), chosen_st, all_sts in zip(
+                for (p_obj, _is_lig), chosen_entry, all_entries in zip(
                     ordered_poses, combo, state_choices_per_pose
                 ):
-                    if len(all_sts) > 1:
-                        branched_items.append((p_obj.res_name, chosen_st, all_sts))
+                    if len(all_entries) > 1:
+                        branched_items.append(
+                            (
+                                p_obj.res_name,
+                                chosen_entry.state,
+                                [e.state for e in all_entries],
+                            )
+                        )
                 b_tag = _format_branch_tag(branched_items)
                 b_frame_name = f"{frame.name}_{b_tag}"
                 b_sys_name = (
                     f"{sys_obj.name}_{b_tag}" if sys_obj else f"{frame.name}_{b_tag}"
                 )
+                if (
+                    b_frame_name in branch_map
+                    or session.query(ReceptorFrame).filter_by(name=b_frame_name).first()
+                    is not None
+                ):
+                    session.close()
+                    raise ValueError(
+                        f"FATAL: Branched ReceptorFrame name collision detected before execution: '{b_frame_name}' already exists!"
+                    )
+                if (
+                    b_sys_name in planned_sys_names
+                    or session.query(System).filter_by(name=b_sys_name).first()
+                    is not None
+                ):
+                    session.close()
+                    raise ValueError(
+                        f"FATAL: Branched System name collision detected before execution: '{b_sys_name}' already exists!"
+                    )
             else:
                 b_frame_name = frame.name
                 b_sys_name = sys_obj.name if sys_obj else frame.name
 
+            planned_sys_names.add(b_sys_name)
             heterogens_json: list[dict[str, str | int | bool | None]] = []
             state_sdfs_list: list[str] = []
             planned_poses: list[PlannedPoseSpec] = []
             has_ligand = False
 
-            for (p_obj, is_lig), chosen_st in zip(ordered_poses, combo):
+            for (p_obj, is_lig), chosen_entry in zip(ordered_poses, combo):
+                chosen_st = chosen_entry.state
                 sub = p_obj.substance
                 if sub is None:
                     session.close()
@@ -501,10 +630,19 @@ def run_prep(
 
                 if is_branched:
                     b_pose_name = (
-                        f"{b_frame_name}_{p_obj.res_name}_{c_id_val}{r_num_val}_crystal"
+                        f"{b_frame_name}_{p_obj.res_name}_{c_id_val}{r_num_val}_{p_obj.origin}"
                         if (c_id_val is not None and r_num_val is not None)
-                        else f"{b_frame_name}_{p_obj.res_name}_crystal"
+                        else f"{b_frame_name}_{p_obj.res_name}_{p_obj.origin}"
                     )
+                    if (
+                        b_pose_name in planned_pose_map
+                        or session.query(Pose).filter_by(name=b_pose_name).first()
+                        is not None
+                    ):
+                        session.close()
+                        raise ValueError(
+                            f"FATAL: Branched Pose name collision detected before execution: '{b_pose_name}' already exists!"
+                        )
                 else:
                     b_pose_name = p_obj.name
 
@@ -541,6 +679,14 @@ def run_prep(
                     is_ligand=is_lig,
                     is_ion=is_ion,
                     orig_pose_id=p_obj.id,
+                    orig_origin=p_obj.origin,
+                    orig_parent_pose_id=p_obj.parent_pose_id,
+                    epik_state_penalty=(
+                        None if is_ion else chosen_entry.state_penalty
+                    ),
+                    epik_population_pct=(
+                        None if is_ion else chosen_entry.population_pct
+                    ),
                 )
                 planned_poses.append(pp_spec)
                 planned_pose_map[b_pose_name] = pp_spec
@@ -567,6 +713,16 @@ def run_prep(
                 branch_frame_name=b_frame_name,
                 branch_system_name=b_sys_name,
                 source_type=frame.source_type,
+                parent_frame_id=frame.parent_frame_id,
+                source_trajectory_id=frame.source_trajectory_id,
+                feature_group=frame.feature_group,
+                align_group=frame.align_group,
+                dim_reduction_method=frame.dim_reduction_method,
+                cluster_rank=frame.cluster_rank,
+                population=frame.population,
+                compactness_spread=frame.compactness_spread,
+                orig_sys_origin=sys_obj.origin if sys_obj else "crystal",
+                orig_sys_environment=sys_obj.environment if sys_obj else "{}",
                 raw_path=str(Path(frame.path).resolve()),
                 is_branched=is_branched,
                 has_ligand=has_ligand,
@@ -874,6 +1030,14 @@ def run_prep(
                 name=b_spec.branch_frame_name,
                 source_type=b_spec.source_type,
                 state="ready",
+                parent_frame_id=b_spec.parent_frame_id,
+                source_trajectory_id=b_spec.source_trajectory_id,
+                feature_group=b_spec.feature_group,
+                align_group=b_spec.align_group,
+                dim_reduction_method=b_spec.dim_reduction_method,
+                cluster_rank=b_spec.cluster_rank,
+                population=b_spec.population,
+                compactness_spread=b_spec.compactness_spread,
                 path=str(pdb_p),
                 path_pdb=str(pdb_p),
                 path_mae=str(mae_p),
@@ -890,7 +1054,8 @@ def run_prep(
                     receptor_frame_id=frame_obj.id,
                     name=pp.pose_name,
                     res_name=pp.res_name,
-                    origin="crystal",
+                    origin=pp.orig_origin,
+                    parent_pose_id=pp.orig_parent_pose_id,
                     state="ready",
                     path=str(sdf_p),
                     path_sdf=str(sdf_p),
@@ -907,20 +1072,43 @@ def run_prep(
                 else:
                     cof_pose_objs.append(new_pose)
 
-            sys_entity = System(
-                target_id=b_spec.target_id,
-                receptor_frame_id=frame_obj.id,
-                pose_id=lig_pose_obj.id if lig_pose_obj else None,
-                name=b_spec.branch_system_name,
-                state="raw",
-                origin="crystal",
-            )
-            sys_entity.cofactors = cof_pose_objs
-            session.add(sys_entity)
-            session.flush()
+            if b_spec.orig_system_id is not None:
+                sys_entity = System(
+                    target_id=b_spec.target_id,
+                    receptor_frame_id=frame_obj.id,
+                    pose_id=lig_pose_obj.id if lig_pose_obj else None,
+                    name=b_spec.branch_system_name,
+                    state="raw",
+                    origin=b_spec.orig_sys_origin,
+                    environment=b_spec.orig_sys_environment,
+                )
+                sys_entity.cofactors = cof_pose_objs
+                session.add(sys_entity)
+                session.flush()
+            else:
+                sys_entity = None
 
-        epik_pen_val: float | None = None
-        epik_pop_val: float | None = None
+        lig_spec = next((pp for pp in b_spec.poses if pp.is_ligand), None)
+        organic_penalties = [
+            pp.epik_state_penalty
+            for pp in b_spec.poses
+            if not pp.is_ion and pp.epik_state_penalty is not None
+        ]
+        cof_penalties = [
+            pp.epik_state_penalty
+            for pp in b_spec.poses
+            if not pp.is_ligand and not pp.is_ion and pp.epik_state_penalty is not None
+        ]
+        epik_pen_val: float | None = (
+            round(sum(organic_penalties), 3) if organic_penalties else None
+        )
+        has_nonzero_cof_pen = any(p > 1e-4 for p in cof_penalties)
+        epik_pop_val: float | None = (
+            lig_spec.epik_population_pct
+            if (lig_spec is not None and not has_nonzero_cof_pen)
+            else None
+        )
+
         lig_desc = "(Apo)"
         if lig_pose_obj is not None:
             lig_st = (
@@ -930,8 +1118,6 @@ def run_prep(
             )
             q_lbl = f"q={lig_st.formal_charge:+d}" if lig_st.formal_charge != 0 else "q=0"
             lig_desc = f"{lig_pose_obj.res_name} ({lig_st.state_hash[:8]} / {q_lbl})"
-            epik_pen_val = lig_st.epik_state_penalty
-            epik_pop_val = lig_st.epik_population_pct
 
         cof_tokens: list[str] = []
         for cp in cof_pose_objs:
@@ -943,6 +1129,9 @@ def run_prep(
             cq_lbl = f"q={cp_st.formal_charge:+d}" if cp_st.formal_charge != 0 else "q=0"
             cof_tokens.append(f"{cp.res_name}({cq_lbl})")
         cof_desc = ", ".join(cof_tokens) if cof_tokens else "-"
+
+        if sys_entity is not None:
+            sys_entity.epik_state_penalty = epik_pen_val
 
         prime_dg_val: float | None = None
         prime_strain_val: float | None = None

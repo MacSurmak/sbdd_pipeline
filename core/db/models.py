@@ -186,6 +186,9 @@ class Substance(Base):
     states = relationship(
         "SubstanceState", back_populates="substance", cascade="all, delete-orphan"
     )
+    epik_runs = relationship(
+        "EpikRun", back_populates="substance", cascade="all, delete-orphan"
+    )
     docked_poses = relationship(
         "DockedPose", back_populates="substance", cascade="all, delete-orphan"
     )
@@ -215,10 +218,6 @@ class SubstanceState(Base):
     state: Mapped[str] = mapped_column(String, default="raw", nullable=False)
     forcefield: Mapped[str | None] = mapped_column(String(32), nullable=True)
     charge_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    epik_state_penalty: Mapped[float | None] = mapped_column(Float, nullable=True)
-    epik_population_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
-    epik_target_ph: Mapped[float | None] = mapped_column(Float, nullable=True)
-    epik_ph_tolerance: Mapped[float | None] = mapped_column(Float, nullable=True)
     path_sdf: Mapped[str | None] = mapped_column(String, nullable=True)
     path_mol2: Mapped[str | None] = mapped_column(String, nullable=True)
     path_frcmod: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -227,12 +226,81 @@ class SubstanceState(Base):
     )
 
     substance = relationship("Substance", back_populates="states")
+    epik_run_states = relationship(
+        "EpikRunState", back_populates="substance_state", cascade="all, delete-orphan"
+    )
     poses = relationship(
         "Pose", back_populates="substance_state", cascade="all, delete-orphan"
     )
     docked_poses = relationship(
         "DockedPose", back_populates="substance_state", cascade="all, delete-orphan"
     )
+
+
+class EpikRun(Base):
+    """
+    Deterministic cache record for an aqueous Epik enumeration parameterized by
+    `(substance_id, target_ph, ph_tolerance, max_states)`.
+    """
+
+    __tablename__ = "epik_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "substance_id",
+            "target_ph",
+            "ph_tolerance",
+            "max_states",
+            name="uq_epik_run_params",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    substance_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("substances.id", ondelete="CASCADE"), nullable=False
+    )
+    target_ph: Mapped[float] = mapped_column(Float, nullable=False)
+    ph_tolerance: Mapped[float] = mapped_column(Float, nullable=False)
+    max_states: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+    substance = relationship("Substance", back_populates="epik_runs")
+    run_states = relationship(
+        "EpikRunState", back_populates="epik_run", cascade="all, delete-orphan"
+    )
+
+
+class EpikRunState(Base):
+    """
+    pH-dependent Epik state penalty and Boltzmann population for a `SubstanceState`
+    within a specific `EpikRun`.
+    """
+
+    __tablename__ = "epik_run_states"
+    __table_args__ = (
+        UniqueConstraint(
+            "epik_run_id",
+            "substance_state_id",
+            name="uq_epik_run_state",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    epik_run_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("epik_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    substance_state_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("substance_states.id", ondelete="CASCADE"), nullable=False
+    )
+    state_penalty: Mapped[float] = mapped_column(Float, nullable=False)
+    population_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+    epik_run = relationship("EpikRun", back_populates="run_states")
+    substance_state = relationship("SubstanceState", back_populates="epik_run_states")
 
 
 class Pose(Base):
@@ -322,6 +390,7 @@ class System(Base):
     path_top: Mapped[str | None] = mapped_column(String, nullable=True)
     path_ndx: Mapped[str | None] = mapped_column(String, nullable=True)
     path_dry_prmtop: Mapped[str | None] = mapped_column(String, nullable=True)
+    epik_state_penalty: Mapped[float | None] = mapped_column(Float, nullable=True)
     prime_mmgbsa_dg: Mapped[float | None] = mapped_column(Float, nullable=True)
     prime_lig_strain: Mapped[float | None] = mapped_column(Float, nullable=True)
     prime_total_dg: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -562,6 +631,8 @@ type OrmEntity = (
     | ReceptorFrame
     | Substance
     | SubstanceState
+    | EpikRun
+    | EpikRunState
     | Pose
     | System
     | Trajectory

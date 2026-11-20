@@ -13,13 +13,11 @@ ARCHITECTURAL ROLE:
 """
 
 import argparse
-import hashlib
 import json
 import math
 from pathlib import Path
 import sys
 from typing import Final
-from rdkit import Chem
 from schrodinger import structure
 
 SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
@@ -27,37 +25,14 @@ PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from core.chem.constants import BOLTZMANN_KCAL_MOL_K
+from core.chem.identity import get_microstate_identity
 from workers.schrodinger.common import (
     get_tool,
     reorder_structure_for_update_groups,
     resolve_schrodinger_jobdb_env,
     run_schrodinger_cmd,
 )
-
-RT_298_KCAL_MOL: Final[float] = 0.001987204 * 298.15
-
-
-def _compute_canonical_state_identity(
-    sdf_path: Path,
-) -> tuple[str, str, int]:
-    """
-    Computes exact `(state_hash, isomeric_smiles, formal_charge)` matching
-    `core.chem.identity.get_microstate_identity` on an all-atom protonated SDF.
-    """
-    suppl = Chem.SDMolSupplier(str(sdf_path), removeHs=False, sanitize=False)
-    mol = next((m for m in suppl if m is not None), None)
-    if mol is None:
-        raise ValueError(f"FATAL: Failed to parse Epik state SDF: {sdf_path}")
-    mol.UpdatePropertyCache(strict=False)
-    Chem.SanitizeMol(mol)
-    mol_canon = Chem.AddHs(mol)
-    Chem.AssignStereochemistry(
-        mol_canon, force=True, cleanIt=True, flagPossibleStereoCenters=True
-    )
-    isomeric_smiles = Chem.MolToSmiles(mol_canon, isomericSmiles=True, canonical=True)
-    state_hash = hashlib.sha256(isomeric_smiles.encode("utf-8")).hexdigest()[:12]
-    formal_charge = int(Chem.GetFormalCharge(mol_canon))
-    return state_hash, isomeric_smiles, formal_charge
 
 
 def _extract_state_penalty(st: structure.Structure, res_name: str) -> float:
@@ -153,7 +128,7 @@ def main() -> None:
 
         tmp_sdf = Path(f"tmp_epik_{idx}.sdf").resolve()
         reordered.write(str(tmp_sdf))
-        state_hash, iso_smi, formal_q = _compute_canonical_state_identity(tmp_sdf)
+        _, _, _, state_hash, iso_smi, formal_q = get_microstate_identity(tmp_sdf)
         tmp_sdf.unlink(missing_ok=True)
 
         if state_hash not in dedup_by_hash or pen < dedup_by_hash[state_hash][0]:
@@ -163,8 +138,9 @@ def main() -> None:
         dedup_by_hash.items(), key=lambda kv: (kv[1][0], kv[0])
     )
     min_pen = ordered_entries[0][1][0]
+    rt_298 = BOLTZMANN_KCAL_MOL_K * 298.15
     raw_weights = [
-        math.exp(-(entry[1][0] - min_pen) / RT_298_KCAL_MOL)
+        math.exp(-(entry[1][0] - min_pen) / rt_298)
         for entry in ordered_entries
     ]
     sum_w = sum(raw_weights)
