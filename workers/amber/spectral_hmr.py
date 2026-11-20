@@ -21,18 +21,18 @@ PHYSICAL INVARIANTS:
 =========================================================================================
 """
 
-from collections import defaultdict
-from dataclasses import dataclass
 import hashlib
 import json
 import math
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, TypeAlias
 
-from core.chem.constants import WATER_RESIDUES
 import numpy as np
-from numpy.typing import NDArray
 import parmed as pmd
+from core.chem.constants import WATER_RESIDUES
+from numpy.typing import NDArray
 from scipy.optimize import minimize
 
 # GROMACS internal units: nm, ps, kJ/mol, Da (1 kJ/mol == 1 Da * nm^2 / ps^2).
@@ -675,24 +675,6 @@ def _constrained_spectrum(
     order = np.argsort(pos_evals)[::-1]
     alphas = np.sqrt(pos_evals[order]) * dt_ps
     return alphas, pos_evecs[:, order]
-
-
-def _constrained_lse_omega(
-    hess: FloatArray,
-    jac_g: FloatArray,
-    masses: FloatArray,
-    beta: float,
-) -> float:
-    """Smooth LogSumExp spectral upper bound over modes with omega_k >= 0.7 * omega_max."""
-    dyn = _constrained_dynamical_matrix(hess, jac_g, masses)
-    evals = np.linalg.eigvalsh(dyn)
-    pos = evals[evals > 1.0e-6]
-    if pos.size == 0:
-        return 0.0
-    omegas = np.sqrt(pos)
-    w_max = float(omegas[-1])
-    top = omegas[omegas >= 0.70 * w_max]
-    return w_max + (1.0 / beta) * float(np.log(np.sum(np.exp(beta * (top - w_max)))))
 
 
 def _rayleigh_min_h_mass(
