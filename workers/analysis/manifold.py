@@ -230,7 +230,8 @@ def main() -> None:
                 f"FATAL: Trajectory {xtc_p.name} for replicate '{rep_name}' has fewer than 2 frames!"
             )
 
-        rep_dt_ps = float(u.trajectory[1].time - u.trajectory[0].time)
+        t0_ps = float(u.trajectory[0].time)
+        rep_dt_ps = float(u.trajectory[1].time) - t0_ps
         if rep_dt_ps <= 0.0:
             raise ValueError(
                 f"FATAL: Non-physical trajectory timestamp interval for '{rep_name}': dt={rep_dt_ps} ps!"
@@ -243,11 +244,13 @@ def main() -> None:
                 f"which does not exceed start_ns={float(args.start_ns):.3f} ns!"
             )
 
-        start_idx = max(0, int(round(float(args.start_ns) * 1000.0 / rep_dt_ps)))
+        start_idx = max(
+            0, int(round((float(args.start_ns) * 1000.0 - t0_ps) / rep_dt_ps))
+        )
         if start_idx >= total_raw_frames:
             raise ValueError(
                 f"FATAL: Computed start_idx={start_idx} out of range for '{rep_name}' "
-                f"(total_raw_frames={total_raw_frames}, dt_ps={rep_dt_ps})!"
+                f"(total_raw_frames={total_raw_frames}, t0_ps={t0_ps}, dt_ps={rep_dt_ps})!"
             )
         step_frames = max(1, int(round(float(args.sample_interval_ps) / rep_dt_ps)))
         trajectory_slice = u.trajectory[start_idx::step_frames]
