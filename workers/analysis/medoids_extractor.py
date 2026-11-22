@@ -119,7 +119,6 @@ def main() -> None:
     target_name = str(spec["target_name"])
     system_name = str(spec["system_name"])
     clustering_name = str(spec["clustering_name"])
-    parent_frame_name = str(spec["parent_frame_name"])
     parent_frame_id = spec["parent_frame_id"]
     feature_group = str(spec["feature_group"])
     align_group = str(spec["align_group"])
@@ -206,7 +205,7 @@ def main() -> None:
         m_frame = _find_exact_frame_by_time(u, m_time_ns, m_rep, rank)
         u.trajectory[m_frame]
 
-        new_frame_name = f"{parent_frame_name}_{clustering_name}_c{rank}"
+        new_frame_name = f"{system_name}_{clustering_name}_c{rank}"
         frame_dir = out_base / "targets" / target_name / "frames" / new_frame_name
         frame_dir.mkdir(parents=True, exist_ok=True)
 

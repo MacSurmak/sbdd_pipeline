@@ -41,6 +41,28 @@ from core.runtime.orchestrator import execute_nextflow
 console: Final[Console] = Console()
 
 
+def _validate_unique_replicates(
+    trajectories: list[Trajectory], system_name: str
+) -> list[str]:
+    """Validates replicate uniqueness within a System and returns canonical rep_N labels."""
+    rep_names: list[str] = []
+    seen_reps: set[str] = set()
+    duplicates: list[str] = []
+    for traj in trajectories:
+        rep_label = f"rep_{traj.replicate}"
+        if rep_label in seen_reps:
+            duplicates.append(rep_label)
+        seen_reps.add(rep_label)
+        rep_names.append(rep_label)
+    if duplicates:
+        dup_str = ", ".join(sorted(set(duplicates)))
+        raise ValueError(
+            f"FATAL: Duplicate cleaned trajectory replicate(s) [{dup_str}] "
+            f"registered for System '{system_name}' in 3NF DB!"
+        )
+    return rep_names
+
+
 def save_clustering_to_db(
     session: Session,
     sys_obj: System,
@@ -180,6 +202,9 @@ def run_extract_medoids(
         )
 
     plan_tasks = []
+    planned_task_ids: set[str] = set()
+    planned_frame_names: set[str] = set()
+    planned_system_names: set[str] = set()
     for c_run in matched_runs:
         sys_obj = c_run.system
         target_obj = sys_obj.target
@@ -227,7 +252,11 @@ def run_extract_medoids(
                     f"FATAL: Trajectory '{t.name}' is missing path_clean_xtc in 3NF DB!"
                 )
             clean_xtcs.append(str(Path(t.path_clean_xtc).resolve()))
-        rep_names = [f"rep_{t.replicate}" for t in all_trajs]
+        try:
+            rep_names = _validate_unique_replicates(all_trajs, str(sys_obj.name))
+        except ValueError:
+            session.close()
+            raise
 
         clusters_spec = [
             {
@@ -272,6 +301,34 @@ def run_extract_medoids(
             )
 
         task_id = f"{sys_obj.name}_{c_run.name}"
+        if task_id in planned_task_ids:
+            session.close()
+            raise ValueError(
+                f"FATAL: Duplicate medoid extraction task_id '{task_id}' detected in plan!"
+            )
+        planned_task_ids.add(task_id)
+
+        lig_res_clean = (
+            str(parent_pose.res_name).strip().upper() if parent_pose else ""
+        )
+        for tc in selected_clusters:
+            expected_frame = f"{sys_obj.name}_{c_run.name}_c{tc.cluster_rank}"
+            if expected_frame in planned_frame_names:
+                session.close()
+                raise ValueError(
+                    f"FATAL: Medoid ReceptorFrame name collision '{expected_frame}' in extraction plan!"
+                )
+            planned_frame_names.add(expected_frame)
+            expected_sys = (
+                f"{expected_frame}_{lig_res_clean}" if lig_res_clean else expected_frame
+            )
+            if expected_sys in planned_system_names:
+                session.close()
+                raise ValueError(
+                    f"FATAL: Medoid System name collision '{expected_sys}' in extraction plan!"
+                )
+            planned_system_names.add(expected_sys)
+
         task_payload = {
             "task_id": task_id,
             "system_name": str(sys_obj.name),
@@ -390,6 +447,11 @@ def run_extract_medoids(
         )
 
         t_obj = session.query(Target).filter_by(name=t_name).first()
+        if not t_obj:
+            session.close()
+            raise ValueError(
+                f"FATAL: Target '{t_name}' referenced by frame '{f_name}' not found!"
+            )
         ex_f = session.query(ReceptorFrame).filter_by(name=f_name).first()
         if not ex_f:
             new_frame = ReceptorFrame(
@@ -412,10 +474,15 @@ def run_extract_medoids(
             frame_cache[f_name] = new_frame
             frames_created += 1
         else:
+            ex_f.target_id = t_obj.id
+            ex_f.parent_frame_id = int(p_id_str) if p_id_str != "None" else None
+            ex_f.feature_group = f_grp
+            ex_f.align_group = a_grp
+            ex_f.dim_reduction_method = d_red
+            ex_f.cluster_rank = int(r_str)
             ex_f.path = str(abs_pdb)
             ex_f.path_pdb = str(abs_pdb)
-            if abs_mae:
-                ex_f.path_mae = str(abs_mae)
+            ex_f.path_mae = str(abs_mae) if abs_mae else None
             ex_f.state = "ready"
             ex_f.population = float(pop_str)
             ex_f.compactness_spread = float(sp_str)
@@ -480,10 +547,12 @@ def run_extract_medoids(
             pose_cache[p_name] = new_p
             poses_created += 1
         else:
+            ex_p.substance_state_id = state_obj.id
+            ex_p.receptor_frame_id = frame_obj.id
+            ex_p.res_name = res_name
             ex_p.path = str(abs_sdf)
             ex_p.path_sdf = str(abs_sdf)
-            if abs_mae:
-                ex_p.path_mae = str(abs_mae)
+            ex_p.path_mae = str(abs_mae) if abs_mae else None
             ex_p.state = "ready"
             pose_cache[p_name] = ex_p
 
@@ -492,11 +561,21 @@ def run_extract_medoids(
     for parts in system_lines:
         _, t_name, s_name, f_name, lig_pname, cof_names_str = parts
         t_obj = session.query(Target).filter_by(name=t_name).first()
+        if not t_obj:
+            session.close()
+            raise ValueError(
+                f"FATAL: Target '{t_name}' referenced by system '{s_name}' not found!"
+            )
         frame_obj = (
             frame_cache[f_name]
             if f_name in frame_cache
             else session.query(ReceptorFrame).filter_by(name=f_name).first()
         )
+        if not frame_obj:
+            session.close()
+            raise ValueError(
+                f"FATAL: ReceptorFrame '{f_name}' referenced by system '{s_name}' not found!"
+            )
 
         lig_pose = (
             pose_cache[lig_pname]
@@ -536,6 +615,8 @@ def run_extract_medoids(
             session.add(new_sys)
             systems_created += 1
         else:
+            ex_sys.target_id = t_obj.id
+            ex_sys.receptor_frame_id = frame_obj.id
             ex_sys.pose_id = lig_pose.id if lig_pose else None
             ex_sys.cofactors = cofactor_poses
             ex_sys.state = "raw"
@@ -661,7 +742,11 @@ def run_cluster(
                     f"FATAL: Trajectory '{t.name}' is missing path_clean_xtc in 3NF DB!"
                 )
             clean_xtcs.append(str(Path(t.path_clean_xtc).resolve()))
-        rep_names = [f"rep_{t.replicate}" for t in t_list]
+        try:
+            rep_names = _validate_unique_replicates(t_list, str(sys_obj.name))
+        except ValueError:
+            session.close()
+            raise
         if t_list[0].path_ref_pdb is None:
             session.close()
             raise FileNotFoundError(

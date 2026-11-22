@@ -213,9 +213,15 @@ def main() -> None:
     coords_by_rep: list[np.ndarray] = []
     frame_time_map: list[dict[str, int | str | float]] = []
     global_frame = 0
-    dt_ps: float | None = None
+    seen_rep_names: set[str] = set()
 
     for xtc_p, rep_name in zip(clean_xtcs, clean_reps):
+        if rep_name in seen_rep_names:
+            raise ValueError(
+                f"FATAL: Duplicate replicate identifier '{rep_name}' passed to manifold.py!"
+            )
+        seen_rep_names.add(rep_name)
+
         u = mda.Universe(str(struct_p), str(xtc_p))
         total_raw_frames = len(u.trajectory)
 
@@ -224,18 +230,31 @@ def main() -> None:
                 f"FATAL: Trajectory {xtc_p.name} for replicate '{rep_name}' has fewer than 2 frames!"
             )
 
-        if dt_ps is None:
-            dt_ps = float(u.trajectory[1].time - u.trajectory[0].time)
-            if dt_ps <= 0:
-                raise ValueError(
-                    f"FATAL: Non-physical trajectory timestamp interval: dt={dt_ps} ps!"
-                )
+        rep_dt_ps = float(u.trajectory[1].time - u.trajectory[0].time)
+        if rep_dt_ps <= 0.0:
+            raise ValueError(
+                f"FATAL: Non-physical trajectory timestamp interval for '{rep_name}': dt={rep_dt_ps} ps!"
+            )
 
-        start_frame = min(
-            total_raw_frames, max(1, int(round(args.start_ns * 1000.0 / dt_ps)) + 1)
-        )
-        step_frames = max(1, int(round(args.sample_interval_ps / dt_ps)))
-        trajectory_slice = u.trajectory[start_frame - 1 :: step_frames]
+        traj_end_ns = float(u.trajectory[-1].time) / 1000.0
+        if traj_end_ns <= float(args.start_ns):
+            raise ValueError(
+                f"FATAL: Replicate '{rep_name}' ends at {traj_end_ns:.3f} ns, "
+                f"which does not exceed start_ns={float(args.start_ns):.3f} ns!"
+            )
+
+        start_idx = max(0, int(round(float(args.start_ns) * 1000.0 / rep_dt_ps)))
+        if start_idx >= total_raw_frames:
+            raise ValueError(
+                f"FATAL: Computed start_idx={start_idx} out of range for '{rep_name}' "
+                f"(total_raw_frames={total_raw_frames}, dt_ps={rep_dt_ps})!"
+            )
+        step_frames = max(1, int(round(float(args.sample_interval_ps) / rep_dt_ps)))
+        trajectory_slice = u.trajectory[start_idx::step_frames]
+        if len(trajectory_slice) == 0:
+            raise ValueError(
+                f"FATAL: Empty trajectory slice for '{rep_name}' at start_ns={args.start_ns}!"
+            )
 
         rep_frames_coords: list[np.ndarray] = []
         for ts in trajectory_slice:
