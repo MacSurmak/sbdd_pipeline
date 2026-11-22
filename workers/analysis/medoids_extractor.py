@@ -29,16 +29,16 @@ def convert_to_mae(src_path: Path, dst_path: Path) -> None:
     ARCHITECTURAL BOUNDARY: CROSS-RUNTIME ISOLATION CONTRACT
     =====================================================================================
     Converts PDB/SDF deliverables into Maestro `.mae` format by invoking the isolated
-    `/opt/containers/bin/structconvert` binary wrapper with strict timeout and output
-    verification.
+    `/opt/containers/bin/schrodinger` wrapper (`run structconvert`) with strict timeout
+    and output verification.
     =====================================================================================
     """
-    sc_bin = resolve_container_binary(
-        "structconvert", "/opt/containers/bin/structconvert"
+    schrod_bin = resolve_container_binary(
+        "schrodinger", "/opt/containers/bin/schrodinger"
     )
     run_isolated_cmd(
-        [sc_bin, str(src_path), str(dst_path)],
-        desc=f"structconvert {src_path.name} -> {dst_path.name}",
+        [schrod_bin, "run", "structconvert", str(src_path), str(dst_path)],
+        desc=f"schrodinger run structconvert {src_path.name} -> {dst_path.name}",
         timeout_s=600,
         env=None,
         input_text=None,
