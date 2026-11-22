@@ -432,13 +432,30 @@ def run_extract_medoids(
     pose_lines: list[list[str]] = []
     system_lines: list[list[str]] = []
 
+    expected_arity: dict[str, int] = {
+        "FRAME": 12,
+        "POSE": 9,
+        "SYSTEM": 6,
+    }
+
     with open(receipt_file, "r", encoding="utf-8") as rf:
-        for line in rf:
-            line_str = line.strip()
-            if not line_str:
-                continue
+        for line_num, raw_line in enumerate(rf, start=1):
+            line_str = raw_line.rstrip("\r\n")
             parts = line_str.split("\t")
             record_type = parts[0]
+            if record_type not in expected_arity:
+                session.close()
+                raise ValueError(
+                    f"FATAL: Unknown or malformed receipt record type '{record_type}' "
+                    f"at line {line_num} of {receipt_file}!"
+                )
+            req_cols = expected_arity[record_type]
+            if len(parts) != req_cols:
+                session.close()
+                raise ValueError(
+                    f"FATAL: Receipt record '{record_type}' at line {line_num} of {receipt_file} "
+                    f"has {len(parts)} column(s), expected {req_cols}!"
+                )
             if record_type == "FRAME":
                 frame_lines.append(parts)
             elif record_type == "POSE":
