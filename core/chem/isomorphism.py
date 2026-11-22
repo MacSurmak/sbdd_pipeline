@@ -25,7 +25,6 @@ import itertools
 import math
 from pathlib import Path
 import re
-from typing import Sequence
 import numpy as np
 from rdkit import Chem
 from core.chem.formats.pdbqt import parse_pdbqt_atom_coords
@@ -99,58 +98,6 @@ def _build_untyped_heavy_graph(mol: Chem.Mol) -> Chem.Mol:
         a.SetNumRadicalElectrons(0)
     q_mol.UpdatePropertyCache(strict=False)
     return q_mol
-
-
-def transfer_array_to_template(
-    template_mol: Chem.Mol,
-    coords: np.ndarray,
-    source_elements: Sequence[str] | None,
-) -> Chem.Mol:
-    """
-    Transfers a (N, 3) NumPy coordinate array from an all-atom MD frame onto a canonical
-    RDKit template molecule with element sequence and covalent bond length verification.
-    """
-    if template_mol is None:
-        raise ValueError(
-            "FATAL: transfer_array_to_template received None for template_mol!"
-        )
-
-    tmpl = Chem.Mol(template_mol)
-    tmpl_n_atoms = tmpl.GetNumAtoms()
-    res_mol = Chem.Mol(tmpl)
-    res_conf = res_mol.GetConformer()
-
-    coords_arr = np.asarray(coords, dtype=np.float64)
-    if coords_arr.ndim != 2 or coords_arr.shape[1] != 3:
-        raise ValueError(
-            f"FATAL: Expected coordinate array of shape (N, 3), got: {coords_arr.shape}"
-        )
-
-    if coords_arr.shape[0] != tmpl_n_atoms:
-        raise ValueError(
-            f"FATAL: Coordinate count mismatch! Template has {tmpl_n_atoms} atoms, "
-            f"source array has {coords_arr.shape[0]}."
-        )
-
-    if source_elements is not None:
-        tmpl_elements = [a.GetSymbol().upper() for a in tmpl.GetAtoms()]
-        src_elem_clean = [str(e).strip().upper() for e in source_elements]
-        if tmpl_elements != src_elem_clean:
-            raise ValueError(
-                f"FATAL: Element sequence mismatch between template and MD atoms!\n"
-                f"Template: {tmpl_elements}\nSource:   {src_elem_clean}"
-            )
-
-    for i in range(tmpl_n_atoms):
-        p = coords_arr[i]
-        if abs(p[0]) < 1e-4 and abs(p[1]) < 1e-4 and abs(p[2]) < 1e-4:
-            raise ValueError(
-                f"FATAL: Degenerate coordinate (0, 0, 0) detected at atom index {i}!"
-            )
-        res_conf.SetAtomPosition(i, [float(p[0]), float(p[1]), float(p[2])])
-
-    validate_covalent_bond_lengths(res_mol, res_conf)
-    return res_mol
 
 
 def _match_attached_hydrogens(

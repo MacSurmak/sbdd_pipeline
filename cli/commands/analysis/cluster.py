@@ -270,9 +270,25 @@ def run_extract_medoids(
             for tc in selected_clusters
         ]
 
+        resname_totals: dict[str, int] = {}
+        if parent_pose:
+            p_res = str(parent_pose.res_name).strip().upper()
+            resname_totals[p_res] = (
+                resname_totals[p_res] + 1 if p_res in resname_totals else 1
+            )
+        for c in sys_obj.cofactors:
+            c_res = str(c.res_name).strip().upper()
+            resname_totals[c_res] = (
+                resname_totals[c_res] + 1 if c_res in resname_totals else 1
+            )
+        resname_seen: dict[str, int] = {}
+
         template_sdfs: list[str] = []
         lig_spec = None
         if parent_pose:
+            p_res = str(parent_pose.res_name).strip().upper()
+            p_copy_idx = resname_seen[p_res] if p_res in resname_seen else 0
+            resname_seen[p_res] = p_copy_idx + 1
             lig_tmpl = str(Path(str(parent_pose.substance_state.path_sdf)).resolve())
             lig_tmpl_idx = len(template_sdfs)
             template_sdfs.append(lig_tmpl)
@@ -282,10 +298,15 @@ def run_extract_medoids(
                 "template_sdf": lig_tmpl,
                 "template_idx": lig_tmpl_idx,
                 "state_id": parent_pose.substance_state_id,
+                "copy_idx": p_copy_idx,
+                "copy_count": resname_totals[p_res],
             }
 
         cofactors_spec = []
         for c in sys_obj.cofactors:
+            c_res = str(c.res_name).strip().upper()
+            c_copy_idx = resname_seen[c_res] if c_res in resname_seen else 0
+            resname_seen[c_res] = c_copy_idx + 1
             c_tmpl = str(Path(str(c.substance_state.path_sdf)).resolve())
             c_tmpl_idx = len(template_sdfs)
             template_sdfs.append(c_tmpl)
@@ -297,6 +318,8 @@ def run_extract_medoids(
                     "template_idx": c_tmpl_idx,
                     "state_id": c.substance_state_id,
                     "is_ion": (c.substance.substance_type == "ion"),
+                    "copy_idx": c_copy_idx,
+                    "copy_count": resname_totals[c_res],
                 }
             )
 

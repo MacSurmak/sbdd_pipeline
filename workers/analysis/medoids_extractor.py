@@ -14,11 +14,12 @@ ARCHITECTURAL ROLE:
 import argparse
 import json
 from pathlib import Path
+import tempfile
 import MDAnalysis as mda
 from rdkit import Chem
 from core.chem.constants import deduce_atom_element
 from core.chem.formats.sdf import read_first_sdf_mol, write_v2000_sdf
-from core.chem.isomorphism import transfer_array_to_template
+from core.chem.isomorphism import transfer_coordinates_to_template
 from core.runtime.executor import resolve_container_binary, run_isolated_cmd
 
 
@@ -233,12 +234,26 @@ def main() -> None:
             inchikey = str(mol_spec["inchikey"])
             state_id = int(mol_spec["state_id"])
             is_ion = bool(mol_spec["is_ion"]) if "is_ion" in mol_spec else False
+            copy_idx = int(mol_spec["copy_idx"])
+            copy_count = int(mol_spec["copy_count"])
 
-            mol_atoms = u.select_atoms(f"resname {res_clean}")
-            if len(mol_atoms) == 0:
+            matching_atoms = u.select_atoms(f"resname {res_clean}")
+            if len(matching_atoms) == 0:
                 raise ValueError(
                     f"FATAL: Molecule '{res_clean}' not found in frame {m_frame} of {system_name}!"
                 )
+            res_group = matching_atoms.residues
+            if len(res_group) != copy_count:
+                raise ValueError(
+                    f"FATAL: Expected {copy_count} residue(s) with resname '{res_clean}' "
+                    f"in frame {m_frame} of {system_name}, found {len(res_group)}!"
+                )
+            if copy_idx < 0 or copy_idx >= len(res_group):
+                raise IndexError(
+                    f"FATAL: copy_idx={copy_idx} out of range for resname '{res_clean}' "
+                    f"({len(res_group)} residue(s) in {system_name})!"
+                )
+            mol_atoms = res_group[copy_idx].atoms
 
             if "template_idx" in mol_spec and staged_tmpls:
                 t_idx = int(mol_spec["template_idx"])
@@ -250,9 +265,14 @@ def main() -> None:
             else:
                 tmpl_path = Path(str(mol_spec["template_sdf"])).resolve()
             tmpl_mol = read_first_sdf_mol(tmpl_path, sanitize=False)
-            raw_positions = mol_atoms.positions
 
             if is_ion:
+                if len(mol_atoms) != 1:
+                    raise ValueError(
+                        f"FATAL: Ion '{res_clean}' (copy {copy_idx}) in {system_name} "
+                        f"has {len(mol_atoms)} atoms, expected 1!"
+                    )
+                raw_positions = mol_atoms.positions
                 restored_pose = Chem.Mol(tmpl_mol)
                 restored_pose.GetConformer().SetAtomPosition(
                     0,
@@ -263,16 +283,28 @@ def main() -> None:
                     ],
                 )
             else:
-                mda_elements = [
+                mol_atoms.elements = [
                     deduce_atom_element(str(a.name), "", True) for a in mol_atoms
                 ]
-                restored_pose = transfer_array_to_template(
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_pdb = Path(tmp_dir) / f"{res_clean}.pdb"
+                    mol_atoms.write(str(tmp_pdb))
+                    src_mol = Chem.MolFromPDBFile(
+                        str(tmp_pdb), removeHs=False, sanitize=False
+                    )
+                if src_mol is None:
+                    raise ValueError(
+                        f"FATAL: RDKit failed to parse extracted PDB for '{res_clean}' "
+                        f"(copy {copy_idx}) in frame {m_frame} of {system_name}!"
+                    )
+                restored_pose = transfer_coordinates_to_template(
                     template_mol=tmpl_mol,
-                    coords=raw_positions,
-                    source_elements=mda_elements,
+                    source_mol=src_mol,
+                    relax_missing_hydrogens=False,
                 )
 
-            pose_name = f"{new_frame_name}_{res_clean}_centroid"
+            copy_suffix = f"_{copy_idx + 1}" if copy_count > 1 else ""
+            pose_name = f"{new_frame_name}_{res_clean}{copy_suffix}_centroid"
             pose_dir = out_base / "substances" / inchikey / "poses" / pose_name
             pose_dir.mkdir(parents=True, exist_ok=True)
             pose_sdf = pose_dir / f"{res_clean}_pose.sdf"
