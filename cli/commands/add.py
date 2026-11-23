@@ -12,11 +12,14 @@ import sys
 import tempfile
 from typing import Final
 from Bio import Align
-from Bio.PDB import MMCIFParser, PDBIO, PDBParser, is_aa
+from Bio.Data.PDBData import protein_letters_3to1
 from Bio.PDB.Atom import Atom
 from Bio.PDB.Chain import Chain
+from Bio.PDB.MMCIFParser import MMCIFParser
 from Bio.PDB.Model import Model
-from Bio.PDB.Polypeptide import protein_letters_3to1
+from Bio.PDB.PDBIO import PDBIO, Select
+from Bio.PDB.PDBParser import PDBParser
+from Bio.PDB.Polypeptide import is_aa
 from Bio.PDB.Residue import Residue
 from Bio.PDB.Structure import Structure
 from rdkit import Chem
@@ -28,6 +31,7 @@ from core.chem.identity import (
     get_microstate_identity,
 )
 from core.db import (
+    Library,
     Pose,
     ReceptorFrame,
     Substance,
@@ -69,7 +73,7 @@ def _detect_gaps(struct_path: Path) -> bool:
     return False
 
 
-class CleanStructureSelect:
+class CleanStructureSelect(Select):
     """Strict filter: retains standard protein residues AND explicitly declared heterogens only."""
 
     def __init__(
@@ -331,6 +335,10 @@ def _resolve_target_sequence(
         else PDBParser(QUIET=True)
     )
     st = parser.get_structure("struct", str(struct_path))
+    if st is None:
+        raise ValueError(
+            f"FATAL: Failed to parse macromolecular structure from {struct_path.name}!"
+        )
     resolved_chains = _extract_resolved_sequences_by_chain(st)
 
     if not resolved_chains:
@@ -582,7 +590,6 @@ def add_receptor(
                                 res_name=clean_res_name,
                                 substance_type=sub_type,
                                 state="raw",
-                                batch_id="crystal_extract",
                                 path_sdf=str(base_sdf.resolve()),
                             )
                             session.add(sub_entity)
@@ -746,147 +753,170 @@ def add_fasta(path: str) -> None:
     )
 
 
+def _resolve_unique_substance_title(
+    session: Session,
+    mol: Chem.Mol,
+    raw_mol: Chem.Mol,
+    parent_inchikey: str,
+    idx: int,
+    total_mols: int,
+    name: str | None,
+    file_stem: str,
+) -> str:
+    """Determines a unique stereospecific Substance title without colliding on distinct InChIKeys."""
+    if total_mols == 1 and name:
+        base_title = name.strip()
+    elif raw_mol.HasProp("_Name") and raw_mol.GetProp("_Name").strip():
+        base_title = raw_mol.GetProp("_Name").strip()
+    elif name:
+        base_title = f"{name}_{idx:05d}"
+    else:
+        base_title = f"{file_stem}_{idx:05d}"
+
+    mol_title = base_title
+    collision = (
+        session.query(Substance)
+        .filter(Substance.name == mol_title, Substance.inchikey != parent_inchikey)
+        .first()
+    )
+    if collision:
+        stereo_suffix = _format_stereo_tag(mol, parent_inchikey)
+        mol_title = f"{mol_title}_{stereo_suffix}"
+        if (
+            session.query(Substance)
+            .filter(Substance.name == mol_title, Substance.inchikey != parent_inchikey)
+            .first()
+        ):
+            mol_title = f"{base_title}_{parent_inchikey.split('-')[1]}"
+    return mol_title
+
+
+def _read_sdf_molecules(target_path: Path) -> list[Chem.Mol]:
+    """Loads and validates all molecules from an input SDF file fail-fast."""
+    if not target_path.exists():
+        raise FileNotFoundError(f"FATAL: File does not exist: {target_path}")
+    suppl = Chem.SDMolSupplier(str(target_path), removeHs=False, sanitize=False)
+    raw_mols: list[Chem.Mol] = []
+    for idx, m in enumerate(suppl, start=1):
+        if m is None:
+            raise ValueError(
+                f"FATAL: Corrupted molecular record at index {idx} in {target_path}"
+            )
+        raw_mols.append(m)
+    if not raw_mols:
+        raise ValueError(
+            f"FATAL: No valid molecules could be parsed from {target_path}"
+        )
+    return raw_mols
+
+
 def add_ligand(
     path: str,
     name: str | None,
-    batch: str | None,
+    library: str | None,
     force: bool,
 ) -> None:
     """
-    Imports chemical substances (SDF/SMILES) into the Substance table.
-    Performs topological deduplication via Standard InChIKey and records provenance batch_id.
+    Imports chemical substances (SDF) independently into the 3NF `Substance` table
+    (deduplicated strictly once by Neutral Standard InChIKey) and associates them
+    Many-to-Many with a named `Library` tag via `library_substances`.
+    Existing substances retain their prepared state unless `--force` is passed.
     """
-    session = get_session()
     target_path = Path(path).resolve()
-    if not target_path.exists():
-        console.print(f"[bold red]FATAL: File does not exist: {target_path}[/bold red]")
-        sys.exit(1)
+    raw_mols = _read_sdf_molecules(target_path)
+    effective_library = (
+        library.strip() if library and library.strip() else target_path.stem
+    )
+    session = get_session()
 
-    effective_batch = batch.strip() if batch and batch.strip() else target_path.stem
+    lib_obj = session.query(Library).filter_by(name=effective_library).first()
+    if not lib_obj:
+        lib_obj = Library(name=effective_library)
+        session.add(lib_obj)
+        session.flush()
 
-    suppl = Chem.SDMolSupplier(str(target_path), removeHs=False, sanitize=False)
-    raw_mols = []
-    for idx, m in enumerate(suppl, start=1):
-        if m is None:
-            console.print(
-                f"[bold red]FATAL: Corrupted molecular record at index {idx} in {target_path}[/bold red]"
-            )
-            sys.exit(1)
-        raw_mols.append(m)
-
-    if not raw_mols:
-        console.print(
-            f"[bold red]FATAL: No valid molecules could be parsed from {target_path}[/bold red]"
-        )
-        sys.exit(1)
-
-    imported = 0
-    skipped = 0
+    existing_lib_sub_ids: set[int] = {s.id for s in lib_obj.substances}
+    imported_new = 0
+    linked_existing = 0
+    already_in_library = 0
     cwd = Path.cwd()
 
     # STRICT STEREOCHEMICAL INVARIANT:
-    # Input stereochemistry (tetrahedral R/S centers and E/Z double-bond geometries such as syn/anti oximes)
-    # is taken strictly from the input structure and MUST NEVER be stripped, re-embedded, or enumerated
-    # during import. Any conformer removal or vacuum UFF re-optimization would corrupt defined E/Z and R/S parities.
+    # Input stereochemistry (tetrahedral R/S centers and E/Z double-bond geometries)
+    # is taken strictly from the input structure and MUST NEVER be stripped or re-embedded.
     for idx, raw_mol in enumerate(raw_mols, start=1):
-        try:
-            if len(raw_mols) == 1 and name:
-                base_title = name.strip()
-            elif raw_mol.HasProp("_Name") and raw_mol.GetProp("_Name").strip():
-                base_title = raw_mol.GetProp("_Name").strip()
-            elif name:
-                base_title = f"{name}_{idx:05d}"
+        mol = Chem.Mol(raw_mol)
+        (
+            parent_inchikey,
+            parent_smiles,
+            _,
+            _state_hash,
+            _isomeric_smiles,
+            _formal_charge,
+        ) = get_microstate_identity(mol)
+
+        mol_title = _resolve_unique_substance_title(
+            session=session,
+            mol=mol,
+            raw_mol=raw_mol,
+            parent_inchikey=parent_inchikey,
+            idx=idx,
+            total_mols=len(raw_mols),
+            name=name,
+            file_stem=target_path.stem,
+        )
+
+        mol.SetProp("_Name", mol_title)
+
+        sub_dir = cwd / "substances" / parent_inchikey
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        clean_res = "LIG"
+        base_sdf = sub_dir / f"{clean_res}_base.sdf"
+        if not base_sdf.exists() or force:
+            with Chem.SDWriter(str(base_sdf)) as w:
+                w.write(mol)
+
+        ex_sub = session.query(Substance).filter_by(inchikey=parent_inchikey).first()
+        if ex_sub:
+            sub_entity = ex_sub
+            if force:
+                sub_entity.name = mol_title
+                sub_entity.smiles = parent_smiles
+                sub_entity.path_sdf = str(base_sdf.resolve())
+                sub_entity.state = "raw"
+            if sub_entity.id not in existing_lib_sub_ids:
+                sub_entity.libraries.append(lib_obj)
+                existing_lib_sub_ids.add(sub_entity.id)
+                linked_existing += 1
             else:
-                base_title = f"{target_path.stem}_{idx:05d}"
-
-            mol = Chem.Mol(raw_mol)
-            (
-                parent_inchikey,
-                parent_smiles,
-                _,
-                state_hash,
-                isomeric_smiles,
-                formal_charge,
-            ) = get_microstate_identity(mol)
-
-            mol_title = base_title
-            # Disambiguate if another distinct substance (different stereoisomer/InChIKey) already uses mol_title
-            name_collision = (
-                session.query(Substance)
-                .filter(
-                    Substance.name == mol_title,
-                    Substance.inchikey != parent_inchikey,
-                )
-                .first()
+                already_in_library += 1
+        else:
+            sub_entity = Substance(
+                inchikey=parent_inchikey,
+                smiles=parent_smiles,
+                name=mol_title,
+                res_name=clean_res,
+                substance_type="ligand",
+                state="raw",
+                path_sdf=str(base_sdf.resolve()),
             )
-            if name_collision:
-                stereo_suffix = _format_stereo_tag(mol, parent_inchikey)
-                mol_title = f"{mol_title}_{stereo_suffix}"
-                if (
-                    session.query(Substance)
-                    .filter(
-                        Substance.name == mol_title,
-                        Substance.inchikey != parent_inchikey,
-                    )
-                    .first()
-                ):
-                    mol_title = f"{base_title}_{parent_inchikey.split('-')[1]}"
+            sub_entity.libraries.append(lib_obj)
+            session.add(sub_entity)
+            session.flush()
+            existing_lib_sub_ids.add(sub_entity.id)
+            imported_new += 1
 
-            mol.SetProp("_Name", mol_title)
-
-            # Canonical physical substance storage: substances/<inchikey>/LIG_base.sdf
-            sub_dir = cwd / "substances" / parent_inchikey
-            sub_dir.mkdir(parents=True, exist_ok=True)
-            clean_res = "LIG"
-            base_sdf = sub_dir / f"{clean_res}_base.sdf"
-            if not base_sdf.exists() or force:
-                with Chem.SDWriter(str(base_sdf)) as w:
-                    w.write(mol)
-
-            ex_sub = (
-                session.query(Substance).filter_by(inchikey=parent_inchikey).first()
-            )
-            if ex_sub:
-                sub_entity = ex_sub
-                if force:
-                    sub_entity.name = mol_title
-                    sub_entity.smiles = parent_smiles
-                    sub_entity.path_sdf = str(base_sdf.resolve())
-                    sub_entity.state = "raw"
-                    if sub_entity.batch_id != "crystal_extract":
-                        sub_entity.batch_id = effective_batch
-            else:
-                sub_entity = Substance(
-                    inchikey=parent_inchikey,
-                    smiles=parent_smiles,
-                    name=mol_title,
-                    res_name=clean_res,
-                    substance_type="ligand",
-                    state="raw",
-                    batch_id=effective_batch,
-                    path_sdf=str(base_sdf.resolve()),
-                )
-                session.add(sub_entity)
-                session.flush()
-
-            if ex_sub and not force:
-                skipped += 1
-                continue
-
-            imported += 1
-            if imported % 500 == 0:
-                session.commit()
-        except (ValueError, RuntimeError, KeyError, OSError) as e:
-            console.print(
-                f"[bold red]FATAL: Substance parsing failed at index {idx}: {e}[/bold red]"
-            )
-            sys.exit(1)
+        if (imported_new + linked_existing) % 500 == 0 and (
+            imported_new + linked_existing
+        ) > 0:
+            session.commit()
 
     session.commit()
     session.close()
     console.print(
-        f"[bold green]✓ Imported {imported} unique stereospecific substance(s) into batch '{effective_batch}'[/bold green] "
-        f"[dim]({skipped} duplicates skipped)[/dim]"
+        f"[bold green]✓ Library '{effective_library}': {imported_new} new substance(s) imported, "
+        f"{linked_existing} existing substance(s) linked[/bold green] "
+        f"[dim]({already_in_library} already in library)[/dim]"
     )
 
 

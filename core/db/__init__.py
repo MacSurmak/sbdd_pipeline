@@ -4,10 +4,10 @@ PACKAGE: core.db
 =========================================================================================
 ARCHITECTURAL ROLE & SINGLE SOURCE OF TRUTH (3NF):
   The `core.db` package is the sole persistence authority for the SBDD platform.
-  Every biological target, 3D protein conformation, chemical substance, protonation
-  microstate, 3D binding pose, solvated thermodynamic system, MD trajectory, clustering
-  run, and docking campaign is represented in Third Normal Form (3NF) with surrogate
-  integer primary keys and strict foreign-key cascades.
+  Every biological target, 3D protein conformation, chemical substance, ligand library,
+  protonation microstate, 3D binding pose, solvated thermodynamic system, MD trajectory,
+  clustering run, and docking campaign is represented in Third Normal Form (3NF) with
+  surrogate integer primary keys and strict foreign-key cascades.
 
 MODULARITY:
   - `models.py`: Declarative SQLAlchemy ORM entities and ORM-level scratch-path barriers.
@@ -22,8 +22,10 @@ from core.db.models import (
     ClusteringRun,
     DockedPose,
     DockingRun,
+    DockingRunPose,
     EpikRun,
     EpikRunState,
+    Library,
     MmpbsaRun,
     Pose,
     ReceptorFrame,
@@ -33,6 +35,7 @@ from core.db.models import (
     Target,
     Trajectory,
     TrajectoryCluster,
+    library_substances,
     system_cofactors,
 )
 from core.db.repositories import (
@@ -48,8 +51,10 @@ __all__ = (
     "ClusteringRun",
     "DockedPose",
     "DockingRun",
+    "DockingRunPose",
     "EpikRun",
     "EpikRunState",
+    "Library",
     "MmpbsaRun",
     "Pose",
     "ReceptorFrame",
@@ -61,6 +66,7 @@ __all__ = (
     "TrajectoryCluster",
     "get_session",
     "init_db",
+    "library_substances",
     "query_ready_structural_frames",
     "query_trajectories",
     "resolve_frame_structural_poses",

@@ -1,6 +1,13 @@
 """
 File: cli/main.py
 Description: Main CLI entrypoint for `sbdd` orchestrator tool.
+
+ARCHITECTURAL LAWS:
+  1. ZERO CLI ALIASES: Every command and flag MUST have strictly ONE canonical word/name.
+     Never add flag/command aliases or attempt to guess user intent.
+  2. DOCKING ENGINE POLICY: Uni-Dock is the sole primary docking engine of the platform.
+     Glide, GNINA, and Prime MM-GBSA are legacy/optional tools and must never drive
+     pipeline architecture or cache keys.
 """
 
 import argparse
@@ -47,7 +54,6 @@ def main() -> None:
     # 0.1 add structure / receptor
     p_add_rec = add_subs.add_parser(
         "structure",
-        aliases=["receptor", "complex"],
         help="Import macromolecular structure(s) into a Target",
     )
     p_add_rec.add_argument(
@@ -93,8 +99,8 @@ def main() -> None:
         "--name", help="Identifier for ligand (optional for multi-molecule SDF)"
     )
     p_add_lig.add_argument(
-        "--batch",
-        help="Provenance batch / library name (default: stem of input SDF file)",
+        "--library",
+        help="Library name tag for Many-to-Many association (default: stem of input SDF file)",
     )
     p_add_lig.add_argument(
         "--force", action="store_true", help="Overwrite if name exists"
@@ -146,13 +152,13 @@ def main() -> None:
         "--ref-pdb",
         help="Explicit path to dry reference .pdb (optional, if already cleaned)",
     )
-    # 0.4 tree
+    # 0.4 tree (strictly single canonical command name, zero aliases)
     p_tree = subparsers.add_parser(
-        "tree", aliases=["ls"], help="Show database lineage tree"
+        "tree", help="Show database lineage tree"
     )
     p_tree.add_argument(
-        "--batch",
-        help="Expand detailed tree for a specific substance batch / library",
+        "--library",
+        help="Expand detailed tree for a specific ligand library",
     )
     p_tree.add_argument(
         "--substance",
@@ -211,7 +217,6 @@ def main() -> None:
     # 2. prep / prepare
     p_prep = subparsers.add_parser(
         "prep",
-        aliases=["prepare"],
         help="Prepare raw receptor frames and in-situ poses into ready systems",
     )
     p_prep.add_argument(
@@ -224,32 +229,32 @@ def main() -> None:
     )
     add_common_wf_args(p_prep)
 
-    # 3. dock / screen
+    # 3. dock (strictly single canonical command name and flags, zero aliases)
     p_dock = subparsers.add_parser(
         "dock",
-        aliases=["screen"],
-        help="Run virtual screening / cross-docking of library ligands into ReceptorFrames",
+        help="Run virtual screening / cross-docking of library ligands into ReceptorFrames (primary engine: Uni-Dock)",
     )
     p_dock.add_argument(
         "--target", help="Parent target name to dock into its ready frames"
     )
     p_dock.add_argument(
         "--frames",
-        "--receptors",
-        dest="frames",
         help="Comma-separated list of specific ready ReceptorFrame names",
     )
     p_dock.add_argument(
-        "--batch",
-        "--batches",
-        dest="batches",
-        help="Comma-separated list of specific provenance batch names to dock (e.g. chembl_actives)",
+        "--library",
+        help="Comma-separated list of Library names to dock (e.g. chembl_actives)",
     )
     p_dock.add_argument(
         "--ligands",
         help="Comma-separated list of ligand names from DB (default: all ready ligands in selected scope)",
     )
     p_dock.add_argument("--name", help="Name for the output DockingRun in DB")
+    p_dock.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass SQLite param_hash docking cache and recompute all selected pairs",
+    )
     add_common_wf_args(p_dock)
 
     # 3.05 redock
@@ -262,8 +267,6 @@ def main() -> None:
     )
     p_redock.add_argument(
         "--frames",
-        "--receptors",
-        dest="frames",
         help="Comma-separated list of specific ready ReceptorFrame names",
     )
     p_redock.add_argument("--name", help="Name for the output DockingRun in DB")
@@ -289,7 +292,6 @@ def main() -> None:
     # 4. mmgbsa / mm-gbsa
     p_rescore = subparsers.add_parser(
         "mmgbsa",
-        aliases=["mm-gbsa", "rescore"],
         help="Run standalone Prime MM-GBSA free energy evaluation on docked poses",
     )
     p_rescore.add_argument(
@@ -332,7 +334,6 @@ def main() -> None:
     # 6. md / dynamics
     p_dyn = subparsers.add_parser(
         "dynamics",
-        aliases=["md", "md-run"],
         help="Execute chunked MD simulations for ready System(s) using protocol.txt playlist",
     )
     p_dyn.add_argument(
@@ -542,7 +543,6 @@ def main() -> None:
     # 10. watch / progress
     p_watch = subparsers.add_parser(
         "watch",
-        aliases=["progress", "top"],
         help="Monitor real-time task progress via cluster UDP telemetry",
     )
     p_watch.add_argument(
@@ -561,7 +561,7 @@ def main() -> None:
     subcmd = args.subcommand
 
     if subcmd == "add":
-        if args.add_type in ("structure", "receptor", "complex"):
+        if args.add_type == "structure":
             add_receptor(
                 paths=args.path if isinstance(args.path, list) else [args.path],
                 target=args.target,
@@ -577,7 +577,7 @@ def main() -> None:
             add_ligand(
                 path=args.path,
                 name=args.name,
-                batch=args.batch,
+                library=args.library,
                 force=args.force,
             )
         elif args.add_type == "traj":
@@ -592,8 +592,8 @@ def main() -> None:
                 clean_xtc=args.clean_xtc,
                 ref_pdb=args.ref_pdb,
             )
-    elif subcmd in ("tree", "ls"):
-        print_tree(batch=args.batch, substance=args.substance)
+    elif subcmd == "tree":
+        print_tree(library=args.library, substance=args.substance)
     elif subcmd == "rm":
         if args.library:
             remove_library_substances()
@@ -620,7 +620,7 @@ def main() -> None:
         run_status()
     elif subcmd == "clean":
         run_clean()
-    elif subcmd in ("prep", "prepare"):
+    elif subcmd == "prep":
         run_prep(
             target=args.target,
             frames=(
@@ -632,7 +632,7 @@ def main() -> None:
             local=args.local,
             resume=not args.no_resume,
         )
-    elif subcmd in ("dock", "screen"):
+    elif subcmd == "dock":
         run_dock(
             target=args.target,
             frame_names=(
@@ -640,9 +640,9 @@ def main() -> None:
                 if args.frames
                 else None
             ),
-            batch_names=(
-                [b.strip() for b in args.batches.split(",") if b.strip()]
-                if args.batches
+            library_names=(
+                [lib.strip() for lib in args.library.split(",") if lib.strip()]
+                if args.library
                 else None
             ),
             ligand_names=(
@@ -651,6 +651,7 @@ def main() -> None:
                 else None
             ),
             name=args.name,
+            force=args.force,
             urgent=args.urgent,
             local=args.local,
             resume=not args.no_resume,
@@ -668,7 +669,7 @@ def main() -> None:
             local=args.local,
             resume=not args.no_resume,
         )
-    elif subcmd in ("mmgbsa", "mm-gbsa", "rescore"):
+    elif subcmd == "mmgbsa":
         run_rescore(
             run_name=args.run,
             urgent=args.urgent,
@@ -695,7 +696,7 @@ def main() -> None:
             local=args.local,
             resume=not args.no_resume,
         )
-    elif subcmd in ("dynamics", "md", "md-run"):
+    elif subcmd == "dynamics":
         run_dynamics(
             systems=(
                 [s.strip() for s in args.systems.split(",") if s.strip()]
@@ -810,7 +811,7 @@ def main() -> None:
             local=args.local,
             resume=not args.no_resume,
         )
-    elif subcmd in ("watch", "progress", "top"):
+    elif subcmd == "watch":
         run_monitor(port=args.port)
 
 

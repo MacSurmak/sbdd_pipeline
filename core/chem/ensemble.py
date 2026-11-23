@@ -12,12 +12,10 @@ ARCHITECTURAL ROLE:
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
 import numpy as np
 from rdkit import Chem
 from core.chem.formats.sdf import extract_mol_title, parse_mol_float_property
 
-MAX_ENSEMBLE_MODES_PER_ENGINE: Final[int] = 16
 
 
 @dataclass(frozen=True)
@@ -205,7 +203,7 @@ def index_engine_poses_from_sdf(
     Streams an engine's pose SDF file, aligns heavy-atom coordinates to a canonical
     per-substance reference graph, ranks modes via `rank_poses_by_percentile` while
     strictly preserving each pose's physical 1-based SDF index `mode_rank`, and
-    retains up to MAX_ENSEMBLE_MODES_PER_ENGINE poses per substance.
+    retains all configured modes per substance without artificial truncation.
     """
     raw_by_title: dict[str, list[PoseRecord]] = {}
     if not sdf_path.exists() or sdf_path.stat().st_size == 0:
@@ -292,7 +290,7 @@ def index_engine_poses_from_sdf(
     trimmed: dict[str, list[PoseRecord]] = {}
     for title, p_list in raw_by_title.items():
         ranked = rank_poses_by_docking_energy(p_list)
-        trimmed[title] = ranked[:MAX_ENSEMBLE_MODES_PER_ENGINE]
+        trimmed[title] = ranked
 
     return trimmed
 

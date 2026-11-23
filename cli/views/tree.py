@@ -24,7 +24,9 @@ from core.db import (
     ClusteringRun,
     DockedPose,
     DockingRun,
+    DockingRunPose,
     EpikRunState,
+    Library,
     MmpbsaRun,
     Pose,
     ReceptorFrame,
@@ -34,6 +36,7 @@ from core.db import (
     Target,
     Trajectory,
     get_session,
+    library_substances,
 )
 
 console: Final[Console] = Console()
@@ -104,7 +107,7 @@ def _render_detailed_substance_node(
 
 
 def print_tree(
-    batch: str | None,
+    library: str | None,
     substance: str | None,
 ) -> None:
     """Renders the hierarchical 3NF project tree or targeted substance lineage."""
@@ -127,45 +130,50 @@ def print_tree(
         sub_root = Tree(
             f"[bold blue]Substance Lineage Inspection: {escape(sub_obj.name)}[/bold blue] [dim]({sub_obj.inchikey})[/dim]"
         )
-        batch_prov = sub_obj.batch_id if sub_obj.batch_id else "none"
-        sub_root.add(
-            f"Batch Provenance: [bold cyan]{escape(batch_prov)}[/bold cyan]"
-        )
+        lib_names = sorted(lib.name for lib in sub_obj.libraries)
+        lib_prov = ", ".join(lib_names) if lib_names else "none"
+        sub_root.add(f"Libraries: [bold cyan]{escape(lib_prov)}[/bold cyan]")
         _render_detailed_substance_node(sub_root, sub_obj, session)
 
         d_poses = (
             session.query(DockedPose)
             .filter_by(substance_id=sub_obj.id)
-            .order_by(DockedPose.docking_run_id, DockedPose.mode_index)
+            .order_by(
+                DockedPose.receptor_frame_id,
+                DockedPose.engine,
+                DockedPose.param_hash,
+                DockedPose.mode_index,
+            )
             .all()
         )
         if d_poses:
             dock_branch = sub_root.add(
-                "[bold magenta]Analytical Docking Evaluations[/bold magenta]"
+                "[bold magenta]Cached Docking Evaluations (3NF)[/bold magenta]"
             )
-            by_run: dict[tuple[str, str], list[DockedPose]] = {}
+            by_cache_key: dict[tuple[str, str], list[DockedPose]] = {}
             for dp in d_poses:
-                r_key = (dp.docking_run.name, dp.receptor_frame.name)
-                if r_key not in by_run:
-                    by_run[r_key] = []
-                by_run[r_key].append(dp)
-            for (r_name, f_name), modes in by_run.items():
+                c_key = (dp.receptor_frame.name, dp.param_hash[:12])
+                if c_key not in by_cache_key:
+                    by_cache_key[c_key] = []
+                by_cache_key[c_key].append(dp)
+            for (f_name, p_short), modes in by_cache_key.items():
+                u_modes = [m for m in modes if m.engine == "unidock"]
                 g_modes = [m for m in modes if m.engine == "glide"]
-                u_modes = [m for m in modes if m.engine in ("unidock", "gnina")]
-                g_best = (
-                    f"GScore: {g_modes[0].glide_score:.2f}"
-                    if g_modes and g_modes[0].glide_score is not None
-                    else ""
-                )
                 u_best = (
                     f"Vina: {u_modes[0].vina_affinity:.2f}"
                     if u_modes and u_modes[0].vina_affinity is not None
                     else ""
                 )
-                stats_str = ", ".join(s for s in (g_best, u_best) if s)
+                g_best = (
+                    f"GScore: {g_modes[0].glide_score:.2f}"
+                    if g_modes and g_modes[0].glide_score is not None
+                    else ""
+                )
+                stats_str = ", ".join(s for s in (u_best, g_best) if s)
                 stats_label = f" [dim]({stats_str})[/dim]" if stats_str else ""
                 dock_branch.add(
-                    f"Run [cyan]{r_name}[/cyan] on Frame [cyan]{f_name}[/cyan]: {len(modes)} mode(s) (Glide: {len(g_modes)}, UniDock: {len(u_modes)}){stats_label}"
+                    f"Frame [cyan]{f_name}[/cyan] [dim][hash={p_short}][/dim]: "
+                    f"{len(modes)} mode(s) (UniDock: {len(u_modes)}, Glide: {len(g_modes)}){stats_label}"
                 )
 
         session.close()
@@ -316,22 +324,24 @@ def print_tree(
             "[bold magenta]Analytical Docking Runs (3NF)[/bold magenta]"
         )
         for dr in dock_runs:
-            total_poses = len(dr.docked_poses)
+            dr_poses = dr.docked_poses
+            total_poses = len(dr_poses)
             frames_set = sorted(
-                list({dp.receptor_frame.name for dp in dr.docked_poses})
+                list({dp.receptor_frame.name for dp in dr_poses})
             )
-            subs_set = sorted(list({dp.substance.name for dp in dr.docked_poses}))
+            subs_set = sorted(list({dp.substance.name for dp in dr_poses}))
             dr_node = d_branch.add(
                 f"[bold cyan]{dr.name}[/bold cyan] [dim](mode={dr.mode}, {len(frames_set)} frame(s) x {len(subs_set)} substance(s), {total_poses} total modes)[/dim]"
             )
             for f_name in frames_set:
                 f_poses = [
-                    dp for dp in dr.docked_poses if dp.receptor_frame.name == f_name
+                    dp for dp in dr_poses if dp.receptor_frame.name == f_name
                 ]
+                u_count = sum(1 for dp in f_poses if dp.engine == "unidock")
                 g_count = sum(1 for dp in f_poses if dp.engine == "glide")
-                u_count = sum(1 for dp in f_poses if dp.engine in ("unidock", "gnina"))
                 dr_node.add(
-                    f"Frame [cyan]{f_name}[/cyan]: {len({dp.substance_id for dp in f_poses})} substance(s) [dim](Glide: {g_count} modes, UniDock: {u_count} modes)[/dim]"
+                    f"Frame [cyan]{f_name}[/cyan]: {len({dp.substance_id for dp in f_poses})} substance(s) "
+                    f"[dim](UniDock: {u_count} modes, Glide: {g_count} modes)[/dim]"
                 )
 
     sub_branch = root_tree.add(
@@ -341,12 +351,9 @@ def print_tree(
     structural_substances = (
         session.query(Substance)
         .filter(
-            (Substance.batch_id == "crystal_extract")
-            | (
-                Substance.id.in_(
-                    session.query(SubstanceState.substance_id).join(
-                        Pose, Pose.substance_state_id == SubstanceState.id
-                    )
+            Substance.id.in_(
+                session.query(SubstanceState.substance_id).join(
+                    Pose, Pose.substance_state_id == SubstanceState.id
                 )
             )
         )
@@ -360,35 +367,34 @@ def print_tree(
         for sub in structural_substances:
             _render_detailed_substance_node(struct_branch, sub, session)
 
-    batch_filter = batch.strip() if batch else None
+    lib_filter = library.strip() if library else None
 
-    stats_query = (
+    lib_stats_query = (
         session.query(
-            Substance.batch_id,
+            Library.id,
+            Library.name,
             func.count(Substance.id).label("total"),
             func.sum(case((Substance.state == "ready", 1), else_=0)).label("ready_cnt"),
             func.sum(case((Substance.state == "raw", 1), else_=0)).label("raw_cnt"),
         )
-        .filter(
-            (Substance.batch_id != "crystal_extract") | (Substance.batch_id.is_(None))
-        )
-        .group_by(Substance.batch_id)
+        .outerjoin(library_substances, Library.id == library_substances.c.library_id)
+        .outerjoin(Substance, Substance.id == library_substances.c.substance_id)
+        .group_by(Library.id, Library.name)
     )
-    if batch_filter:
-        stats_query = stats_query.filter(Substance.batch_id == batch_filter)
+    if lib_filter:
+        lib_stats_query = lib_stats_query.filter(Library.name == lib_filter)
 
-    batch_stats = stats_query.order_by(Substance.batch_id).all()
+    lib_stats = lib_stats_query.order_by(Library.name).all()
 
-    if batch_stats:
+    if lib_stats:
         pool_branch = sub_branch.add(
-            f"[bold cyan]Screening Library Pools[/bold cyan] [dim]({len(batch_stats)} batch(es))[/dim]"
+            f"[bold cyan]Screening Libraries (M2M)[/bold cyan] [dim]({len(lib_stats)} library(ies))[/dim]"
         )
 
-        for b_name, total_subs, ready_subs, raw_subs in batch_stats:
+        for lib_id, lib_name, total_subs, ready_subs, raw_subs in lib_stats:
             total_cnt = int(total_subs) if total_subs is not None else 0
             ready_cnt = int(ready_subs) if ready_subs is not None else 0
             raw_cnt = int(raw_subs) if raw_subs is not None else 0
-            b_tag = b_name if b_name else "unspecified_batch"
             all_ready = ready_cnt == total_cnt and total_cnt > 0
             b_style = "green" if all_ready else "yellow"
             b_status_str = (
@@ -401,17 +407,22 @@ def print_tree(
                     func.count(func.distinct(DockedPose.substance_id)),
                     func.count(DockedPose.id),
                 )
-                .join(DockedPose, DockedPose.docking_run_id == DockingRun.id)
-                .join(Substance, DockedPose.substance_id == Substance.id)
-                .filter(Substance.batch_id == b_name)
+                .join(DockingRunPose, DockingRunPose.docking_run_id == DockingRun.id)
+                .join(DockedPose, DockedPose.id == DockingRunPose.docked_pose_id)
+                .join(
+                    library_substances,
+                    library_substances.c.substance_id == DockedPose.substance_id,
+                )
+                .filter(library_substances.c.library_id == lib_id)
                 .group_by(DockingRun.name)
                 .all()
             )
 
-            should_expand = bool(batch_filter) or (total_cnt <= 5)
+            should_expand = bool(lib_filter) or (total_cnt <= 5)
 
-            batch_node = pool_branch.add(
-                f"[bold cyan]Batch: {escape(b_tag)}[/bold cyan] {b_status_str} [dim]({total_cnt} substance(s): {ready_cnt} ready, {raw_cnt} raw)[/dim]"
+            lib_node = pool_branch.add(
+                f"[bold cyan]Library: {escape(lib_name)}[/bold cyan] {b_status_str} "
+                f"[dim]({total_cnt} substance(s): {ready_cnt} ready, {raw_cnt} raw)[/dim]"
             )
 
             if docking_summary:
@@ -419,22 +430,27 @@ def print_tree(
                     f"'{run_n}' ({s_cnt}/{total_cnt} subs, {m_cnt} modes)"
                     for run_n, s_cnt, m_cnt in docking_summary
                 )
-                batch_node.add(f"[magenta]Docking Evaluation:[/magenta] {d_info}")
+                lib_node.add(f"[magenta]Docking Evaluation:[/magenta] {d_info}")
             else:
-                batch_node.add("[dim]Docking Evaluation: not evaluated[/dim]")
+                lib_node.add("[dim]Docking Evaluation: not evaluated[/dim]")
 
             if should_expand:
-                subs_in_batch = (
+                subs_in_lib = (
                     session.query(Substance)
-                    .filter_by(batch_id=b_name)
+                    .join(
+                        library_substances,
+                        library_substances.c.substance_id == Substance.id,
+                    )
+                    .filter(library_substances.c.library_id == lib_id)
                     .order_by(Substance.name)
                     .all()
                 )
-                for sub in subs_in_batch:
-                    _render_detailed_substance_node(batch_node, sub, session)
+                for sub in subs_in_lib:
+                    _render_detailed_substance_node(lib_node, sub, session)
             else:
-                batch_node.add(
-                    f"[dim]Run 'sbdd tree --batch {escape(b_tag)}' to inspect all {total_cnt} substances or 'sbdd tree --substance <name>' for a specific molecule.[/dim]"
+                lib_node.add(
+                    f"[dim]Run 'sbdd tree --library {escape(lib_name)}' to inspect all {total_cnt} substances "
+                    f"or 'sbdd tree --substance <name>' for a specific molecule.[/dim]"
                 )
 
     session.close()

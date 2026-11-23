@@ -8,7 +8,7 @@ ARCHITECTURAL ROLE & DRY CONSOLIDATION:
   (formerly spread across `bin/batch_dock_ligands.py`, `bin/split_sdf.py`,
   `bin/merge_csv.py`, and `bin/wrap_utils.py`) into a single deterministic worker:
     1. `batch_plan`: Partitions prepared substances from `dock_plan.json` into balanced
-       `.sdf` (Uni-Dock) and `.maegz` (Glide) chunks.
+       `.sdf` (Uni-Dock) and `.maegz` (legacy Glide) chunks for `self`, `delta`, or `matrix` modes.
     2. `split_sdf`: Streams and splits an arbitrary `.sdf` library into chunks of size N.
     3. `merge_csv`: Merges multiple CSV score tables with header verification.
     4. `merge_sdf`: Merges multiple SDF pose files into a single V2000 SDF deliverable.
@@ -21,9 +21,10 @@ import json
 from pathlib import Path
 import shutil
 import sys
-from rdkit import Chem, RDLogger
+from rdkit import Chem
 
-RDLogger.DisableLog("rdApp.*")
+type LigItem = dict[str, str | int | bool]
+type ChunkRecord = dict[str, str | int | list[str]]
 
 
 def merge_sdf_files(sdf_paths: list[Path], out_sdf: Path) -> None:
@@ -54,6 +55,115 @@ def merge_maegz_files(mae_paths: list[Path], out_maegz: Path) -> None:
                 shutil.copyfileobj(in_f, out_gz)
 
 
+def _item_title(item: LigItem) -> str:
+    return str(item["ligand_title"] if "ligand_title" in item else item["name"])
+
+
+def _append_balanced_chunks(
+    ligs: list[LigItem],
+    rec_name: str,
+    glide_batch_size: int,
+    unidock_batch_size: int,
+    glide_chunks: list[ChunkRecord],
+    unidock_chunks: list[ChunkRecord],
+) -> None:
+    """Appends balanced Uni-Dock SDF and legacy Glide MAEGZ chunks for one receptor scope."""
+    if glide_batch_size > 0:
+        num_g = max(1, (len(ligs) + glide_batch_size - 1) // glide_batch_size)
+        for batch in [ligs[i::num_g] for i in range(num_g)]:
+            c_idx = len(glide_chunks)
+            out_mae = Path(f"glide_chunk_{c_idx:03d}.maegz")
+            merge_maegz_files([Path(str(x["path_mae"])).resolve() for x in batch], out_mae)
+            glide_chunks.append(
+                {
+                    "chunk_idx": c_idx,
+                    "receptor": rec_name,
+                    "file": out_mae.name,
+                    "substances": [_item_title(x) for x in batch],
+                }
+            )
+
+    if unidock_batch_size > 0:
+        num_u = max(1, (len(ligs) + unidock_batch_size - 1) // unidock_batch_size)
+        for batch in [ligs[i::num_u] for i in range(num_u)]:
+            c_idx = len(unidock_chunks)
+            out_sdf = Path(f"unidock_chunk_{c_idx:03d}.sdf")
+            merge_sdf_files([Path(str(x["path_sdf"])).resolve() for x in batch], out_sdf)
+            unidock_chunks.append(
+                {
+                    "chunk_idx": c_idx,
+                    "receptor": rec_name,
+                    "file": out_sdf.name,
+                    "substances": [_item_title(x) for x in batch],
+                }
+            )
+
+
+def _batch_self_mode(
+    ligands: list[LigItem],
+    glide_batch_size: int,
+    unidock_batch_size: int,
+) -> tuple[list[ChunkRecord], list[ChunkRecord]]:
+    glide_chunks: list[ChunkRecord] = []
+    unidock_chunks: list[ChunkRecord] = []
+    for idx, lig in enumerate(ligands):
+        rec_name = str(lig["receptor"]) if "receptor" in lig else ""
+        sub_title = _item_title(lig)
+        if glide_batch_size > 0:
+            out_mae = Path(f"glide_chunk_{idx:03d}.maegz")
+            merge_maegz_files([Path(str(lig["path_mae"])).resolve()], out_mae)
+            glide_chunks.append(
+                {
+                    "chunk_idx": idx,
+                    "receptor": rec_name,
+                    "file": out_mae.name,
+                    "substances": [sub_title],
+                }
+            )
+        if unidock_batch_size > 0:
+            out_sdf = Path(f"unidock_chunk_{idx:03d}.sdf")
+            merge_sdf_files([Path(str(lig["path_sdf"])).resolve()], out_sdf)
+            unidock_chunks.append(
+                {
+                    "chunk_idx": idx,
+                    "receptor": rec_name,
+                    "file": out_sdf.name,
+                    "substances": [sub_title],
+                }
+            )
+    return glide_chunks, unidock_chunks
+
+
+def _batch_delta_mode(
+    ligands: list[LigItem],
+    glide_batch_size: int,
+    unidock_batch_size: int,
+) -> tuple[list[ChunkRecord], list[ChunkRecord]]:
+    by_receptor: dict[str, list[LigItem]] = {}
+    for lig in ligands:
+        rec_name = str(lig["receptor"]) if "receptor" in lig else ""
+        if not rec_name:
+            raise ValueError(
+                "FATAL: mode='delta' requires explicit 'receptor' on every ligand entry!"
+            )
+        if rec_name not in by_receptor:
+            by_receptor[rec_name] = []
+        by_receptor[rec_name].append(lig)
+
+    glide_chunks: list[ChunkRecord] = []
+    unidock_chunks: list[ChunkRecord] = []
+    for rec_name in sorted(by_receptor.keys()):
+        _append_balanced_chunks(
+            by_receptor[rec_name],
+            rec_name,
+            glide_batch_size,
+            unidock_batch_size,
+            glide_chunks,
+            unidock_chunks,
+        )
+    return glide_chunks, unidock_chunks
+
+
 def cmd_batch_plan(args: argparse.Namespace) -> None:
     if args.glide_batch_size <= 0 and args.unidock_batch_size <= 0:
         print(
@@ -76,87 +186,18 @@ def cmd_batch_plan(args: argparse.Namespace) -> None:
     if not isinstance(ligands, list) or not ligands:
         raise ValueError("FATAL: No ligands specified in dock_plan.json!")
 
-    glide_chunks = []
-    unidock_chunks = []
-
+    g_size = int(args.glide_batch_size)
+    u_size = int(args.unidock_batch_size)
     if mode == "self":
-        for idx, lig in enumerate(ligands):
-            rec_name = str(lig["receptor"]) if "receptor" in lig else ""
-            sub_title = str(
-                lig["ligand_title"] if "ligand_title" in lig else lig["name"]
-            )
-            if args.glide_batch_size > 0:
-                mae_in = Path(lig["path_mae"]).resolve()
-                out_mae = Path(f"glide_chunk_{idx:03d}.maegz")
-                merge_maegz_files([mae_in], out_mae)
-                glide_chunks.append(
-                    {
-                        "chunk_idx": idx,
-                        "receptor": rec_name,
-                        "file": out_mae.name,
-                        "substances": [sub_title],
-                    }
-                )
-            if args.unidock_batch_size > 0:
-                sdf_in = Path(lig["path_sdf"]).resolve()
-                out_sdf = Path(f"unidock_chunk_{idx:03d}.sdf")
-                merge_sdf_files([sdf_in], out_sdf)
-                unidock_chunks.append(
-                    {
-                        "chunk_idx": idx,
-                        "receptor": rec_name,
-                        "file": out_sdf.name,
-                        "substances": [sub_title],
-                    }
-                )
+        glide_chunks, unidock_chunks = _batch_self_mode(ligands, g_size, u_size)
+    elif mode == "delta":
+        glide_chunks, unidock_chunks = _batch_delta_mode(ligands, g_size, u_size)
     else:
-        if args.glide_batch_size > 0:
-            g_size = int(args.glide_batch_size)
-            num_g_chunks = max(1, (len(ligands) + g_size - 1) // g_size)
-            g_batches = [ligands[i::num_g_chunks] for i in range(num_g_chunks)]
-            for idx, batch in enumerate(g_batches):
-                mae_list = [Path(item["path_mae"]).resolve() for item in batch]
-                out_mae = Path(f"glide_chunk_{idx:03d}.maegz")
-                merge_maegz_files(mae_list, out_mae)
-                glide_chunks.append(
-                    {
-                        "chunk_idx": idx,
-                        "receptor": "",
-                        "file": out_mae.name,
-                        "substances": [
-                            str(
-                                item["ligand_title"]
-                                if "ligand_title" in item
-                                else item["name"]
-                            )
-                            for item in batch
-                        ],
-                    }
-                )
-
-        if args.unidock_batch_size > 0:
-            u_size = int(args.unidock_batch_size)
-            num_u_chunks = max(1, (len(ligands) + u_size - 1) // u_size)
-            u_batches = [ligands[i::num_u_chunks] for i in range(num_u_chunks)]
-            for idx, batch in enumerate(u_batches):
-                sdf_list = [Path(item["path_sdf"]).resolve() for item in batch]
-                out_sdf = Path(f"unidock_chunk_{idx:03d}.sdf")
-                merge_sdf_files(sdf_list, out_sdf)
-                unidock_chunks.append(
-                    {
-                        "chunk_idx": idx,
-                        "receptor": "",
-                        "file": out_sdf.name,
-                        "substances": [
-                            str(
-                                item["ligand_title"]
-                                if "ligand_title" in item
-                                else item["name"]
-                            )
-                            for item in batch
-                        ],
-                    }
-                )
+        glide_chunks = []
+        unidock_chunks = []
+        _append_balanced_chunks(
+            ligands, "", g_size, u_size, glide_chunks, unidock_chunks
+        )
 
     manifest = {"glide_chunks": glide_chunks, "unidock_chunks": unidock_chunks}
     Path(args.out_manifest).write_text(json.dumps(manifest, indent=2), encoding="utf-8")

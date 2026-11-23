@@ -10,10 +10,11 @@ WHY THIS MODULE IS SEPARATED FROM `models.py`:
   Keeping DDL evolution and historical data backfills in a dedicated module prevents
   declarative ORM definitions from being cluttered with raw SQL `PRAGMA` and `ALTER TABLE`
   statements while ensuring existing project databases upgrade seamlessly without
-  invalidating cached quantum chemistry (ORCA RESP) topologies.
+  invalidating cached quantum chemistry (ORCA RESP) topologies or docking poses.
 =========================================================================================
 """
 
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 from typing import Final
@@ -25,13 +26,16 @@ from core.db.models import (
     ClusteringRun,
     DockedPose,
     DockingRun,
+    DockingRunPose,
     EpikRun,
     EpikRunState,
+    Library,
     MmpbsaRun,
     TrajectoryCluster,
+    library_substances,
 )
 
-SCHEMA_VERSION: Final[int] = 6
+SCHEMA_VERSION: Final[int] = 7
 
 
 def _backfill_substance_state_metadata(conn: Connection) -> None:
@@ -80,6 +84,124 @@ def _backfill_substance_state_metadata(conn: Connection) -> None:
         )
 
 
+def _migrate_batch_id_to_libraries(conn: Connection) -> None:
+    """
+    Migrates legacy scalar `substances.batch_id` values (excluding the legacy
+    'crystal_extract' sentinel) into 3NF `libraries` and `library_substances`,
+    then drops `substances.batch_id`.
+    """
+    cursor_sub = conn.exec_driver_sql("PRAGMA table_info(substances)")
+    existing_sub_cols = {row[1] for row in cursor_sub.fetchall()}
+    if "batch_id" not in existing_sub_cols:
+        return
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+    legacy_rows = conn.exec_driver_sql(
+        "SELECT id, batch_id FROM substances "
+        "WHERE batch_id IS NOT NULL AND TRIM(batch_id) != '' "
+        "AND TRIM(batch_id) != 'crystal_extract'"
+    ).fetchall()
+
+    lib_id_cache: dict[str, int] = {}
+    for sub_id, raw_batch in legacy_rows:
+        lib_name = str(raw_batch).strip()
+        if lib_name not in lib_id_cache:
+            ex_row = conn.exec_driver_sql(
+                "SELECT id FROM libraries WHERE name = ?", (lib_name,)
+            ).fetchone()
+            if ex_row is not None:
+                lib_id_cache[lib_name] = int(ex_row[0])
+            else:
+                conn.exec_driver_sql(
+                    "INSERT INTO libraries (name, created_at) VALUES (?, ?)",
+                    (lib_name, now_iso),
+                )
+                new_row = conn.exec_driver_sql(
+                    "SELECT id FROM libraries WHERE name = ?", (lib_name,)
+                ).fetchone()
+                if new_row is None:
+                    raise RuntimeError(
+                        f"FATAL: Failed to create Library '{lib_name}' during migration!"
+                    )
+                lib_id_cache[lib_name] = int(new_row[0])
+        conn.exec_driver_sql(
+            "INSERT OR IGNORE INTO library_substances (library_id, substance_id) VALUES (?, ?)",
+            (lib_id_cache[lib_name], int(sub_id)),
+        )
+
+    conn.exec_driver_sql("ALTER TABLE substances DROP COLUMN batch_id")
+
+
+def _rebuild_docked_poses_table(
+    engine: Engine, old_dp_col_names: set[str]
+) -> None:
+    """
+    Rebuilds `docked_poses` into the 3NF `param_hash`-keyed cache schema and migrates
+    any legacy `docking_run_id` links into `docking_run_poses`.
+    """
+    has_legacy_run_id = "docking_run_id" in old_dp_col_names
+    has_param_hash = "param_hash" in old_dp_col_names
+    target_cols = [c.name for c in DockedPose.__table__.columns]
+    common_cols = [c for c in target_cols if c in old_dp_col_names]
+
+    with engine.connect().execution_options(
+        isolation_level="AUTOCOMMIT"
+    ) as raw_conn:
+        raw_conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        raw_conn.exec_driver_sql("PRAGMA legacy_alter_table=ON")
+        in_tx = False
+        try:
+            raw_conn.exec_driver_sql("BEGIN IMMEDIATE")
+            in_tx = True
+            raw_conn.exec_driver_sql(
+                "ALTER TABLE docked_poses RENAME TO _docked_poses_legacy"
+            )
+            Base.metadata.tables["docked_poses"].create(bind=raw_conn)
+
+            if common_cols:
+                insert_cols = list(common_cols)
+                select_exprs = list(common_cols)
+                if not has_param_hash:
+                    insert_cols.append("param_hash")
+                    if has_legacy_run_id:
+                        select_exprs.append(
+                            "'legacy_run_' || CAST(docking_run_id AS TEXT)"
+                        )
+                    else:
+                        select_exprs.append("'legacy_unhashed'")
+                raw_conn.exec_driver_sql(
+                    f"INSERT INTO docked_poses ({', '.join(insert_cols)}) "
+                    f"SELECT {', '.join(select_exprs)} FROM _docked_poses_legacy"
+                )
+
+            if has_legacy_run_id:
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+                raw_conn.exec_driver_sql(
+                    "INSERT OR IGNORE INTO docking_run_poses "
+                    "(docking_run_id, docked_pose_id, created_at) "
+                    "SELECT docking_run_id, id, COALESCE(created_at, ?) "
+                    "FROM _docked_poses_legacy WHERE docking_run_id IS NOT NULL",
+                    (now_iso,),
+                )
+
+            raw_conn.exec_driver_sql("DROP TABLE _docked_poses_legacy")
+            raw_conn.exec_driver_sql("COMMIT")
+            in_tx = False
+        except SQLAlchemyError:
+            if in_tx:
+                raw_conn.exec_driver_sql("ROLLBACK")
+            raise
+        finally:
+            raw_conn.exec_driver_sql("PRAGMA legacy_alter_table=OFF")
+            raw_conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+        fk_issues = raw_conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+        if fk_issues:
+            raise RuntimeError(
+                f"FATAL: Foreign key integrity violation after docked_poses migration: {fk_issues}"
+            )
+
+
 def migrate_schema(engine: Engine) -> None:
     """
     Deterministically updates existing SQLite tables to match the latest 3NF ORM model.
@@ -125,13 +247,6 @@ def migrate_schema(engine: Engine) -> None:
                         f"ALTER TABLE systems ADD COLUMN {sys_float_col} FLOAT"
                     )
 
-        cursor_sub = conn.exec_driver_sql("PRAGMA table_info(substances)")
-        existing_sub_cols = {row[1] for row in cursor_sub.fetchall()}
-        if existing_sub_cols and "batch_id" not in existing_sub_cols:
-            conn.exec_driver_sql(
-                "ALTER TABLE substances ADD COLUMN batch_id VARCHAR"
-            )
-
         cursor_st = conn.exec_driver_sql("PRAGMA table_info(substance_states)")
         existing_st_cols = {row[1] for row in cursor_st.fetchall()}
         if existing_st_cols:
@@ -163,6 +278,8 @@ def migrate_schema(engine: Engine) -> None:
     target_tables: list[Table] = [
         t
         for t in (
+            Library.__table__,
+            library_substances,
             EpikRun.__table__,
             EpikRunState.__table__,
             ClusteringRun.__table__,
@@ -170,10 +287,14 @@ def migrate_schema(engine: Engine) -> None:
             MmpbsaRun.__table__,
             DockingRun.__table__,
             DockedPose.__table__,
+            DockingRunPose.__table__,
         )
         if isinstance(t, Table)
     ]
     Base.metadata.create_all(engine, tables=target_tables)
+
+    with engine.begin() as lib_conn:
+        _migrate_batch_id_to_libraries(lib_conn)
 
     needs_dp_rebuild = False
     old_dp_col_names: set[str] = set()
@@ -181,44 +302,15 @@ def migrate_schema(engine: Engine) -> None:
         dp_info = read_conn.exec_driver_sql("PRAGMA table_info(docked_poses)").fetchall()
         dp_notnull = {row[1]: row[3] for row in dp_info}
         old_dp_col_names = set(dp_notnull.keys())
-        if "substance_state_id" in dp_notnull and dp_notnull["substance_state_id"] == 1:
+        if (
+            ("substance_state_id" in dp_notnull and dp_notnull["substance_state_id"] == 1)
+            or "docking_run_id" in old_dp_col_names
+            or (bool(old_dp_col_names) and "param_hash" not in old_dp_col_names)
+        ):
             needs_dp_rebuild = True
 
     if needs_dp_rebuild:
-        target_cols = [c.name for c in DockedPose.__table__.columns]
-        common_cols = [c for c in target_cols if c in old_dp_col_names]
-        cols_csv = ", ".join(common_cols)
-        with engine.connect().execution_options(
-            isolation_level="AUTOCOMMIT"
-        ) as raw_conn:
-            raw_conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
-            in_tx = False
-            try:
-                raw_conn.exec_driver_sql("BEGIN IMMEDIATE")
-                in_tx = True
-                raw_conn.exec_driver_sql(
-                    "ALTER TABLE docked_poses RENAME TO _docked_poses_legacy"
-                )
-                DockedPose.__table__.create(bind=raw_conn)
-                if common_cols:
-                    raw_conn.exec_driver_sql(
-                        f"INSERT INTO docked_poses ({cols_csv}) "
-                        f"SELECT {cols_csv} FROM _docked_poses_legacy"
-                    )
-                raw_conn.exec_driver_sql("DROP TABLE _docked_poses_legacy")
-                raw_conn.exec_driver_sql("COMMIT")
-                in_tx = False
-            except SQLAlchemyError:
-                if in_tx:
-                    raw_conn.exec_driver_sql("ROLLBACK")
-                raise
-            finally:
-                raw_conn.exec_driver_sql("PRAGMA foreign_keys=ON")
-            fk_issues = raw_conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
-            if fk_issues:
-                raise RuntimeError(
-                    f"FATAL: Foreign key integrity violation after docked_poses migration: {fk_issues}"
-                )
+        _rebuild_docked_poses_table(engine, old_dp_col_names)
 
     with engine.begin() as conn:
         cursor_c = conn.exec_driver_sql("PRAGMA table_info(clustering_runs)")

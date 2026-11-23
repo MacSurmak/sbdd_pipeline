@@ -12,6 +12,7 @@ from core.db import (
     DockedPose,
     DockingRun,
     EpikRun,
+    Library,
     Pose,
     ReceptorFrame,
     Substance,
@@ -27,10 +28,10 @@ console: Final[Console] = Console()
 
 def remove_library_substances() -> None:
     """
-    Removes all imported screening library substances (batch_id != 'crystal_extract'),
-    their physical directories under substances/<inchikey>, any matrix DockingRuns,
-    and any unreferenced raw SubstanceStates on crystal ligands.
-    Strictly preserves crystal/medoid receptors, native ligands (TGI), ready ORCA states, and MD Systems.
+    Removes all screening `Library` records and all non-structural `Substance` records
+    (substances not linked to any structural `Pose`), their physical directories under
+    `substances/<inchikey>`, any matrix `DockingRun`s, and orphaned raw microstates.
+    Strictly preserves crystal/medoid receptors, native ligands, ready ORCA states, and MD Systems.
     """
     session = get_session()
     cwd = Path.cwd()
@@ -40,11 +41,19 @@ def remove_library_substances() -> None:
         session.delete(dr)
     session.flush()
 
+    all_libs = session.query(Library).all()
+    for lib_obj in all_libs:
+        session.delete(lib_obj)
+    session.flush()
+
+    structural_sub_ids_q = (
+        session.query(SubstanceState.substance_id)
+        .join(Pose, Pose.substance_state_id == SubstanceState.id)
+        .distinct()
+    )
     lib_subs = (
         session.query(Substance)
-        .filter(
-            (Substance.batch_id != "crystal_extract") | (Substance.batch_id.is_(None))
-        )
+        .filter(~Substance.id.in_(structural_sub_ids_q))
         .all()
     )
     dirs_to_remove: list[Path] = []
@@ -61,7 +70,6 @@ def remove_library_substances() -> None:
             dp.substance_state_id = None
     session.flush()
 
-    # Prune any unreferenced raw SubstanceStates on remaining crystal substances
     pruned_states = 0
     for st in session.query(SubstanceState).filter_by(state="raw").all():
         if len(st.poses) == 0 and len(st.docked_poses) == 0:
@@ -75,8 +83,9 @@ def remove_library_substances() -> None:
         if sub_dir.exists():
             shutil.rmtree(sub_dir)
     console.print(
-        f"[bold green]✓ Removed {removed_subs} library substance(s), {len(matrix_runs)} matrix DockingRun(s), "
-        f"and {pruned_states} orphaned raw microstate(s). Crystal systems and ORCA caches preserved![/bold green]"
+        f"[bold green]✓ Removed {len(all_libs)} library tag(s), {removed_subs} library substance(s), "
+        f"{len(matrix_runs)} matrix DockingRun(s), and {pruned_states} orphaned raw microstate(s). "
+        f"Crystal systems and ORCA caches preserved![/bold green]"
     )
 
 
@@ -84,7 +93,6 @@ def remove_entity(name: str) -> None:
     session = get_session()
     deleted = False
 
-    # Check across models in hierarchical order
     target = session.query(Target).filter_by(name=name).first()
     if target:
         session.delete(target)
@@ -139,7 +147,16 @@ def remove_entity(name: str) -> None:
         if d_run:
             session.delete(d_run)
             console.print(
-                f"[bold green]✓ Deleted DockingRun '{name}' and all associated docked modes (CASCADE).[/bold green]"
+                f"[bold green]✓ Deleted DockingRun '{name}' (cached DockedPose records preserved).[/bold green]"
+            )
+            deleted = True
+
+    if not deleted:
+        lib_obj = session.query(Library).filter_by(name=name).first()
+        if lib_obj:
+            session.delete(lib_obj)
+            console.print(
+                f"[bold green]✓ Deleted Library tag '{name}' (substances and docking cache preserved).[/bold green]"
             )
             deleted = True
 

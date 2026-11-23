@@ -95,7 +95,7 @@ workflow DOCK_LIBRARY {
 
         ch_glide_in = GLIDE_GRIDGEN.out.grid_zip.combine(ch_chunks_mae)
             .filter { meta_g, grid_zip, meta_l, lib_chunk_mae ->
-                if (!is_self) return true
+                if (!meta_l.receptor) return true
                 return meta_l.receptor == meta_g.id
             }
             .map { meta_g, grid_zip, meta_l, lib_chunk_mae ->
@@ -183,7 +183,7 @@ workflow DOCK_LIBRARY {
         ch_rec_unidock = ch_assembled_pdbqt.join(ch_ref_lig_sdf, by: 0)
         ch_unidock_in = ch_chunks_sdf.combine(ch_rec_unidock)
             .filter { meta_chunk, chunk_sdf, chunk_idx, meta_rec, rec_pdbqt, ref_sdf ->
-                if (!is_self) return true
+                if (!meta_chunk.receptor) return true
                 return meta_chunk.receptor == meta_rec.id
             }
             .map { meta_chunk, chunk_sdf, chunk_idx, meta_rec, rec_pdbqt, ref_sdf ->
