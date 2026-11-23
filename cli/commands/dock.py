@@ -1,6 +1,7 @@
 """
 File: cli/commands/dock.py
-Description: CLI handler for 'sbdd dock' and 'sbdd redock' with 3NF SQLite param_hash caching.
+Description: CLI handler for 'sbdd dock' and 'sbdd redock' with 3NF SQLite param_hash caching
+             and high-throughput Core bulk DB operations (zero ORM pose hydration on hot paths).
 
 ENGINE ARCHITECTURE POLICY:
   Uni-Dock is the sole primary default GPU docking engine of the platform.
@@ -12,7 +13,6 @@ ENGINE ARCHITECTURE POLICY:
 
 import csv
 import json
-import math
 from pathlib import Path
 from typing import Final
 import pandas as pd
@@ -33,16 +33,21 @@ from core.config import ConfigDict, build_nextflow_args, load_project_configs
 from core.config.schemas.docking import build_screen_config_dict
 from core.db import (
     DockedPose,
-    DockingRun,
-    DockingRunPose,
+    DockedPoseInsertRow,
     Library,
     Pose,
     ReceptorFrame,
     Substance,
     System,
+    bulk_backfill_substance_sha256,
+    bulk_fetch_cached_docking_pairs,
+    bulk_fetch_pose_ids_for_keys,
+    bulk_replace_docked_poses,
+    bulk_replace_docking_run_links,
     get_session,
     library_substances,
     query_ready_structural_frames,
+    query_run_best_mode_ranking_rows,
     resolve_frame_structural_poses,
 )
 from core.runtime.cache import (
@@ -57,7 +62,8 @@ from workers.docking.summarize import export_ranking_tables
 type ReceptorPlanEntry = dict[str, str | list[str]]
 type LigandPlanEntry = dict[str, str | int | bool]
 type SummaryRow = dict[str, float | int | str | None]
-type CrossRmsdBucket = dict[tuple[int, int], dict[str, list[tuple[DockedPose, Chem.Mol]]]]
+type CrossRmsdBucket = dict[tuple[int, int], dict[str, list[tuple[int, Chem.Mol]]]]
+type CacheKey = tuple[int, int, str, str]
 
 console: Final[Console] = Console()
 
@@ -93,7 +99,7 @@ def _compute_pair_param_hash(
     engine: str,
     screen_cfg: ConfigDict,
     rec_entry: ReceptorPlanEntry,
-    lig_sdf: Path,
+    lig_sdf_sha256: str,
     lig_mae: Path,
     digest_cache: dict[str, str],
 ) -> str:
@@ -129,7 +135,7 @@ def _compute_pair_param_hash(
             ),
             cofactor_sdf_sha256s=cof_hashes,
             ion_sdf_sha256s=ion_hashes,
-            ligand_sdf_sha256=_cached_file_sha256(lig_sdf, digest_cache),
+            ligand_sdf_sha256=lig_sdf_sha256,
         )
     if engine == "glide":
         cof_maes = rec_entry["cofactor_maes"]
@@ -375,8 +381,7 @@ def _extract_mode_scores(
     return g_score, v_aff, c_score, c_aff
 
 
-def _save_substance_poses_to_cache(
-    session: Session,
+def _collect_substance_pose_rows(
     cwd: Path,
     r_frame: ReceptorFrame,
     sub_obj: Substance,
@@ -385,31 +390,17 @@ def _save_substance_poses_to_cache(
     mol_list: list[Chem.Mol],
     glide_csv_scores: dict[str, list[float]],
     ref_mol_by_frame: dict[str, tuple[Substance, Chem.Mol]] | None,
+    insert_rows: list[DockedPoseInsertRow],
     parsed_for_xrmsd: CrossRmsdBucket,
-) -> list[DockedPose]:
+) -> None:
     """
-    Persists ALL `num_modes` poses for one `(frame, substance, engine, param_hash)` into its
-    permanent sharded SDF and replaces any stale `DockedPose` rows for that exact cache key.
+    Writes ALL `num_modes` poses for one `(frame, substance, engine, param_hash)` to its
+    permanent sharded SDF and appends `DockedPoseInsertRow` payloads for bulk DB insert.
     """
     perm_sdf = _cache_sdf_path(cwd, r_frame.name, eng, p_hash, sub_obj.inchikey)
     write_v2000_sdf(perm_sdf, mol_list)
+    perm_sdf_str = str(perm_sdf)
 
-    old_rows = (
-        session.query(DockedPose)
-        .filter_by(
-            receptor_frame_id=r_frame.id,
-            substance_id=sub_obj.id,
-            engine=eng,
-            param_hash=p_hash,
-        )
-        .all()
-    )
-    for old_dp in old_rows:
-        session.delete(old_dp)
-    if old_rows:
-        session.flush()
-
-    saved: list[DockedPose] = []
     for m_idx, mol in enumerate(mol_list, start=1):
         g_score, v_aff, c_score, c_aff = _extract_mode_scores(
             mol, eng, sub_obj.name, m_idx, glide_csv_scores
@@ -424,36 +415,40 @@ def _save_substance_poses_to_cache(
                     compute_symmetry_rmsd(ref_pair[1], mol_clean), 3
                 )
 
-        dp = DockedPose(
-            receptor_frame_id=r_frame.id,
-            substance_id=sub_obj.id,
-            substance_state_id=None,
-            engine=eng,
-            param_hash=p_hash,
-            mode_index=m_idx,
-            glide_score=g_score,
-            vina_affinity=v_aff,
-            cnn_score=c_score,
-            cnn_affinity=c_aff,
-            insitu_rmsd=insitu_rmsd_val,
-            path_sdf=str(perm_sdf),
+        row_idx = len(insert_rows)
+        insert_rows.append(
+            DockedPoseInsertRow(
+                receptor_frame_id=r_frame.id,
+                substance_id=sub_obj.id,
+                substance_state_id=None,
+                engine=eng,
+                param_hash=p_hash,
+                mode_index=m_idx,
+                glide_score=g_score,
+                vina_affinity=v_aff,
+                cnn_score=c_score,
+                cnn_affinity=c_aff,
+                insitu_rmsd=insitu_rmsd_val,
+                cross_engine_rmsd=None,
+                path_sdf=perm_sdf_str,
+            )
         )
-        session.add(dp)
-        saved.append(dp)
 
         if ref_mol_by_frame is not None:
-            clean_for_x = mol_clean if mol_clean is not None else _sanitize_rdkit_mol(mol)
+            clean_for_x = (
+                mol_clean if mol_clean is not None else _sanitize_rdkit_mol(mol)
+            )
             p_key = (r_frame.id, sub_obj.id)
             if p_key not in parsed_for_xrmsd:
                 parsed_for_xrmsd[p_key] = {}
             if eng not in parsed_for_xrmsd[p_key]:
                 parsed_for_xrmsd[p_key][eng] = []
-            parsed_for_xrmsd[p_key][eng].append((dp, clean_for_x))
-
-    return saved
+            parsed_for_xrmsd[p_key][eng].append((row_idx, clean_for_x))
 
 
-def _update_cross_engine_rmsd(parsed_for_xrmsd: CrossRmsdBucket) -> None:
+def _apply_cross_engine_rmsd(
+    insert_rows: list[DockedPoseInsertRow], parsed_for_xrmsd: CrossRmsdBucket
+) -> None:
     """Computes pairwise cross-engine symmetry RMSD when both Uni-Dock and legacy Glide ran."""
     for eng_dict in parsed_for_xrmsd.values():
         glide_list = eng_dict["glide"] if "glide" in eng_dict else []
@@ -462,10 +457,40 @@ def _update_cross_engine_rmsd(parsed_for_xrmsd: CrossRmsdBucket) -> None:
             g_mols = [item[1] for item in glide_list]
             u_mols = [item[1] for item in unidock_list]
             min_for_g, min_for_u = compute_pairwise_symmetry_rmsd_matrix(g_mols, u_mols)
-            for g_idx, (g_dp, _) in enumerate(glide_list):
-                g_dp.cross_engine_rmsd = min_for_g[g_idx]
-            for u_idx, (u_dp, _) in enumerate(unidock_list):
-                u_dp.cross_engine_rmsd = min_for_u[u_idx]
+            for g_idx, (row_pos, _) in enumerate(glide_list):
+                old = insert_rows[row_pos]
+                insert_rows[row_pos] = DockedPoseInsertRow(
+                    receptor_frame_id=old.receptor_frame_id,
+                    substance_id=old.substance_id,
+                    substance_state_id=old.substance_state_id,
+                    engine=old.engine,
+                    param_hash=old.param_hash,
+                    mode_index=old.mode_index,
+                    glide_score=old.glide_score,
+                    vina_affinity=old.vina_affinity,
+                    cnn_score=old.cnn_score,
+                    cnn_affinity=old.cnn_affinity,
+                    insitu_rmsd=old.insitu_rmsd,
+                    cross_engine_rmsd=min_for_g[g_idx],
+                    path_sdf=old.path_sdf,
+                )
+            for u_idx, (row_pos, _) in enumerate(unidock_list):
+                old = insert_rows[row_pos]
+                insert_rows[row_pos] = DockedPoseInsertRow(
+                    receptor_frame_id=old.receptor_frame_id,
+                    substance_id=old.substance_id,
+                    substance_state_id=old.substance_state_id,
+                    engine=old.engine,
+                    param_hash=old.param_hash,
+                    mode_index=old.mode_index,
+                    glide_score=old.glide_score,
+                    vina_affinity=old.vina_affinity,
+                    cnn_score=old.cnn_score,
+                    cnn_affinity=old.cnn_affinity,
+                    insitu_rmsd=old.insitu_rmsd,
+                    cross_engine_rmsd=min_for_u[u_idx],
+                    path_sdf=old.path_sdf,
+                )
 
 
 def _ingest_delta_poses_into_cache(
@@ -475,13 +500,15 @@ def _ingest_delta_poses_into_cache(
     substance_by_title: dict[str, Substance],
     param_hash_by_key: dict[tuple[int, int, str], str],
     ref_mol_by_frame: dict[str, tuple[Substance, Chem.Mol]] | None,
-) -> list[DockedPose]:
+) -> list[int]:
     """
     Streams receipt SDFs from a delta docking run, writes ALL `num_modes` poses of each
-    substance to its permanent sharded cache SDF, and registers every mode in `DockedPose`.
+    substance to its permanent sharded cache SDF, and bulk-inserts all modes into
+    `docked_poses` via SQLite Core `executemany`. Returns newly inserted `DockedPose.id`s.
     """
     receipt_map = _parse_dock_receipt(cwd)
-    new_poses: list[DockedPose] = []
+    insert_rows: list[DockedPoseInsertRow] = []
+    replace_keys: list[CacheKey] = []
     parsed_for_xrmsd: CrossRmsdBucket = {}
 
     for (frame_name, eng), sdf_file in sorted(receipt_map.items()):
@@ -504,145 +531,40 @@ def _ingest_delta_poses_into_cache(
                 raise KeyError(
                     f"FATAL: Missing param_hash for ({frame_name}, {m_title}, {eng})!"
                 )
-            saved = _save_substance_poses_to_cache(
-                session=session,
+            p_hash = param_hash_by_key[key]
+            replace_keys.append((r_frame.id, sub_obj.id, eng, p_hash))
+            _collect_substance_pose_rows(
                 cwd=cwd,
                 r_frame=r_frame,
                 sub_obj=sub_obj,
                 eng=eng,
-                p_hash=param_hash_by_key[key],
+                p_hash=p_hash,
                 mol_list=mol_list,
                 glide_csv_scores=glide_csv_scores,
                 ref_mol_by_frame=ref_mol_by_frame,
+                insert_rows=insert_rows,
                 parsed_for_xrmsd=parsed_for_xrmsd,
             )
-            new_poses.extend(saved)
 
-    _update_cross_engine_rmsd(parsed_for_xrmsd)
-    session.flush()
-    return new_poses
-
-
-def _link_poses_to_docking_run(
-    session: Session,
-    run_name: str,
-    mode: str,
-    all_poses: list[DockedPose],
-) -> DockingRun:
-    """Creates/replaces a `DockingRun` and links all cached + new `DockedPose` rows via M2M."""
-    existing_run = session.query(DockingRun).filter_by(name=run_name).first()
-    if existing_run:
-        session.delete(existing_run)
-        session.flush()
-
-    dock_run = DockingRun(name=run_name, mode=mode)
-    session.add(dock_run)
-    session.flush()
-
-    seen_dp_ids: set[int] = set()
-    link_objects: list[DockingRunPose] = []
-    for dp in all_poses:
-        if dp.id not in seen_dp_ids:
-            seen_dp_ids.add(dp.id)
-            link_objects.append(
-                DockingRunPose(docking_run_id=dock_run.id, docked_pose_id=dp.id)
-            )
-    session.bulk_save_objects(link_objects)
-    session.commit()
-    return dock_run
-
-
-def _best_mode_by_energy(poses: list[DockedPose], engine: str) -> DockedPose:
-    """Selects lowest-energy pose among modes 1..N for one (frame, substance, engine)."""
-    if engine == "glide":
-        return min(
-            poses,
-            key=lambda p: (
-                float(p.glide_score)
-                if (p.glide_score is not None and math.isfinite(p.glide_score))
-                else float("inf"),
-                p.mode_index,
-            ),
-        )
-    return min(
-        poses,
-        key=lambda p: (
-            float(p.vina_affinity)
-            if (p.vina_affinity is not None and math.isfinite(p.vina_affinity))
-            else float("inf"),
-            p.mode_index,
-        ),
-    )
+    _apply_cross_engine_rmsd(insert_rows, parsed_for_xrmsd)
+    return bulk_replace_docked_poses(session, replace_keys, insert_rows)
 
 
 def _export_and_render_screening(
     session: Session,
     cwd: Path,
+    run_id: int,
     run_name: str,
     receptors_plan: list[ReceptorPlanEntry],
-    all_poses: list[DockedPose],
 ) -> None:
     """
     Builds complete screening ranking tables (`ranking.csv`, `docking_combined_raw.csv`,
-    `cross_frame_matrix.csv`, `summary.json`) directly from 3NF SQLite `DockedPose` records
-    (covering both cached and newly docked substances) and renders Rich summary tables.
+    `cross_frame_matrix.csv`, `summary.json`) directly from SQLite via window functions
+    (zero ORM pose hydration) and renders Rich summary tables.
     """
-    by_pair: dict[tuple[str, str], dict[str, list[DockedPose]]] = {}
-    for dp in all_poses:
-        pair_key = (dp.receptor_frame.name, dp.substance.name)
-        if pair_key not in by_pair:
-            by_pair[pair_key] = {}
-        if dp.engine not in by_pair[pair_key]:
-            by_pair[pair_key][dp.engine] = []
-        by_pair[pair_key][dp.engine].append(dp)
-
-    raw_records: list[SummaryRow] = []
-    summary_rows: list[SummaryRow] = []
-    for (f_name, s_name), eng_map in sorted(by_pair.items()):
-        g_list = eng_map["glide"] if "glide" in eng_map else []
-        u_list = eng_map["unidock"] if "unidock" in eng_map else []
-        g_best = _best_mode_by_energy(g_list, "glide") if g_list else None
-        u_best = _best_mode_by_energy(u_list, "unidock") if u_list else None
-        pair_rmsd = (
-            g_best.cross_engine_rmsd
-            if (g_best is not None and g_best.cross_engine_rmsd is not None)
-            else (u_best.cross_engine_rmsd if u_best is not None else None)
-        )
-        raw_records.append(
-            {
-                "Title": s_name,
-                "Receptor": f_name,
-                "Frame": f_name,
-                "Glide_Modes": len(g_list),
-                "UniDock_Modes": len(u_list),
-                "GlideScore": g_best.glide_score if g_best else None,
-                "Glide_CNNscore": g_best.cnn_score if g_best else None,
-                "Glide_CNNaffinity": g_best.cnn_affinity if g_best else None,
-                "Glide_MMGBSA": g_best.mmgbsa_dg_bind if g_best else None,
-                "UniDock_Vina": u_best.vina_affinity if u_best else None,
-                "UniDock_CNNscore": u_best.cnn_score if u_best else None,
-                "UniDock_CNNaffinity": u_best.cnn_affinity if u_best else None,
-                "UniDock_MMGBSA": u_best.mmgbsa_dg_bind if u_best else None,
-                "Pose_RMSD": pair_rmsd,
-            }
-        )
-        summary_rows.append(
-            {
-                "frame": f_name,
-                "title": s_name,
-                "n_glide": len(g_list),
-                "n_unidock": len(u_list),
-                "g_score": g_best.glide_score if g_best else None,
-                "g_cnn_aff": g_best.cnn_affinity if g_best else None,
-                "g_cnn_sc": g_best.cnn_score if g_best else None,
-                "g_mmgbsa": g_best.mmgbsa_dg_bind if g_best else None,
-                "u_vina": u_best.vina_affinity if u_best else None,
-                "u_cnn_aff": u_best.cnn_affinity if u_best else None,
-                "u_cnn_sc": u_best.cnn_score if u_best else None,
-                "u_mmgbsa": u_best.mmgbsa_dg_bind if u_best else None,
-                "pair_rmsd": pair_rmsd,
-            }
-        )
+    raw_records, summary_rows, total_modes_saved = query_run_best_mode_ranking_rows(
+        session, run_id
+    )
 
     native_ligand_name = ""
     for sys_obj in session.query(System).all():
@@ -662,7 +584,7 @@ def _export_and_render_screening(
         run_name=run_name,
         receptors_plan=receptors_plan,
         summary_rows=summary_rows,
-        total_modes_saved=len(all_poses),
+        total_modes_saved=total_modes_saved,
         ranking_csv_path=(reports_dir / "ranking.csv"),
     )
 
@@ -746,11 +668,15 @@ def _collect_dock_receptors(
 
 
 def _collect_dock_ligands(
-    ligands: list[Substance],
-) -> tuple[dict[int, tuple[Path, Path]], dict[str, Substance]]:
-    """Validates LigPrep deliverables on disk for all selected ready Substances."""
-    lig_paths: dict[int, tuple[Path, Path]] = {}
+    session: Session, ligands: list[Substance]
+) -> tuple[dict[int, tuple[Path, Path, str]], dict[str, Substance]]:
+    """
+    Validates LigPrep deliverables on disk and loads cached `sdf_sha256` from SQLite
+    (lazily computing and backfilling only when `sdf_sha256` is absent on legacy rows).
+    """
+    lig_paths: dict[int, tuple[Path, Path, str]] = {}
     substance_by_title: dict[str, Substance] = {}
+    backfill_shas: dict[int, str] = {}
     for lig in ligands:
         if lig.state != "ready" or not lig.path_mae or not lig.path_sdf:
             raise ValueError(
@@ -762,8 +688,16 @@ def _collect_dock_ligands(
             raise FileNotFoundError(
                 f"FATAL: Prepared files missing for '{lig.name}' ({l_mae}). Run 'sbdd prep' first."
             )
-        lig_paths[lig.id] = (l_sdf, l_mae)
+        if lig.sdf_sha256:
+            l_sha = lig.sdf_sha256
+        else:
+            l_sha = compute_file_sha256(l_sdf)
+            backfill_shas[lig.id] = l_sha
+        lig_paths[lig.id] = (l_sdf, l_mae, l_sha)
         substance_by_title[lig.name] = lig
+
+    if backfill_shas:
+        bulk_backfill_substance_sha256(session, backfill_shas)
     return lig_paths, substance_by_title
 
 
@@ -774,11 +708,11 @@ def _partition_cached_and_delta_pairs(
     active_engines: list[str],
     screen_cfg: ConfigDict,
     rec_entry_by_frame_id: dict[int, ReceptorPlanEntry],
-    lig_paths: dict[int, tuple[Path, Path]],
+    lig_paths: dict[int, tuple[Path, Path, str]],
     force: bool,
 ) -> tuple[
     dict[tuple[int, int, str], str],
-    list[DockedPose],
+    list[CacheKey],
     list[LigandPlanEntry],
     set[int],
     int,
@@ -786,11 +720,19 @@ def _partition_cached_and_delta_pairs(
 ]:
     """
     Evaluates SQLite 3NF `param_hash` cache + disk artifact integrity for every
-    `(frame, substance)` pair and partitions into cached hits vs. uncomputed delta.
+    `(frame, substance)` pair using ONE bulk SQL `GROUP BY` query and partitions into
+    cached hits vs. uncomputed delta.
     """
+    existing_cache_map = (
+        {}
+        if force
+        else bulk_fetch_cached_docking_pairs(
+            session, [r.id for r in frames], active_engines
+        )
+    )
     digest_cache: dict[str, str] = {}
     param_hash_by_key: dict[tuple[int, int, str], str] = {}
-    cached_poses: list[DockedPose] = []
+    cached_keys: list[CacheKey] = []
     delta_ligands_plan: list[LigandPlanEntry] = []
     delta_frame_ids: set[int] = set()
     cached_pair_count = 0
@@ -799,37 +741,26 @@ def _partition_cached_and_delta_pairs(
     for r in frames:
         r_entry = rec_entry_by_frame_id[r.id]
         for lig in ligands:
-            l_sdf, l_mae = lig_paths[lig.id]
-            pair_cached: list[DockedPose] = []
+            l_sdf, l_mae, l_sha = lig_paths[lig.id]
+            pair_cached_keys: list[CacheKey] = []
             pair_needs_compute = False
             for eng in active_engines:
                 p_hash = _compute_pair_param_hash(
                     engine=eng,
                     screen_cfg=screen_cfg,
                     rec_entry=r_entry,
-                    lig_sdf=l_sdf,
+                    lig_sdf_sha256=l_sha,
                     lig_mae=l_mae,
                     digest_cache=digest_cache,
                 )
                 param_hash_by_key[(r.id, lig.id, eng)] = p_hash
-                existing_dps = (
-                    session.query(DockedPose)
-                    .filter_by(
-                        receptor_frame_id=r.id,
-                        substance_id=lig.id,
-                        engine=eng,
-                        param_hash=p_hash,
-                    )
-                    .order_by(DockedPose.mode_index)
-                    .all()
-                )
-                cache_ok = (
+                c_key: CacheKey = (r.id, lig.id, eng, p_hash)
+                if (
                     not force
-                    and len(existing_dps) > 0
-                    and verify_cached_artifacts([Path(dp.path_sdf) for dp in existing_dps])
-                )
-                if cache_ok:
-                    pair_cached.extend(existing_dps)
+                    and c_key in existing_cache_map
+                    and verify_cached_artifacts([Path(existing_cache_map[c_key][0])])
+                ):
+                    pair_cached_keys.append(c_key)
                 else:
                     pair_needs_compute = True
 
@@ -848,12 +779,12 @@ def _partition_cached_and_delta_pairs(
                     }
                 )
             else:
-                cached_poses.extend(pair_cached)
+                cached_keys.extend(pair_cached_keys)
                 cached_pair_count += 1
 
     return (
         param_hash_by_key,
-        cached_poses,
+        cached_keys,
         delta_ligands_plan,
         delta_frame_ids,
         cached_pair_count,
@@ -949,11 +880,11 @@ def run_dock(
         all_receptors_plan, rec_entry_by_frame_id, frame_by_name = (
             _collect_dock_receptors(session, frames)
         )
-        lig_paths, substance_by_title = _collect_dock_ligands(ligands)
+        lig_paths, substance_by_title = _collect_dock_ligands(session, ligands)
 
         (
             param_hash_by_key,
-            cached_poses,
+            cached_keys,
             delta_ligands_plan,
             delta_frame_ids,
             cached_pair_count,
@@ -977,7 +908,7 @@ def run_dock(
             f"[yellow]{delta_pair_count} to compute[/yellow])[/bold cyan]"
         )
 
-        new_poses: list[DockedPose] = []
+        new_pose_ids: list[int] = []
         if delta_ligands_plan:
             delta_receptors_plan = [
                 rec_entry_by_frame_id[r.id] for r in frames if r.id in delta_frame_ids
@@ -995,7 +926,7 @@ def run_dock(
                 local=local,
                 resume=resume,
             )
-            new_poses = _ingest_delta_poses_into_cache(
+            new_pose_ids = _ingest_delta_poses_into_cache(
                 session=session,
                 cwd=cwd,
                 frame_by_name=frame_by_name,
@@ -1008,19 +939,19 @@ def run_dock(
                 "[bold green]✓ 100% SQLite param_hash cache hit! Skipping cluster execution.[/bold green]"
             )
 
-        all_run_poses = cached_poses + new_poses
-        _link_poses_to_docking_run(
+        cached_pose_ids = bulk_fetch_pose_ids_for_keys(session, cached_keys)
+        run_id = bulk_replace_docking_run_links(
             session=session,
             run_name=run_name,
             mode="matrix",
-            all_poses=all_run_poses,
+            pose_ids=(cached_pose_ids + new_pose_ids),
         )
         _export_and_render_screening(
             session=session,
             cwd=cwd,
+            run_id=run_id,
             run_name=run_name,
             receptors_plan=all_receptors_plan,
-            all_poses=all_run_poses,
         )
     finally:
         session.close()
@@ -1079,13 +1010,18 @@ def _build_redock_plans(
             raise FileNotFoundError(
                 f"FATAL: LigPrep deliverables missing for '{native_lig.name}': {lig_mae}"
             )
+        lig_sha = (
+            native_lig.sdf_sha256
+            if native_lig.sdf_sha256
+            else _cached_file_sha256(lig_sdf, digest_cache)
+        )
 
         for eng in active_engines:
             param_hash_by_key[(r.id, native_lig.id, eng)] = _compute_pair_param_hash(
                 engine=eng,
                 screen_cfg=screen_cfg,
                 rec_entry=r_entry,
-                lig_sdf=lig_sdf,
+                lig_sdf_sha256=lig_sha,
                 lig_mae=lig_mae,
                 digest_cache=digest_cache,
             )
@@ -1243,7 +1179,7 @@ def run_redock(
             resume=resume,
         )
 
-        new_poses = _ingest_delta_poses_into_cache(
+        new_pose_ids = _ingest_delta_poses_into_cache(
             session=session,
             cwd=cwd,
             frame_by_name=frame_by_name,
@@ -1251,18 +1187,23 @@ def run_redock(
             param_hash_by_key=param_hash_by_key,
             ref_mol_by_frame=ref_mol_by_frame,
         )
-        _link_poses_to_docking_run(
+        bulk_replace_docking_run_links(
             session=session,
             run_name=run_name,
             mode="self",
-            all_poses=new_poses,
+            pose_ids=new_pose_ids,
         )
-        summary_rows = _build_redock_summary_rows(new_poses)
+        redock_poses = (
+            session.query(DockedPose).filter(DockedPose.id.in_(new_pose_ids)).all()
+            if new_pose_ids
+            else []
+        )
+        summary_rows = _build_redock_summary_rows(redock_poses)
     finally:
         session.close()
 
     render_redocking_table(
         run_name=run_name,
         summary_rows=summary_rows,
-        total_modes_saved=len(new_poses),
+        total_modes_saved=len(new_pose_ids),
     )

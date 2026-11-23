@@ -134,7 +134,7 @@ def main() -> None:
         safe_sub_name = re.sub(r"[^A-Za-z0-9._-]+", "_", sub_name).strip("_")
         if not safe_sub_name:
             safe_sub_name = inchikey[:14]
-        rel_dir = Path("substances") / inchikey
+        rel_dir = Path("substances") / inchikey[:2] / inchikey
         rel_dir.mkdir(parents=True, exist_ok=True)
         out_mae = rel_dir / f"{safe_sub_name}_conformers.maegz"
         out_sdf = rel_dir / f"{safe_sub_name}_conformers.sdf"

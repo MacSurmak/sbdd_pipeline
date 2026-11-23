@@ -9,7 +9,6 @@ from typing import Final
 from rich.console import Console
 from core.db import (
     ClusteringRun,
-    DockedPose,
     DockingRun,
     EpikRun,
     Library,
@@ -20,6 +19,7 @@ from core.db import (
     System,
     Target,
     Trajectory,
+    bulk_remove_library_substances,
     get_session,
 )
 
@@ -29,62 +29,34 @@ console: Final[Console] = Console()
 def remove_library_substances() -> None:
     """
     Removes all screening `Library` records and all non-structural `Substance` records
-    (substances not linked to any structural `Pose`), their physical directories under
-    `substances/<inchikey>`, any matrix `DockingRun`s, and orphaned raw microstates.
-    Strictly preserves crystal/medoid receptors, native ligands, ready ORCA states, and MD Systems.
+    via bulk SQL DELETE, cleans both sharded (`substances/<ik[:2]>/<ik>`) and legacy
+    flat (`substances/<ik>`) directories, and preserves crystal/medoid receptors, native
+    ligands, ready ORCA states, and MD Systems.
     """
     session = get_session()
     cwd = Path.cwd()
-
-    matrix_runs = session.query(DockingRun).filter_by(mode="matrix").all()
-    for dr in matrix_runs:
-        session.delete(dr)
-    session.flush()
-
-    all_libs = session.query(Library).all()
-    for lib_obj in all_libs:
-        session.delete(lib_obj)
-    session.flush()
-
-    structural_sub_ids_q = (
-        session.query(SubstanceState.substance_id)
-        .join(Pose, Pose.substance_state_id == SubstanceState.id)
-        .distinct()
+    n_libs, removed_subs, n_matrix_runs, pruned_states, deleted_iks = (
+        bulk_remove_library_substances(session)
     )
-    lib_subs = (
-        session.query(Substance)
-        .filter(~Substance.id.in_(structural_sub_ids_q))
-        .all()
-    )
-    dirs_to_remove: list[Path] = []
-    removed_subs = 0
-    for sub in lib_subs:
-        dirs_to_remove.append(cwd / "substances" / sub.inchikey)
-        session.delete(sub)
-        removed_subs += 1
-    session.flush()
-
-    for dp in session.query(DockedPose).all():
-        st = dp.substance_state
-        if st and st.state == "raw":
-            dp.substance_state_id = None
-    session.flush()
-
-    pruned_states = 0
-    for st in session.query(SubstanceState).filter_by(state="raw").all():
-        if len(st.poses) == 0 and len(st.docked_poses) == 0:
-            session.delete(st)
-            pruned_states += 1
-
-    session.commit()
     session.close()
 
-    for sub_dir in dirs_to_remove:
-        if sub_dir.exists():
-            shutil.rmtree(sub_dir)
+    sub_root = cwd / "substances"
+    shard_parents: set[Path] = set()
+    for ik in deleted_iks:
+        sharded_dir = sub_root / ik[:2] / ik
+        if sharded_dir.exists():
+            shutil.rmtree(sharded_dir)
+            shard_parents.add(sharded_dir.parent)
+        legacy_dir = sub_root / ik
+        if legacy_dir.exists():
+            shutil.rmtree(legacy_dir)
+    for sp in shard_parents:
+        if sp.exists() and not any(sp.iterdir()):
+            sp.rmdir()
+
     console.print(
-        f"[bold green]✓ Removed {len(all_libs)} library tag(s), {removed_subs} library substance(s), "
-        f"{len(matrix_runs)} matrix DockingRun(s), and {pruned_states} orphaned raw microstate(s). "
+        f"[bold green]✓ Removed {n_libs} library tag(s), {removed_subs} library substance(s), "
+        f"{n_matrix_runs} matrix DockingRun(s), and {pruned_states} orphaned raw microstate(s). "
         f"Crystal systems and ORCA caches preserved![/bold green]"
     )
 

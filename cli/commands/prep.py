@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import itertools
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 from rich.console import Console
@@ -27,9 +28,13 @@ from core.db import (
     Substance,
     SubstanceState,
     System,
+    SubstanceReadyUpdate,
     Target,
+    bulk_mark_substances_ready,
     get_session,
+    load_existing_substance_lookups,
 )
+from core.runtime.cache import compute_file_sha256
 from core.runtime.executor import assert_permanent_path
 from core.runtime.orchestrator import execute_nextflow
 
@@ -1179,6 +1184,8 @@ def run_prep(
             raise FileNotFoundError(
                 f"FATAL: Planned {len(sub_plan)} substance(s), but execution receipt {sub_receipt} is missing or empty!"
             )
+        _, existing_name_to_ik = load_existing_substance_lookups(session)
+        verified_triples: list[tuple[str, Path, Path]] = []
         for line in sub_receipt.read_text(encoding="utf-8").strip().splitlines():
             if not line.strip():
                 continue
@@ -1194,8 +1201,7 @@ def run_prep(
                 raise KeyError(
                     f"FATAL: Prepared substance '{sub_name}' in receipt was not in prep plan!"
                 )
-            sub_obj = session.query(Substance).filter_by(name=sub_name).first()
-            if not sub_obj:
+            if sub_name not in existing_name_to_ik:
                 session.close()
                 raise KeyError(
                     f"FATAL: Prepared substance '{sub_name}' in receipt is not registered in DB!"
@@ -1213,11 +1219,25 @@ def run_prep(
                 raise FileNotFoundError(
                     f"FATAL: Prepared ligand SDF missing: {sdf_path}"
                 )
-
-            sub_obj.path_mae = str(mae_path)
-            sub_obj.path_sdf = str(sdf_path)
-            sub_obj.state = "ready"
+            verified_triples.append((sub_name, mae_path, sdf_path))
             prep_sub_names.add(sub_name)
+
+        with ThreadPoolExecutor(max_workers=8) as hash_pool:
+            sdf_hashes = list(
+                hash_pool.map(compute_file_sha256, [t[2] for t in verified_triples])
+            )
+        ready_updates = [
+            SubstanceReadyUpdate(
+                name=sub_n,
+                path_mae=str(mae_p),
+                path_sdf=str(sdf_p),
+                sdf_sha256=digest,
+            )
+            for (sub_n, mae_p, sdf_p), digest in zip(
+                verified_triples, sdf_hashes, strict=True
+            )
+        ]
+        bulk_mark_substances_ready(session, ready_updates)
         missing_subs = sorted(planned_sub_names - prep_sub_names)
         if missing_subs:
             session.close()

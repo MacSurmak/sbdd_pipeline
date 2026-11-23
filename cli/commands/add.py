@@ -4,6 +4,8 @@ Description: Clean 3NF CLI handlers for importing targets, structural frames, li
 Enforces InChIKey deduplication, atomic poses, and multi-model frame transparent splitting.
 """
 
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -29,17 +31,20 @@ from core.chem.constants import STANDARD_PROTEIN_RESIDUES, format_pdb_resname
 from core.chem.identity import (
     format_stereo_tag as _format_stereo_tag,
     get_microstate_identity,
+    get_mol_identity,
 )
 from core.db import (
-    Library,
     Pose,
     ReceptorFrame,
     Substance,
     SubstanceState,
+    SubstanceUpsertRow,
     System,
     Target,
     Trajectory,
+    bulk_upsert_library_substances,
     get_session,
+    load_existing_substance_lookups,
 )
 
 console: Final[Console] = Console()
@@ -753,61 +758,90 @@ def add_fasta(path: str) -> None:
     )
 
 
-def _resolve_unique_substance_title(
-    session: Session,
-    mol: Chem.Mol,
-    raw_mol: Chem.Mol,
-    parent_inchikey: str,
-    idx: int,
-    total_mols: int,
-    name: str | None,
-    file_stem: str,
-) -> str:
-    """Determines a unique stereospecific Substance title without colliding on distinct InChIKeys."""
-    if total_mols == 1 and name:
-        base_title = name.strip()
-    elif raw_mol.HasProp("_Name") and raw_mol.GetProp("_Name").strip():
-        base_title = raw_mol.GetProp("_Name").strip()
-    elif name:
-        base_title = f"{name}_{idx:05d}"
-    else:
-        base_title = f"{file_stem}_{idx:05d}"
-
-    mol_title = base_title
-    collision = (
-        session.query(Substance)
-        .filter(Substance.name == mol_title, Substance.inchikey != parent_inchikey)
-        .first()
-    )
-    if collision:
-        stereo_suffix = _format_stereo_tag(mol, parent_inchikey)
-        mol_title = f"{mol_title}_{stereo_suffix}"
-        if (
-            session.query(Substance)
-            .filter(Substance.name == mol_title, Substance.inchikey != parent_inchikey)
-            .first()
-        ):
-            mol_title = f"{base_title}_{parent_inchikey.split('-')[1]}"
-    return mol_title
+PARALLEL_IMPORT_THRESHOLD: Final[int] = 200
+IMPORT_IO_WORKERS: Final[int] = 8
 
 
-def _read_sdf_molecules(target_path: Path) -> list[Chem.Mol]:
-    """Loads and validates all molecules from an input SDF file fail-fast."""
+def _split_sdf_blocks(target_path: Path) -> list[tuple[int, str]]:
+    """Reads an input SDF file and splits it into validated 1-based raw MolBlocks."""
     if not target_path.exists():
         raise FileNotFoundError(f"FATAL: File does not exist: {target_path}")
-    suppl = Chem.SDMolSupplier(str(target_path), removeHs=False, sanitize=False)
-    raw_mols: list[Chem.Mol] = []
-    for idx, m in enumerate(suppl, start=1):
-        if m is None:
-            raise ValueError(
-                f"FATAL: Corrupted molecular record at index {idx} in {target_path}"
-            )
-        raw_mols.append(m)
-    if not raw_mols:
+    raw_text = target_path.read_text(encoding="utf-8", errors="replace")
+    raw_chunks = raw_text.split("$$$$")
+    blocks: list[tuple[int, str]] = []
+    for chunk in raw_chunks:
+        cleaned = chunk.lstrip("\r\n")
+        if not cleaned.strip():
+            continue
+        blocks.append((len(blocks) + 1, cleaned))
+    if not blocks:
         raise ValueError(
             f"FATAL: No valid molecules could be parsed from {target_path}"
         )
-    return raw_mols
+    return blocks
+
+
+def _extract_block_identity(
+    task: tuple[int, str, int, str | None, str],
+) -> tuple[int, str, str, str, str, str]:
+    """
+    Worker function for parallel CPU identity extraction.
+    Strictly preserves input 3D/2D stereochemistry while skipping redundant microstate hashing.
+    """
+    idx, block_text, total_mols, name_arg, file_stem = task
+    raw_mol = Chem.MolFromMolBlock(block_text, removeHs=False, sanitize=False)
+    if raw_mol is None:
+        raise ValueError(f"FATAL: Corrupted molecular record at index {idx}!")
+
+    parent_inchikey, parent_smiles, _, _ = get_mol_identity(raw_mol)
+    if total_mols == 1 and name_arg:
+        base_title = name_arg.strip()
+    elif raw_mol.HasProp("_Name") and raw_mol.GetProp("_Name").strip():
+        base_title = raw_mol.GetProp("_Name").strip()
+    elif name_arg:
+        base_title = f"{name_arg}_{idx:05d}"
+    else:
+        base_title = f"{file_stem}_{idx:05d}"
+
+    stereo_suffix = _format_stereo_tag(raw_mol, parent_inchikey)
+    return idx, parent_inchikey, parent_smiles, base_title, stereo_suffix, block_text
+
+
+def _resolve_title_in_memory(
+    base_title: str,
+    stereo_suffix: str,
+    parent_inchikey: str,
+    name_to_ik: dict[str, str],
+) -> str:
+    """Resolves a unique stereospecific Substance title in O(1) against in-memory lookups."""
+    mol_title = base_title
+    if mol_title in name_to_ik and name_to_ik[mol_title] != parent_inchikey:
+        mol_title = f"{base_title}_{stereo_suffix}"
+        if mol_title in name_to_ik and name_to_ik[mol_title] != parent_inchikey:
+            mol_title = f"{base_title}_{parent_inchikey.split('-')[1]}"
+    name_to_ik[mol_title] = parent_inchikey
+    return mol_title
+
+
+def _stamp_and_write_sharded_sdf(
+    task: tuple[Path, str, str, bool],
+) -> str:
+    """
+    Writes `substances/<ik[:2]>/<ik>/LIG_base.sdf` (only if missing or `--force`) with
+    canonical line-1 molecule title and returns its SHA-256 hex digest.
+    """
+    base_sdf, mol_title, block_text, force = task
+    if base_sdf.exists() and not force:
+        return hashlib.sha256(base_sdf.read_bytes()).hexdigest()
+
+    base_sdf.parent.mkdir(parents=True, exist_ok=True)
+    lines = block_text.splitlines()
+    if lines:
+        lines[0] = mol_title
+    stamped_text = "\n".join(lines).rstrip("\r\n") + "\n$$$$\n"
+    payload = stamped_text.encode("utf-8")
+    base_sdf.write_bytes(payload)
+    return hashlib.sha256(payload).hexdigest()
 
 
 def add_ligand(
@@ -818,108 +852,82 @@ def add_ligand(
 ) -> None:
     """
     Imports chemical substances (SDF) independently into the 3NF `Substance` table
-    (deduplicated strictly once by Neutral Standard InChIKey) and associates them
-    Many-to-Many with a named `Library` tag via `library_substances`.
-    Existing substances retain their prepared state unless `--force` is passed.
+    (deduplicated strictly once by Neutral Standard InChIKey), stores raw SDFs in a
+    2-character InChIKey-sharded tree (`substances/<ik[:2]>/<ik>/LIG_base.sdf`), and
+    associates them Many-to-Many with a named `Library` via a single bulk ACID transaction.
     """
     target_path = Path(path).resolve()
-    raw_mols = _read_sdf_molecules(target_path)
+    blocks = _split_sdf_blocks(target_path)
     effective_library = (
         library.strip() if library and library.strip() else target_path.stem
     )
-    session = get_session()
+    total_mols = len(blocks)
+    tasks = [
+        (idx, blk, total_mols, name, target_path.stem) for idx, blk in blocks
+    ]
 
-    lib_obj = session.query(Library).filter_by(name=effective_library).first()
-    if not lib_obj:
-        lib_obj = Library(name=effective_library)
-        session.add(lib_obj)
-        session.flush()
-
-    existing_lib_sub_ids: set[int] = {s.id for s in lib_obj.substances}
-    imported_new = 0
-    linked_existing = 0
-    already_in_library = 0
-    cwd = Path.cwd()
-
-    # STRICT STEREOCHEMICAL INVARIANT:
-    # Input stereochemistry (tetrahedral R/S centers and E/Z double-bond geometries)
-    # is taken strictly from the input structure and MUST NEVER be stripped or re-embedded.
-    for idx, raw_mol in enumerate(raw_mols, start=1):
-        mol = Chem.Mol(raw_mol)
-        (
-            parent_inchikey,
-            parent_smiles,
-            _,
-            _state_hash,
-            _isomeric_smiles,
-            _formal_charge,
-        ) = get_microstate_identity(mol)
-
-        mol_title = _resolve_unique_substance_title(
-            session=session,
-            mol=mol,
-            raw_mol=raw_mol,
-            parent_inchikey=parent_inchikey,
-            idx=idx,
-            total_mols=len(raw_mols),
-            name=name,
-            file_stem=target_path.stem,
-        )
-
-        mol.SetProp("_Name", mol_title)
-
-        sub_dir = cwd / "substances" / parent_inchikey
-        sub_dir.mkdir(parents=True, exist_ok=True)
-        clean_res = "LIG"
-        base_sdf = sub_dir / f"{clean_res}_base.sdf"
-        if not base_sdf.exists() or force:
-            with Chem.SDWriter(str(base_sdf)) as w:
-                w.write(mol)
-
-        ex_sub = session.query(Substance).filter_by(inchikey=parent_inchikey).first()
-        if ex_sub:
-            sub_entity = ex_sub
-            if force:
-                sub_entity.name = mol_title
-                sub_entity.smiles = parent_smiles
-                sub_entity.path_sdf = str(base_sdf.resolve())
-                sub_entity.state = "raw"
-            if sub_entity.id not in existing_lib_sub_ids:
-                sub_entity.libraries.append(lib_obj)
-                existing_lib_sub_ids.add(sub_entity.id)
-                linked_existing += 1
-            else:
-                already_in_library += 1
-        else:
-            sub_entity = Substance(
-                inchikey=parent_inchikey,
-                smiles=parent_smiles,
-                name=mol_title,
-                res_name=clean_res,
-                substance_type="ligand",
-                state="raw",
-                path_sdf=str(base_sdf.resolve()),
+    if total_mols >= PARALLEL_IMPORT_THRESHOLD:
+        raw_cpus = os.cpu_count()
+        cpu_workers = max(1, min(raw_cpus if raw_cpus is not None else 1, 16))
+        with ProcessPoolExecutor(max_workers=cpu_workers) as proc_pool:
+            extracted = list(
+                proc_pool.map(_extract_block_identity, tasks, chunksize=64)
             )
-            sub_entity.libraries.append(lib_obj)
-            session.add(sub_entity)
-            session.flush()
-            existing_lib_sub_ids.add(sub_entity.id)
-            imported_new += 1
+    else:
+        extracted = [_extract_block_identity(t) for t in tasks]
 
-        if (imported_new + linked_existing) % 500 == 0 and (
-            imported_new + linked_existing
-        ) > 0:
-            session.commit()
+    session = get_session()
+    try:
+        _, name_to_ik = load_existing_substance_lookups(session)
+        cwd = Path.cwd()
+        sub_root = cwd / "substances"
+        io_tasks: list[tuple[Path, str, str, bool]] = []
+        meta_rows: list[tuple[str, str, str, Path]] = []
 
-    session.commit()
-    session.close()
+        for _idx, parent_ik, parent_smi, base_title, stereo_suf, blk_txt in extracted:
+            mol_title = _resolve_title_in_memory(
+                base_title=base_title,
+                stereo_suffix=stereo_suf,
+                parent_inchikey=parent_ik,
+                name_to_ik=name_to_ik,
+            )
+            base_sdf = (sub_root / parent_ik[:2] / parent_ik / "LIG_base.sdf").resolve()
+            io_tasks.append((base_sdf, mol_title, blk_txt, force))
+            meta_rows.append((parent_ik, parent_smi, mol_title, base_sdf))
+
+        with ThreadPoolExecutor(max_workers=IMPORT_IO_WORKERS) as io_pool:
+            sha_digests = list(io_pool.map(_stamp_and_write_sharded_sdf, io_tasks))
+
+        upsert_rows = [
+            SubstanceUpsertRow(
+                inchikey=p_ik,
+                smiles=p_smi,
+                name=m_title,
+                res_name="LIG",
+                substance_type="ligand",
+                path_sdf=str(b_sdf),
+                sdf_sha256=digest,
+            )
+            for (p_ik, p_smi, m_title, b_sdf), digest in zip(
+                meta_rows, sha_digests, strict=True
+            )
+        ]
+        imported_new, linked_existing, already_in_library = (
+            bulk_upsert_library_substances(
+                session=session,
+                library_name=effective_library,
+                rows=upsert_rows,
+                force=force,
+            )
+        )
+    finally:
+        session.close()
+
     console.print(
         f"[bold green]✓ Library '{effective_library}': {imported_new} new substance(s) imported, "
         f"{linked_existing} existing substance(s) linked[/bold green] "
         f"[dim]({already_in_library} already in library)[/dim]"
     )
-
-
 def add_traj(
     system: str,
     tpr: str,

@@ -35,7 +35,7 @@ from core.db.models import (
     library_substances,
 )
 
-SCHEMA_VERSION: Final[int] = 7
+SCHEMA_VERSION: Final[int] = 8
 
 
 def _backfill_substance_state_metadata(conn: Connection) -> None:
@@ -369,4 +369,26 @@ def migrate_schema(engine: Engine) -> None:
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_substance_state_hash "
                     "ON substance_states(substance_id, state_hash)"
                 )
+        sub_cols_v8 = {
+            row[1]
+            for row in conn.exec_driver_sql(
+                "PRAGMA table_info(substances)"
+            ).fetchall()
+        }
+        if sub_cols_v8 and "sdf_sha256" not in sub_cols_v8:
+            conn.exec_driver_sql(
+                "ALTER TABLE substances ADD COLUMN sdf_sha256 VARCHAR(64)"
+            )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_lib_subs_sub "
+            "ON library_substances (substance_id, library_id)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_dp_cache_cover "
+            "ON docked_poses (receptor_frame_id, engine, param_hash, substance_id, mode_index)"
+        )
+        conn.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_drp_pose "
+            "ON docking_run_poses (docked_pose_id, docking_run_id)"
+        )
         conn.exec_driver_sql(f"PRAGMA user_version = {SCHEMA_VERSION}")

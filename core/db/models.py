@@ -32,6 +32,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Table,
@@ -61,10 +62,18 @@ def set_sqlite_pragma(
     dbapi_connection: sqlite3.Connection,
     _connection_record: ConnectionPoolEntry,
 ) -> None:
-    """Enforces foreign-key constraints and lock busy_timeout on every SQLite connection."""
+    """
+    Enforces 3NF foreign-key constraints, WAL concurrency, and high-throughput
+    memory/cache tuning on every SQLite connection.
+    """
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.execute("PRAGMA busy_timeout=30000")
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA cache_size=-131072")
+    cursor.execute("PRAGMA temp_store=MEMORY")
+    cursor.execute("PRAGMA mmap_size=536870912")
     cursor.close()
 
 
@@ -98,6 +107,7 @@ library_substances: Final[Table] = Table(
         ForeignKey("substances.id", ondelete="CASCADE"),
         primary_key=True,
     ),
+    Index("ix_lib_subs_sub", "substance_id", "library_id"),
 )
 
 
@@ -215,6 +225,7 @@ class Substance(Base):
     state: Mapped[str] = mapped_column(String, default="raw", nullable=False)
     path_mae: Mapped[str | None] = mapped_column(String, nullable=True)
     path_sdf: Mapped[str | None] = mapped_column(String, nullable=True)
+    sdf_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )
@@ -635,6 +646,14 @@ class DockedPose(Base):
             "mode_index",
             name="uq_docked_pose_cache",
         ),
+        Index(
+            "ix_dp_cache_cover",
+            "receptor_frame_id",
+            "engine",
+            "param_hash",
+            "substance_id",
+            "mode_index",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -678,6 +697,9 @@ class DockingRunPose(Base):
     """
 
     __tablename__ = "docking_run_poses"
+    __table_args__ = (
+        Index("ix_drp_pose", "docked_pose_id", "docking_run_id"),
+    )
 
     docking_run_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("docking_runs.id", ondelete="CASCADE"), primary_key=True

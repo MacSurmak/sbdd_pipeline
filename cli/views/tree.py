@@ -23,8 +23,6 @@ from sqlalchemy.orm import Session
 from core.db import (
     ClusteringRun,
     DockedPose,
-    DockingRun,
-    DockingRunPose,
     EpikRunState,
     Library,
     MmpbsaRun,
@@ -37,6 +35,8 @@ from core.db import (
     Trajectory,
     get_session,
     library_substances,
+    query_docking_run_tree_stats,
+    query_library_docking_summary,
 )
 
 console: Final[Console] = Console()
@@ -318,30 +318,24 @@ def print_tree(
                                     f"Basin #{cl.cluster_rank} ({cl.population_fraction * 100:.1f}%, {cl.frame_count} frames, medoid: {cl.medoid_replicate}@{cl.medoid_time_ns:.1f}ns){dg_str}"
                                 )
 
-    dock_runs = session.query(DockingRun).order_by(DockingRun.created_at).all()
-    if dock_runs:
+    run_rows, run_totals, frame_breakdown = query_docking_run_tree_stats(session)
+    if run_rows:
         d_branch = root_tree.add(
             "[bold magenta]Analytical Docking Runs (3NF)[/bold magenta]"
         )
-        for dr in dock_runs:
-            dr_poses = dr.docked_poses
-            total_poses = len(dr_poses)
-            frames_set = sorted(
-                list({dp.receptor_frame.name for dp in dr_poses})
+        for run_id, run_name, run_mode in run_rows:
+            f_cnt, s_cnt, total_poses = (
+                run_totals[run_id] if run_id in run_totals else (0, 0, 0)
             )
-            subs_set = sorted(list({dp.substance.name for dp in dr_poses}))
             dr_node = d_branch.add(
-                f"[bold cyan]{dr.name}[/bold cyan] [dim](mode={dr.mode}, {len(frames_set)} frame(s) x {len(subs_set)} substance(s), {total_poses} total modes)[/dim]"
+                f"[bold cyan]{run_name}[/bold cyan] [dim](mode={run_mode}, {f_cnt} frame(s) x {s_cnt} substance(s), {total_poses} total modes)[/dim]"
             )
-            for f_name in frames_set:
-                f_poses = [
-                    dp for dp in dr_poses if dp.receptor_frame.name == f_name
-                ]
-                u_count = sum(1 for dp in f_poses if dp.engine == "unidock")
-                g_count = sum(1 for dp in f_poses if dp.engine == "glide")
+            for f_stat in (
+                frame_breakdown[run_id] if run_id in frame_breakdown else []
+            ):
                 dr_node.add(
-                    f"Frame [cyan]{f_name}[/cyan]: {len({dp.substance_id for dp in f_poses})} substance(s) "
-                    f"[dim](UniDock: {u_count} modes, Glide: {g_count} modes)[/dim]"
+                    f"Frame [cyan]{f_stat.frame_name}[/cyan]: {f_stat.substance_count} substance(s) "
+                    f"[dim](UniDock: {f_stat.unidock_modes} modes, Glide: {f_stat.glide_modes} modes)[/dim]"
                 )
 
     sub_branch = root_tree.add(
@@ -390,6 +384,9 @@ def print_tree(
         pool_branch = sub_branch.add(
             f"[bold cyan]Screening Libraries (M2M)[/bold cyan] [dim]({len(lib_stats)} library(ies))[/dim]"
         )
+        lib_dock_map = query_library_docking_summary(
+            session, [int(r[0]) for r in lib_stats]
+        )
 
         for lib_id, lib_name, total_subs, ready_subs, raw_subs in lib_stats:
             total_cnt = int(total_subs) if total_subs is not None else 0
@@ -402,20 +399,7 @@ def print_tree(
             )
 
             docking_summary = (
-                session.query(
-                    DockingRun.name,
-                    func.count(func.distinct(DockedPose.substance_id)),
-                    func.count(DockedPose.id),
-                )
-                .join(DockingRunPose, DockingRunPose.docking_run_id == DockingRun.id)
-                .join(DockedPose, DockedPose.id == DockingRunPose.docked_pose_id)
-                .join(
-                    library_substances,
-                    library_substances.c.substance_id == DockedPose.substance_id,
-                )
-                .filter(library_substances.c.library_id == lib_id)
-                .group_by(DockingRun.name)
-                .all()
+                lib_dock_map[int(lib_id)] if int(lib_id) in lib_dock_map else []
             )
 
             should_expand = bool(lib_filter) or (total_cnt <= 5)
@@ -427,8 +411,8 @@ def print_tree(
 
             if docking_summary:
                 d_info = ", ".join(
-                    f"'{run_n}' ({s_cnt}/{total_cnt} subs, {m_cnt} modes)"
-                    for run_n, s_cnt, m_cnt in docking_summary
+                    f"'{item.run_name}' ({item.substance_count}/{total_cnt} subs, {item.mode_count} modes)"
+                    for item in docking_summary
                 )
                 lib_node.add(f"[magenta]Docking Evaluation:[/magenta] {d_info}")
             else:
