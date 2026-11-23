@@ -50,7 +50,6 @@ def main() -> None:
     parser.add_argument("--epik_penalties", required=True, choices=["true", "false"])
     parser.add_argument("--autobox_add", type=float, required=True)
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--gnina_enabled", required=True, choices=["true", "false"])
     parser.add_argument("--out_sdf", required=True)
     parser.add_argument("--out_log", required=True)
     args = parser.parse_args()

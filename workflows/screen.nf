@@ -58,12 +58,13 @@ workflow SCREEN_WF {
     ch_cof_maes = ch_targets.map { meta, pdb, mae, rsdf, rmae, isdf, imae, csdf, cmae -> [meta, cmae] }
 
     // 2. Independently batch pre-prepared ligands for Uni-Dock (.sdf) and Glide (.maegz)
-    ch_dock_plan_file = Channel.fromPath(params.dock_plan, checkIfExists: true)
+    if (!planData.ligands_plan) { error "FATAL: Required field 'ligands_plan' missing in ${params.dock_plan}!" }
+    ch_ligands_plan_file = Channel.fromPath(planData.ligands_plan, checkIfExists: true)
 
     if (cfg.dock_engine in ["unidock", "both"]) {
         BATCH_UNIDOCK_LIGANDS(
             params.project_name,
-            ch_dock_plan_file,
+            ch_ligands_plan_file,
             cfg.unidock_batch_size
         )
         ch_unidock_manifest = BATCH_UNIDOCK_LIGANDS.out.manifest.flatMap { mf ->
@@ -90,7 +91,7 @@ workflow SCREEN_WF {
     if (cfg.dock_engine in ["glide", "both"]) {
         BATCH_GLIDE_LIGANDS(
             params.project_name,
-            ch_dock_plan_file,
+            ch_ligands_plan_file,
             cfg.glide_batch_size
         )
         ch_glide_manifest = BATCH_GLIDE_LIGANDS.out.manifest.flatMap { mf ->

@@ -37,6 +37,13 @@ type LigandPlanEntry = dict[str, str | int | bool]
 console: Final[Console] = Console()
 
 
+def _write_text_if_changed(path: Path, content: str) -> None:
+    """Writes text atomically only when content differs, preserving mtime for Nextflow lenient cache."""
+    if path.exists() and path.read_text(encoding="utf-8") == content:
+        return
+    path.write_text(content, encoding="utf-8")
+
+
 def _build_receptor_plan_entry(
     r: ReceptorFrame, ref_pose: Pose, cof_poses: list[Pose]
 ) -> ReceptorPlanEntry:
@@ -685,9 +692,15 @@ def run_dock(
         f"[bold cyan]Cross-Docking Matrix Plan generated: {len(frames)} Receptor Frame(s) × {len(ligands)} Stereospecific Substance(s)[/bold cyan]"
     )
 
+    ligands_plan_file = cwd / "dock_ligands.json"
+    _write_text_if_changed(
+        ligands_plan_file,
+        json.dumps({"mode": "matrix", "ligands": plan["ligands"]}, indent=2),
+    )
+    plan["ligands_plan"] = str(ligands_plan_file.resolve())
+
     plan_file = cwd / "dock_plan.json"
-    with open(plan_file, "w", encoding="utf-8") as f:
-        json.dump(plan, f, indent=2)
+    _write_text_if_changed(plan_file, json.dumps(plan, indent=2))
     (cwd / "dock_receipt.tsv").unlink(missing_ok=True)
 
     configs = load_project_configs(cwd)
@@ -831,9 +844,15 @@ def run_redock(
         f"[bold green]✓ 1-to-1 Redocking Mode: Matched {len(active_frames)} receptor frame(s) directly to their native ligands.[/bold green]"
     )
 
+    ligands_plan_file = cwd / "redock_ligands.json"
+    _write_text_if_changed(
+        ligands_plan_file,
+        json.dumps({"mode": "self", "ligands": plan["ligands"]}, indent=2),
+    )
+    plan["ligands_plan"] = str(ligands_plan_file.resolve())
+
     plan_file = cwd / "redock_plan.json"
-    with open(plan_file, "w", encoding="utf-8") as f:
-        json.dump(plan, f, indent=2)
+    _write_text_if_changed(plan_file, json.dumps(plan, indent=2))
     (cwd / "dock_receipt.tsv").unlink(missing_ok=True)
 
     nf_args = build_nextflow_args(configs, cwd, entrypoint="screen")
