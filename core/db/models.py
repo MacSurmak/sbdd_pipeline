@@ -614,7 +614,6 @@ class DockedPose(Base):
     lig_strain_energy: Mapped[float | None] = mapped_column(Float, nullable=True)
     insitu_rmsd: Mapped[float | None] = mapped_column(Float, nullable=True)
     cross_engine_rmsd: Mapped[float | None] = mapped_column(Float, nullable=True)
-    consensus_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     path_sdf: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False

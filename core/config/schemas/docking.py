@@ -200,7 +200,6 @@ def build_rescore_config_dict(config: ConfigDict) -> ConfigDict:
 
     metric = str(rescore_cfg["ranking_metric"]).strip().lower()
     valid_metrics = (
-        "ultimate_score",
         "unidock_vina",
         "glide",
         "cnn_affinity",

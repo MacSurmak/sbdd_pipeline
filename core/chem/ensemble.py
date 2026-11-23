@@ -134,47 +134,23 @@ def compute_pair_symmetry_rmsd(
     return float(np.sqrt(max(0.0, best_sq)))
 
 
-def select_physical_pose_order(
-    energies: list[float],
-    mmgbsa_dgs: list[float | None],
-) -> list[int]:
+def select_physical_pose_order(energies: list[float]) -> list[int]:
     """
     Computes the 0-based sorting permutation of poses within a single substance
-    strictly by physical energy:
-      - If Prime MM-GBSA energies (`mmgbsa_dgs`) are present, orders by `mmgbsa_dg`
-        (ascending, tie-broken by docking `energy`).
-      - Otherwise, orders strictly by physical docking `energy` (`UniDock_Vina` or
-        `GlideScore`, ascending).
-    CNNscore and CNNaffinity are never used to reorder poses within a substance.
+    strictly by physical docking energy (`UniDock_Vina` or `GlideScore`, ascending).
+    Auxiliary metrics (CNNscore, CNNaffinity, MM-GBSA) never reorder poses.
     """
     n_p = len(energies)
     if n_p <= 1:
         return list(range(n_p))
-
-    if any(dg is not None for dg in mmgbsa_dgs):
-        return sorted(
-            range(n_p),
-            key=lambda i: (
-                mmgbsa_dgs[i] if mmgbsa_dgs[i] is not None else float("inf"),
-                energies[i],
-                i,
-            ),
-        )
-
     return sorted(range(n_p), key=lambda i: (energies[i], i))
 
 
-def rank_poses_by_percentile(poses: list[PoseRecord]) -> list[PoseRecord]:
-    """
-    Orders PoseRecord instances of a single substance within an engine strictly
-    by physical energy (`mmgbsa_dg` when evaluated, otherwise docking `energy`).
-    """
+def rank_poses_by_docking_energy(poses: list[PoseRecord]) -> list[PoseRecord]:
+    """Orders PoseRecord instances strictly by ascending physical docking energy."""
     if len(poses) <= 1:
         return list(poses)
-    order = select_physical_pose_order(
-        energies=[p.energy for p in poses],
-        mmgbsa_dgs=[p.mmgbsa_dg for p in poses],
-    )
+    order = select_physical_pose_order(energies=[p.energy for p in poses])
     return [poses[i] for i in order]
 
 
@@ -315,7 +291,7 @@ def index_engine_poses_from_sdf(
 
     trimmed: dict[str, list[PoseRecord]] = {}
     for title, p_list in raw_by_title.items():
-        ranked = rank_poses_by_percentile(p_list)
+        ranked = rank_poses_by_docking_energy(p_list)
         trimmed[title] = ranked[:MAX_ENSEMBLE_MODES_PER_ENGINE]
 
     return trimmed
@@ -328,16 +304,15 @@ def evaluate_substance_pose_ensemble(
     automorphisms: list[tuple[int, ...]],
 ) -> SubstanceClusterSummary:
     """
-    Selects the top-ranked pose for each active engine (Glide and/or Uni-Dock) via
-    `rank_poses_by_percentile` without clustering or arbitrary weights. When both
-    engines are present, computes symmetry-aware heavy-atom RMSD between the best
-    Glide pose and best Uni-Dock pose strictly for informational display.
+    Selects the lowest-energy docking pose for each active engine (Glide and/or Uni-Dock)
+    strictly by docking energy. When both engines are present, computes symmetry-aware
+    heavy-atom RMSD strictly for informational display.
     """
     n_g = len(glide_poses)
     n_u = len(unidock_poses)
 
-    ranked_g = rank_poses_by_percentile(glide_poses) if n_g > 0 else []
-    ranked_u = rank_poses_by_percentile(unidock_poses) if n_u > 0 else []
+    ranked_g = rank_poses_by_docking_energy(glide_poses) if n_g > 0 else []
+    ranked_u = rank_poses_by_docking_energy(unidock_poses) if n_u > 0 else []
 
     win_g = ranked_g[0] if ranked_g else None
     win_u = ranked_u[0] if ranked_u else None

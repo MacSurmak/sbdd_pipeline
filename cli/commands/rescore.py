@@ -52,18 +52,8 @@ console: Final[Console] = Console()
 def _score_pose_for_ranking(dp: DockedPose, metric: str) -> float:
     """
     Computes a unified ascending sort key (lower is better) for a `DockedPose` record
-    according to `rescore.ranking_metric`.
+    according to `prime_mmgbsa.ranking_metric`.
     """
-    if metric == "ultimate_score":
-        if dp.consensus_score is not None and math.isfinite(dp.consensus_score):
-            return -float(dp.consensus_score)
-        if dp.insitu_rmsd is not None and math.isfinite(dp.insitu_rmsd):
-            return float(dp.insitu_rmsd)
-        if dp.vina_affinity is not None and math.isfinite(dp.vina_affinity):
-            return float(dp.vina_affinity)
-        if dp.glide_score is not None and math.isfinite(dp.glide_score):
-            return float(dp.glide_score)
-        return float("inf")
     if metric == "unidock_vina":
         return (
             float(dp.vina_affinity)
@@ -88,7 +78,7 @@ def _score_pose_for_ranking(dp: DockedPose, metric: str) -> float:
             if (dp.cnn_score is not None and math.isfinite(dp.cnn_score))
             else float("inf")
         )
-    return float("inf")
+    raise ValueError(f"FATAL: Unsupported ranking metric '{metric}'!")
 
 
 def _select_frame_poses_for_rescore(
@@ -138,26 +128,22 @@ def _select_frame_poses_for_rescore(
 
 def _select_best_rescored_pose(dp_list: list[DockedPose]) -> DockedPose:
     """
-    Selects the winning pose among the rescored modes (1..K) of a single substance
-    and engine strictly by physical energy (`mmgbsa_dg_bind`, tie-broken by
-    docking energy).
+    Selects the winning pose among the modes (1..K) of a single substance
+    and engine strictly by physical docking energy (UniDock_Vina or GlideScore).
     """
     if len(dp_list) == 1:
         return dp_list[0]
     energies = [
-        float(p.glide_score)
-        if p.glide_score is not None
+        float(p.vina_affinity)
+        if p.vina_affinity is not None
         else (
-            float(p.vina_affinity)
-            if p.vina_affinity is not None
+            float(p.glide_score)
+            if p.glide_score is not None
             else float("inf")
         )
         for p in dp_list
     ]
-    order = select_physical_pose_order(
-        energies=energies,
-        mmgbsa_dgs=[p.mmgbsa_dg_bind for p in dp_list],
-    )
+    order = select_physical_pose_order(energies=energies)
     return dp_list[order[0]]
 
 
@@ -165,11 +151,9 @@ def _recompute_and_render_docking_run(
     session: Session, cwd: Path, dock_run: DockingRun
 ) -> None:
     """
-    Recomputes the unified percentile consensus ranking strictly over the substances
-    and poses that underwent Prime MM-GBSA rescoring, delegates all table exports
-    (`ranking.csv`, `docking_combined_raw.csv`, `cross_frame_matrix.csv`, `summary.json`)
-    to `workers.docking.summarize.export_ranking_tables`, updates `DockedPose.consensus_score`
-    in 3NF SQLite, and renders the summary table via `cli.views.tables`.
+    Exports updated tables (`ranking.csv`, `docking_combined_raw.csv`, `cross_frame_matrix.csv`,
+    `summary.json`) strictly ranked by physical docking energy with MM-GBSA attached as an
+    informational metric, and renders the summary table via `cli.views.tables`.
     """
     rescored_dps = [
         dp for dp in dock_run.docked_poses if dp.mmgbsa_dg_bind is not None
@@ -292,8 +276,6 @@ def _recompute_and_render_docking_run(
                 "Frame": f_name,
                 "Glide_Modes": len(g_list),
                 "UniDock_Modes": len(u_list),
-                "Glide_Best_Mode": g_best.mode_index if g_best else None,
-                "UniDock_Best_Mode": u_best.mode_index if u_best else None,
                 "GlideScore": g_best.glide_score if g_best else None,
                 "Glide_CNNscore": g_best.cnn_score if g_best else None,
                 "Glide_CNNaffinity": g_best.cnn_affinity if g_best else None,
@@ -328,24 +310,6 @@ def _recompute_and_render_docking_run(
     )
 
     sorted_records = df_sorted.to_dict(orient="records")
-    ult_by_pair: dict[tuple[str, str], float] = {}
-    for rec in sorted_records:
-        ult_by_pair[(str(rec["Frame"]), str(rec["Title"]))] = round(
-            float(rec["Ultimate_Score"]), 3
-        )
-
-    for (f_name, s_name), eng_map in by_pair.items():
-        if (f_name, s_name) in ult_by_pair:
-            u_sc = ult_by_pair[(f_name, s_name)]
-            for dp_list in eng_map.values():
-                for dp in dp_list:
-                    dp.consensus_score = u_sc
-    session.commit()
-
-    def _opt_int(val: float | int | str | bool | None) -> int | None:
-        if val is None or (isinstance(val, float) and not math.isfinite(val)):
-            return None
-        return int(float(str(val)))
 
     def _opt_float(val: float | int | str | bool | None) -> float | None:
         if val is None:
@@ -359,8 +323,6 @@ def _recompute_and_render_docking_run(
             {
                 "frame": str(rec["Frame"]),
                 "title": str(rec["Title"]),
-                "g_mode": _opt_int(rec["Glide_Best_Mode"] if "Glide_Best_Mode" in rec else None),
-                "u_mode": _opt_int(rec["UniDock_Best_Mode"] if "UniDock_Best_Mode" in rec else None),
                 "g_score": _opt_float(rec["GlideScore"] if "GlideScore" in rec else None),
                 "g_cnn_sc": _opt_float(rec["Glide_CNNscore"] if "Glide_CNNscore" in rec else None),
                 "g_cnn_aff": _opt_float(rec["Glide_CNNaffinity"] if "Glide_CNNaffinity" in rec else None),
@@ -370,7 +332,6 @@ def _recompute_and_render_docking_run(
                 "u_cnn_aff": _opt_float(rec["UniDock_CNNaffinity"] if "UniDock_CNNaffinity" in rec else None),
                 "u_mmgbsa": _opt_float(rec["UniDock_MMGBSA"] if "UniDock_MMGBSA" in rec else None),
                 "pair_rmsd": _opt_float(rec["Pose_RMSD"] if "Pose_RMSD" in rec else None),
-                "ult_score": float(rec["Ultimate_Score"]),
             }
         )
 
@@ -556,11 +517,10 @@ def run_rescore(
             f"FATAL: Execution receipt {receipt_file} was not generated by orchestrator!"
         )
 
-    # Reset previous MM-GBSA and consensus scores on this DockingRun so only the current rescored subset is active
+    # Reset previous MM-GBSA values on this DockingRun so only the current evaluated subset is active
     for dp in dock_run.docked_poses:
         dp.mmgbsa_dg_bind = None
         dp.lig_strain_energy = None
-        dp.consensus_score = None
     session.flush()
 
     updated_dp_ids: set[int] = set()

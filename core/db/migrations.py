@@ -31,7 +31,7 @@ from core.db.models import (
     TrajectoryCluster,
 )
 
-SCHEMA_VERSION: Final[int] = 5
+SCHEMA_VERSION: Final[int] = 6
 
 
 def _backfill_substance_state_metadata(conn: Connection) -> None:
@@ -241,9 +241,9 @@ def migrate_schema(engine: Engine) -> None:
             conn.exec_driver_sql(
                 "ALTER TABLE docked_poses ADD COLUMN cnn_affinity FLOAT"
             )
-        if dp_cols and "consensus_score" not in dp_cols:
+        if "consensus_score" in dp_cols:
             conn.exec_driver_sql(
-                "ALTER TABLE docked_poses ADD COLUMN consensus_score FLOAT"
+                "ALTER TABLE docked_poses DROP COLUMN consensus_score"
             )
         if dp_cols:
             conn.exec_driver_sql(

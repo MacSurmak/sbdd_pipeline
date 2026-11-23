@@ -17,12 +17,10 @@ ARCHITECTURAL ROLE & DRY CONSOLIDATION:
 """
 
 import argparse
-from collections import defaultdict
 import csv
 import json
 import math
 from pathlib import Path
-from typing import Dict
 import numpy as np
 import pandas as pd
 from rdkit import Chem
@@ -30,55 +28,11 @@ from core.chem.ensemble import (
     evaluate_substance_pose_ensemble,
     index_engine_poses_from_sdf,
 )
-from core.chem.formats.sdf import extract_mol_title
 
 
-def parse_glide_csv(csv_path: Path) -> Dict[str, Dict[str, float]]:
-    """Parses Glide docking CSV into `{title: {'GlideScore': best, 'Glide_Modes': count}}`."""
-    data: Dict[str, Dict[str, float]] = {}
-    counts: Dict[str, int] = {}
-    if not csv_path.exists():
-        return data
-    with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            raw_t = (
-                row["title"]
-                if ("title" in row and row["title"] is not None)
-                else (
-                    row["Title"]
-                    if ("Title" in row and row["Title"] is not None)
-                    else (
-                        row["s_m_title"]
-                        if ("s_m_title" in row and row["s_m_title"] is not None)
-                        else ""
-                    )
-                )
-            )
-            title = raw_t.strip()
-            if not title:
-                continue
-
-            score: float | None = None
-            for k in ("r_i_docking_score", "docking_score", "r_i_glide_gscore", "gscore"):
-                if k in row and row[k]:
-                    score = float(row[k])
-                    break
-            if score is not None:
-                counts[title] = (counts[title] + 1) if title in counts else 1
-                if title not in data or score < data[title]["GlideScore"]:
-                    data[title] = {
-                        "GlideScore": score,
-                        "Glide_Modes": float(counts[title]),
-                    }
-                else:
-                    data[title]["Glide_Modes"] = float(counts[title])
-    return data
-
-
-def parse_prime_csv(csv_path: Path) -> Dict[str, Dict[str, float]]:
+def parse_prime_csv(csv_path: Path) -> dict[str, dict[str, float]]:
     """Parses Prime MM-GBSA output CSV into `{title: {'MMGBSA': dg, 'Lig_Strain': strain}}`."""
-    data: Dict[str, Dict[str, float]] = {}
+    data: dict[str, dict[str, float]] = {}
     if not csv_path.exists():
         return data
     with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -100,7 +54,7 @@ def parse_prime_csv(csv_path: Path) -> Dict[str, Dict[str, float]]:
             title = raw_t.strip()
             if not title:
                 continue
-            props: Dict[str, float] = {}
+            props: dict[str, float] = {}
             for k, v in row.items():
                 if not k or not v:
                     continue
@@ -125,75 +79,6 @@ def parse_prime_csv(csv_path: Path) -> Dict[str, Dict[str, float]]:
                 )
                 if title not in data or cur_mmgbsa < prev_mmgbsa:
                     data[title] = props
-    return data
-
-
-def parse_gnina_sdf(sdf_path: Path, prefix: str) -> Dict[str, Dict[str, float]]:
-    """Parses docked or GNINA-rescored SDF files by best native physical energy."""
-    data: Dict[str, Dict[str, float]] = {}
-    best_native_energy: Dict[str, float] = {}
-    mode_counts: Dict[str, int] = {}
-    if not sdf_path or not sdf_path.exists():
-        return data
-
-    suppl = Chem.SDMolSupplier(str(sdf_path), removeHs=False, sanitize=False)
-    for idx, mol in enumerate(suppl, start=1):
-        if mol is None:
-            raise ValueError(
-                f"FATAL: Corrupted molecule record at index {idx} in {sdf_path}"
-            )
-        title = extract_mol_title(mol)
-        props: Dict[str, float] = {}
-        native_glide: float | None = None
-        native_vina: float | None = None
-
-        for prop_name in mol.GetPropNames():
-            tag_clean = prop_name.strip().lower()
-            raw_val = mol.GetProp(prop_name).strip()
-            if not raw_val or raw_val.lower() == "nan":
-                continue
-
-            if tag_clean in ("r_i_docking_score", "docking_score", "r_i_glide_gscore"):
-                native_glide = float(raw_val)
-            elif tag_clean == "unidock_vina_score":
-                native_vina = float(raw_val.split()[0])
-                props[f"{prefix}Vina"] = native_vina
-            elif tag_clean in (
-                "cnnscore",
-                "cnnaffinity",
-                "minimizedaffinity",
-                "affinity",
-            ):
-                val = float(raw_val.split()[0])
-                if tag_clean == "cnnscore":
-                    props[f"{prefix}CNNscore"] = val
-                elif tag_clean == "cnnaffinity":
-                    props[f"{prefix}CNNaffinity"] = val
-                elif tag_clean in ("minimizedaffinity", "affinity"):
-                    if f"{prefix}Vina" not in props:
-                        props[f"{prefix}Vina"] = val
-                    if native_vina is None:
-                        native_vina = val
-
-        if props and title:
-            mode_counts[title] = (mode_counts[title] + 1) if title in mode_counts else 1
-            primary_e = (
-                native_glide
-                if native_glide is not None
-                else (native_vina if native_vina is not None else float("inf"))
-            )
-            prev_best = (
-                best_native_energy[title]
-                if title in best_native_energy
-                else float("inf")
-            )
-            if title not in data or primary_e < prev_best:
-                best_native_energy[title] = primary_e
-                props[f"{prefix}Modes"] = float(mode_counts[title])
-                data[title] = props
-            else:
-                data[title][f"{prefix}Modes"] = float(mode_counts[title])
-
     return data
 
 
@@ -240,40 +125,26 @@ def _load_glide_csv_score_lists(csv_path: Path) -> dict[str, list[float]]:
     return scores_by_title
 
 
-def calculate_consensus_score(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Computes `Ultimate_Score` (0-100) strictly from physical energy percentile ranks
-    (`UniDock_Vina`, `GlideScore`, `MMGBSA`). `CNNscore`, `CNNaffinity`, and `Pose_RMSD`
-    are preserved in the table purely as informational columns and never distort
-    `Ultimate_Score`.
-    """
-    pr_cols: list[str] = []
+def _resolve_primary_ranking_column(df: pd.DataFrame) -> str:
+    """Selects UniDock_Vina as the primary ranking energy (or GlideScore for Glide-only runs)."""
+    if "UniDock_Vina" in df.columns and bool(df["UniDock_Vina"].notna().any()):
+        return "UniDock_Vina"
+    if "GlideScore" in df.columns and bool(df["GlideScore"].notna().any()):
+        return "GlideScore"
+    raise ValueError(
+        "FATAL: Neither UniDock_Vina nor GlideScore contains valid energy values for ranking!"
+    )
 
-    for col_name, pr_name in (
-        ("GlideScore", "PR_Glide"),
-        ("UniDock_Vina", "PR_UniDock"),
-        ("Glide_MMGBSA", "PR_Glide_MMGBSA"),
-        ("UniDock_MMGBSA", "PR_UniDock_MMGBSA"),
-    ):
-        if col_name in df.columns and df[col_name].notna().any():
-            df[pr_name] = df[col_name].rank(ascending=False, pct=True)
-            pr_cols.append(pr_name)
 
-    if (
-        "PR_Glide_MMGBSA" not in pr_cols
-        and "PR_UniDock_MMGBSA" not in pr_cols
-        and "MMGBSA" in df.columns
-        and df["MMGBSA"].notna().any()
-    ):
-        df["PR_MMGBSA"] = df["MMGBSA"].rank(ascending=False, pct=True)
-        pr_cols.append("PR_MMGBSA")
-
-    if not pr_cols:
-        df["Ultimate_Score"] = 0.0
-        return df
-
-    df["Ultimate_Score"] = df[pr_cols].mean(axis=1, skipna=True) * 100.0
-    return df
+def _drop_empty_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Drops all 100%-empty columns and zero-count engine mode columns."""
+    cleaned = df.dropna(axis=1, how="all").copy()
+    for mode_col in ("Glide_Modes", "UniDock_Modes"):
+        if mode_col in cleaned.columns:
+            vals = pd.to_numeric(pd.Series(cleaned[mode_col]), errors="coerce").dropna()
+            if vals.empty or bool((vals <= 0).all()):
+                cleaned = cleaned.drop(columns=[mode_col])
+    return cleaned
 
 
 def export_ranking_tables(
@@ -284,9 +155,10 @@ def export_ranking_tables(
     unidock_rmsd_map: dict[tuple[str, str], float],
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Single Source of Truth table builder for both `sbdd dock` and `sbdd rescore`.
-    Computes `Ultimate_Score`, writes `docking_combined_raw.csv`, `cross_frame_matrix.csv`,
-    `ranking.csv`, `consensus_ranking.csv`, and `summary.json`, and returns `(df_raw, df_resolved)`.
+    Single Source of Truth table builder for docking campaigns.
+    Ranks strictly by physical docking energy (UniDock_Vina ascending, or GlideScore
+    for Glide-only runs), strips all empty columns, writes `docking_combined_raw.csv`,
+    `cross_frame_matrix.csv`, `ranking.csv`, and `summary.json`, and returns `(df_raw, df_resolved)`.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     if df.empty:
@@ -294,21 +166,19 @@ def export_ranking_tables(
             "FATAL: No records provided to export_ranking_tables!"
         )
 
-    df_scored = calculate_consensus_score(df.copy())
-    df_raw = df_scored.sort_values("Ultimate_Score", ascending=False).copy()
+    rank_col = _resolve_primary_ranking_column(df)
+    df_raw = _drop_empty_columns(
+        df.sort_values(rank_col, ascending=True, na_position="last").copy()
+    )
     df_raw.to_csv(out_dir / "docking_combined_raw.csv", index=False)
 
-    if "Ultimate_Score" in df_scored.columns and "Frame" in df_scored.columns:
-        matrix_df = df_scored.pivot_table(
-            index="Title", columns="Frame", values="Ultimate_Score", aggfunc="max"
+    if "Frame" in df_raw.columns:
+        matrix_df = df_raw.pivot_table(
+            index="Title", columns="Frame", values=rank_col, aggfunc="min"
         )
         matrix_df.to_csv(out_dir / "cross_frame_matrix.csv")
 
-    df_resolved = (
-        df_scored.sort_values("Ultimate_Score", ascending=False)
-        .drop_duplicates(subset=["Title"], keep="first")
-        .copy()
-    )
+    df_resolved = df_raw.drop_duplicates(subset=["Title"], keep="first").copy()
 
     if glide_rmsd_map or unidock_rmsd_map:
         glide_rmsds: list[float] = []
@@ -343,20 +213,18 @@ def export_ranking_tables(
         titles_lower = [str(v).lower() for v in df_resolved["Title"].tolist()]
         if native_lower in titles_lower:
             nat_idx = titles_lower.index(native_lower)
-            native_score = float(
-                np.asarray(df_resolved["Ultimate_Score"].to_numpy(), dtype=np.float64)[
-                    nat_idx
-                ]
+            native_energy = float(
+                np.asarray(df_resolved[rank_col].to_numpy(), dtype=np.float64)[nat_idx]
             )
-            df_resolved["Delta_to_Native"] = (
-                df_resolved["Ultimate_Score"] - native_score
-            )
+            if math.isfinite(native_energy):
+                df_resolved["Delta_to_Native"] = (
+                    df_resolved[rank_col] - native_energy
+                )
 
-    df_resolved = df_resolved.reset_index(drop=True)
+    df_resolved = _drop_empty_columns(df_resolved).reset_index(drop=True)
     df_resolved.index += 1
     df_resolved.index.name = "Rank"
 
-    df_resolved.to_csv(out_dir / "consensus_ranking.csv")
     df_resolved.to_csv(out_dir / "ranking.csv")
 
     raw_records = df_resolved.reset_index().to_dict(orient="records")
@@ -465,8 +333,6 @@ def cmd_summarize(args: argparse.Namespace) -> None:
                 "Frame": rec_id,
                 "Glide_Modes": c_sum.n_glide_modes,
                 "UniDock_Modes": c_sum.n_unidock_modes,
-                "Glide_Best_Mode": c_sum.glide_best_mode,
-                "UniDock_Best_Mode": c_sum.unidock_best_mode,
                 "GlideScore": c_sum.glide_score,
                 "Glide_CNNscore": c_sum.glide_cnn_score,
                 "Glide_CNNaffinity": c_sum.glide_cnn_affinity,
@@ -526,108 +392,14 @@ def cmd_summarize(args: argparse.Namespace) -> None:
     )
 
 
-def cmd_funnel(args: argparse.Namespace) -> None:
-    glide_by_frame: dict[str, list[Path]] = defaultdict(list)
-    for f_str in args.glide_csvs:
-        p = Path(f_str)
-        frame_id = p.stem.replace("_dock", "")
-        glide_by_frame[frame_id].append(p)
-
-    gnina_by_frame: dict[str, list[Path]] = defaultdict(list)
-    for f_str in args.gnina_sdfs:
-        p = Path(f_str)
-        frame_id = (
-            p.stem.replace("_glide_rescored", "")
-            .replace("_unidock_rescored", "")
-            .replace("_rescored", "")
-        )
-        gnina_by_frame[frame_id].append(p)
-
-    all_data: list[dict[str, str | float | None]] = []
-    for frame_id, g_csv_list in glide_by_frame.items():
-        glide_data: dict[str, dict[str, float]] = {}
-        for g_csv in g_csv_list:
-            glide_data.update(parse_glide_csv(g_csv))
-
-        resc_data: dict[str, dict[str, float]] = {}
-        resc_files = gnina_by_frame[frame_id] if frame_id in gnina_by_frame else []
-        for resc_sdf in resc_files:
-            resc_data.update(parse_gnina_sdf(resc_sdf, prefix="Resc_"))
-
-        for title, scores in glide_data.items():
-            resc_aff: float | None = None
-            if title in resc_data and "Resc_CNNaffinity" in resc_data[title]:
-                resc_aff = resc_data[title]["Resc_CNNaffinity"]
-            all_data.append(
-                {
-                    "Title": title,
-                    "Frame": frame_id,
-                    "GlideScore": scores["GlideScore"],
-                    "Resc_CNNaffinity": resc_aff,
-                }
-            )
-
-    df = pd.DataFrame(all_data)
-    if df.empty:
-        raise ValueError("FATAL: No docking data available to build funnel whitelist.")
-
-    df["PR_Glide"] = df["GlideScore"].rank(ascending=False, pct=True)
-    if df["Resc_CNNaffinity"].notna().any():
-        df["PR_CNN"] = (
-            df["Resc_CNNaffinity"].rank(ascending=True, pct=True).fillna(df["PR_Glide"])
-        )
-        df["Triage_Score"] = (df["PR_Glide"] + df["PR_CNN"]) / 2.0
-    else:
-        df["Triage_Score"] = df["PR_Glide"]
-
-    triage_records = df.sort_values("Triage_Score", ascending=False).to_dict(
-        orient="records"
-    )
-    best_by_title: dict[str, float] = {}
-    all_titles: set[str] = set()
-    for rec in triage_records:
-        t_str = str(rec["Title"])
-        sc_val = float(rec["Triage_Score"])
-        all_titles.add(t_str)
-        if t_str not in best_by_title or sc_val > best_by_title[t_str]:
-            best_by_title[t_str] = sc_val
-
-    scores_arr = np.asarray(list(best_by_title.values()), dtype=np.float64)
-    threshold = float(np.quantile(scores_arr, 1.0 - float(args.percentile_cutoff)))
-    passing_score = {t for t, sc in best_by_title.items() if sc >= threshold}
-    forced_set = set(args.benchmark_ligands) if args.benchmark_ligands else set()
-    if args.native_ligand:
-        forced_set.add(args.native_ligand)
-        for t in all_titles:
-            if args.native_ligand.lower() == t.lower():
-                forced_set.add(t)
-
-    kept_ligands = passing_score | (forced_set & all_titles)
-    top_k = int(args.top_k_frames)
-    kept_counts: dict[str, int] = {}
-    wl_rows: list[dict[str, str]] = []
-    for rec in triage_records:
-        t_str = str(rec["Title"])
-        if t_str not in kept_ligands:
-            continue
-        cur_c = kept_counts[t_str] if t_str in kept_counts else 0
-        if cur_c < top_k:
-            wl_rows.append({"Title": t_str, "Frame": str(rec["Frame"])})
-            kept_counts[t_str] = cur_c + 1
-
-    pd.DataFrame(wl_rows, columns=["Title", "Frame"]).to_csv(
-        Path(args.output), index=False
-    )
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Docking & Rescoring Consensus Aggregator"
+        description="Docking Results Aggregator (Ranked Strictly by Physical Docking Energy)"
     )
     parser.add_argument(
         "--mode",
         default="summarize",
-        choices=["summarize", "funnel"],
+        choices=["summarize"],
     )
     parser.add_argument("--docking_dir", default="")
     parser.add_argument("--plan", default="")
@@ -635,17 +407,9 @@ def main() -> None:
     parser.add_argument("--native_ligand", default="")
     parser.add_argument("--benchmark_ligands", nargs="*", default=[])
     parser.add_argument("--outdir", default=".")
-    parser.add_argument("--glide_csvs", nargs="*", default=[])
-    parser.add_argument("--gnina_sdfs", nargs="*", default=[])
-    parser.add_argument("--top_k_frames", type=int, default=3)
-    parser.add_argument("--percentile_cutoff", type=float, default=0.50)
-    parser.add_argument("--output", default="funnel_whitelist.csv")
     args = parser.parse_args()
 
-    if args.mode == "funnel":
-        cmd_funnel(args)
-    else:
-        cmd_summarize(args)
+    cmd_summarize(args)
 
 
 if __name__ == "__main__":

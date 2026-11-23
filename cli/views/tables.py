@@ -14,7 +14,6 @@ ARCHITECTURAL ROLE:
 =========================================================================================
 """
 
-import csv
 import json
 import math
 from pathlib import Path
@@ -47,24 +46,26 @@ def color_rmsd(val: float | None) -> str:
     return f"[bold red]{val:.2f}[/bold red]"
 
 
-def _is_numeric_str(val_str: str) -> bool:
-    s = val_str.strip()
-    if not s or s.lower() in ("nan", "inf", "-inf", "+inf", "-"):
-        return False
-    if s[0] in ("+", "-"):
-        s = s[1:]
-    parts = s.split(".")
-    if len(parts) > 2:
-        return False
-    return all(p.isdigit() for p in parts if p != "") and any(
-        p.isdigit() for p in parts
-    )
+def _has_row_value(
+    rows: list[dict[str, float | int | str | None]], key: str
+) -> bool:
+    return any(key in r and r[key] is not None for r in rows)
 
 
-def _csv_cell(row: dict[str, str], key: str) -> str:
-    if key in row and row[key] is not None and str(row[key]).strip() != "":
-        return str(row[key]).strip()
-    return "-"
+def _primary_docking_energy(
+    row: dict[str, float | int | str | None], prefer_unidock: bool
+) -> float:
+    if prefer_unidock:
+        if "u_vina" in row and row["u_vina"] is not None:
+            return float(row["u_vina"])
+        if "g_score" in row and row["g_score"] is not None:
+            return float(row["g_score"])
+        return float("inf")
+    if "g_score" in row and row["g_score"] is not None:
+        return float(row["g_score"])
+    if "u_vina" in row and row["u_vina"] is not None:
+        return float(row["u_vina"])
+    return float("inf")
 
 
 def render_screening_tables(
@@ -74,44 +75,51 @@ def render_screening_tables(
     total_modes_saved: int,
     ranking_csv_path: Path,
 ) -> None:
-    """Renders the per-frame campaign overview and Top-25 deduplicated hit tables."""
-    has_glide = any(r["g_score"] is not None for r in summary_rows)
-    has_unidock = any(r["u_vina"] is not None for r in summary_rows)
+    """
+    Renders per-frame overview and Top-25 unique substances ranked strictly by
+    physical docking energy (UniDock Vina ascending; GlideScore for Glide-only runs).
+    Strictly suppresses all empty optional columns.
+    """
+    has_glide = _has_row_value(summary_rows, "g_score")
+    has_unidock = _has_row_value(summary_rows, "u_vina")
     dual_engine = has_glide and has_unidock
+    has_g_cnn_sc = _has_row_value(summary_rows, "g_cnn_sc")
+    has_g_cnn_aff = _has_row_value(summary_rows, "g_cnn_aff")
+    has_u_cnn_sc = _has_row_value(summary_rows, "u_cnn_sc")
+    has_u_cnn_aff = _has_row_value(summary_rows, "u_cnn_aff")
+    has_any_cnn_sc = has_g_cnn_sc or has_u_cnn_sc
+    has_any_cnn_aff = has_g_cnn_aff or has_u_cnn_aff
+    has_g_mmgbsa = _has_row_value(summary_rows, "g_mmgbsa")
+    has_u_mmgbsa = _has_row_value(summary_rows, "u_mmgbsa")
+    has_any_mmgbsa = has_g_mmgbsa or has_u_mmgbsa
+    has_pair_rmsd = dual_engine and _has_row_value(summary_rows, "pair_rmsd")
 
     overview_table = Table(
         title=f"Virtual Screening Campaign Overview ('{run_name}')",
         show_header=True,
     )
     overview_table.add_column("Frame", style="bold cyan")
-    has_mmgbsa = any(
-        ("g_mmgbsa" in r and r["g_mmgbsa"] is not None)
-        or ("u_mmgbsa" in r and r["u_mmgbsa"] is not None)
-        for r in summary_rows
+    overview_table.add_column(
+        "Docked (Glide / UniDock)" if dual_engine else "Substances Docked",
+        justify="center",
     )
-
-    if dual_engine:
-        overview_table.add_column("Docked (Glide / UniDock)", justify="center")
+    if has_pair_rmsd:
         overview_table.add_column(
             "dRMSD <= 2.0 A (Info)", justify="center", style="bold green"
         )
+    if has_unidock:
+        overview_table.add_column("UniDock Vina (Best / Median)", justify="right")
+    if has_glide:
         overview_table.add_column("GlideScore (Best / Median)", justify="right")
-        overview_table.add_column("UniDock Vina (Best / Median)", justify="right")
+    if has_any_cnn_sc:
         overview_table.add_column(
             "CNNscore (Best / Median)", justify="right", style="magenta"
         )
-    elif has_unidock:
-        overview_table.add_column("Substances Docked", justify="center")
-        overview_table.add_column("UniDock Vina (Best / Median)", justify="right")
-        overview_table.add_column(
-            "CNNscore (Best / Median)", justify="right", style="magenta"
-        )
+    if has_any_cnn_aff:
         overview_table.add_column("CNNaffinity (Best / Median)", justify="right")
-    else:
-        overview_table.add_column("Substances Docked", justify="center")
-        overview_table.add_column("GlideScore (Best / Median)", justify="right")
+    if has_any_mmgbsa:
         overview_table.add_column(
-            "CNNscore (Best / Median)", justify="right", style="magenta"
+            "MM-GBSA (Best / Median)", justify="right", style="bold yellow"
         )
 
     for rec in receptors_plan:
@@ -134,77 +142,93 @@ def render_screening_tables(
             for v in (r["g_cnn_aff"], r["u_cnn_aff"])
             if v is not None
         ]
+        mmgbsa_vals = [
+            float(v)
+            for r in f_rows
+            for v in (
+                r["g_mmgbsa"] if "g_mmgbsa" in r else None,
+                r["u_mmgbsa"] if "u_mmgbsa" in r else None,
+            )
+            if v is not None
+        ]
 
-        g_stat_str = (
-            f"{min(g_vals):.2f} / {statistics.median(g_vals):.2f}" if g_vals else "-"
-        )
-        u_stat_str = (
-            f"{min(u_vals):.2f} / {statistics.median(u_vals):.2f}" if u_vals else "-"
-        )
-        cnn_stat_str = (
-            f"{max(cnn_sc_vals):.2f} / {statistics.median(cnn_sc_vals):.2f}"
-            if cnn_sc_vals
-            else "-"
-        )
-        aff_stat_str = (
-            f"{max(cnn_aff_vals):.2f} / {statistics.median(cnn_aff_vals):.2f}"
-            if cnn_aff_vals
-            else "-"
-        )
-
-        if dual_engine:
+        ov_cells: list[str] = [
+            f_name,
+            f"{len(g_vals)} / {len(u_vals)}"
+            if dual_engine
+            else str(len(u_vals) if has_unidock else len(g_vals)),
+        ]
+        if has_pair_rmsd:
             consensus_cnt = sum(1 for v in rmsd_vals if v <= 2.0)
             consensus_pct = (
                 (100.0 * consensus_cnt / len(rmsd_vals)) if rmsd_vals else 0.0
             )
-            consensus_str = (
+            ov_cells.append(
                 f"{consensus_cnt}/{len(rmsd_vals)} ({consensus_pct:.1f}%)"
                 if rmsd_vals
                 else "-"
             )
-            overview_table.add_row(
-                f_name,
-                f"{len(g_vals)} / {len(u_vals)}",
-                consensus_str,
-                g_stat_str,
-                u_stat_str,
-                cnn_stat_str,
+        if has_unidock:
+            ov_cells.append(
+                f"{min(u_vals):.2f} / {statistics.median(u_vals):.2f}"
+                if u_vals
+                else "-"
             )
-        elif has_unidock:
-            overview_table.add_row(
-                f_name,
-                str(len(u_vals)),
-                u_stat_str,
-                cnn_stat_str,
-                aff_stat_str,
+        if has_glide:
+            ov_cells.append(
+                f"{min(g_vals):.2f} / {statistics.median(g_vals):.2f}"
+                if g_vals
+                else "-"
             )
-        else:
-            overview_table.add_row(
-                f_name,
-                str(len(g_vals)),
-                g_stat_str,
-                cnn_stat_str,
+        if has_any_cnn_sc:
+            ov_cells.append(
+                f"{max(cnn_sc_vals):.2f} / {statistics.median(cnn_sc_vals):.2f}"
+                if cnn_sc_vals
+                else "-"
             )
+        if has_any_cnn_aff:
+            ov_cells.append(
+                f"{max(cnn_aff_vals):.2f} / {statistics.median(cnn_aff_vals):.2f}"
+                if cnn_aff_vals
+                else "-"
+            )
+        if has_any_mmgbsa:
+            ov_cells.append(
+                f"{min(mmgbsa_vals):.2f} / {statistics.median(mmgbsa_vals):.2f}"
+                if mmgbsa_vals
+                else "-"
+            )
+        overview_table.add_row(*ov_cells)
 
     best_by_title: dict[str, dict[str, float | int | str | None]] = {}
     for r in summary_rows:
         t_str = str(r["title"])
-        u_val = float(r["ult_score"]) if r["ult_score"] is not None else -1.0
+        e_val = _primary_docking_energy(r, prefer_unidock=has_unidock)
         if t_str not in best_by_title:
             best_by_title[t_str] = r
         else:
-            prev_raw = best_by_title[t_str]["ult_score"]
-            prev_u = float(prev_raw) if prev_raw is not None else -1.0
-            if u_val > prev_u:
+            prev_e = _primary_docking_energy(
+                best_by_title[t_str], prefer_unidock=has_unidock
+            )
+            if e_val < prev_e:
                 best_by_title[t_str] = r
 
     dedup_rows = sorted(
         list(best_by_title.values()),
-        key=lambda x: float(x["ult_score"]) if x["ult_score"] is not None else -1.0,
-        reverse=True,
+        key=lambda x: _primary_docking_energy(x, prefer_unidock=has_unidock),
     )
 
     top_k = min(25, len(dedup_rows))
+    top_rows = dedup_rows[:top_k]
+
+    top_has_u_cnn_sc = _has_row_value(top_rows, "u_cnn_sc")
+    top_has_u_cnn_aff = _has_row_value(top_rows, "u_cnn_aff")
+    top_has_u_mmgbsa = _has_row_value(top_rows, "u_mmgbsa")
+    top_has_g_cnn_sc = _has_row_value(top_rows, "g_cnn_sc")
+    top_has_g_cnn_aff = _has_row_value(top_rows, "g_cnn_aff")
+    top_has_g_mmgbsa = _has_row_value(top_rows, "g_mmgbsa")
+    top_has_rmsd = dual_engine and _has_row_value(top_rows, "pair_rmsd")
+
     table = Table(
         title=f"Top-{top_k} Unique Substances in Best Frame (Total DB Modes: {total_modes_saved})",
         show_header=True,
@@ -213,111 +237,75 @@ def render_screening_tables(
     table.add_column("Best Frame", style="cyan")
     table.add_column("Substance", style="bold")
 
-    if dual_engine:
-        table.add_column("Best Mode (G/U)", justify="center", style="dim")
-        table.add_column("Glide Score", justify="right")
-        table.add_column("Glide CNNscore (aff)", justify="right")
-        if has_mmgbsa:
-            table.add_column("Glide MM-GBSA", justify="right", style="bold yellow")
-        table.add_column("UniDock Vina", justify="right")
-        table.add_column("UniDock CNNscore (aff)", justify="right")
-        if has_mmgbsa:
-            table.add_column("UniDock MM-GBSA", justify="right", style="bold yellow")
+    if has_unidock:
+        table.add_column("UniDock Vina (kcal/mol)", justify="right", style="bold green")
+        if top_has_u_cnn_sc:
+            table.add_column(
+                "UniDock CNNscore" if dual_engine else "CNNscore",
+                justify="right",
+                style="magenta",
+            )
+        if top_has_u_cnn_aff:
+            table.add_column(
+                "UniDock CNNaffinity" if dual_engine else "CNNaffinity (pKd)",
+                justify="right",
+            )
+        if top_has_u_mmgbsa:
+            table.add_column(
+                "UniDock MM-GBSA" if dual_engine else "MM-GBSA (kcal/mol)",
+                justify="right",
+                style="bold yellow",
+            )
+    if has_glide:
+        table.add_column("GlideScore (kcal/mol)", justify="right")
+        if top_has_g_cnn_sc:
+            table.add_column(
+                "Glide CNNscore" if dual_engine else "CNNscore",
+                justify="right",
+                style="magenta",
+            )
+        if top_has_g_cnn_aff:
+            table.add_column(
+                "Glide CNNaffinity" if dual_engine else "CNNaffinity (pKd)",
+                justify="right",
+            )
+        if top_has_g_mmgbsa:
+            table.add_column(
+                "Glide MM-GBSA" if dual_engine else "MM-GBSA (kcal/mol)",
+                justify="right",
+                style="bold yellow",
+            )
+    if top_has_rmsd:
         table.add_column("dRMSD (A)", justify="center")
-        table.add_column("Ultimate Score", justify="right", style="bold magenta")
 
-        for rank_idx, r in enumerate(dedup_rows[:top_k], start=1):
-            g_cnn_str = (
-                f"{float(r['g_cnn_sc']):.2f} ({float(r['g_cnn_aff']):.2f})"
-                if (r["g_cnn_sc"] is not None and r["g_cnn_aff"] is not None)
-                else format_metric(r["g_cnn_sc"])
-            )
-            u_cnn_str = (
-                f"{float(r['u_cnn_sc']):.2f} ({float(r['u_cnn_aff']):.2f})"
-                if (r["u_cnn_sc"] is not None and r["u_cnn_aff"] is not None)
-                else format_metric(r["u_cnn_sc"])
-            )
+    for rank_idx, r in enumerate(top_rows, start=1):
+        row_cells = [str(rank_idx), str(r["frame"]), str(r["title"])]
+        if has_unidock:
+            row_cells.append(format_metric(r["u_vina"]))
+            if top_has_u_cnn_sc:
+                row_cells.append(format_metric(r["u_cnn_sc"]))
+            if top_has_u_cnn_aff:
+                row_cells.append(format_metric(r["u_cnn_aff"]))
+            if top_has_u_mmgbsa:
+                row_cells.append(
+                    format_metric(r["u_mmgbsa"] if "u_mmgbsa" in r else None)
+                )
+        if has_glide:
+            row_cells.append(format_metric(r["g_score"]))
+            if top_has_g_cnn_sc:
+                row_cells.append(format_metric(r["g_cnn_sc"]))
+            if top_has_g_cnn_aff:
+                row_cells.append(format_metric(r["g_cnn_aff"]))
+            if top_has_g_mmgbsa:
+                row_cells.append(
+                    format_metric(r["g_mmgbsa"] if "g_mmgbsa" in r else None)
+                )
+        if top_has_rmsd:
             pair_rmsd_val = (
                 float(r["pair_rmsd"]) if r["pair_rmsd"] is not None else None
             )
-            modes_str = f"#{r['g_mode']} / #{r['u_mode']}"
-            row_cells = [
-                str(rank_idx),
-                str(r["frame"]),
-                str(r["title"]),
-                modes_str,
-                format_metric(r["g_score"]),
-                g_cnn_str,
-            ]
-            if has_mmgbsa:
-                row_cells.append(
-                    format_metric(r["g_mmgbsa"] if "g_mmgbsa" in r else None)
-                )
-            row_cells.extend([format_metric(r["u_vina"]), u_cnn_str])
-            if has_mmgbsa:
-                row_cells.append(
-                    format_metric(r["u_mmgbsa"] if "u_mmgbsa" in r else None)
-                )
-            row_cells.extend(
-                [color_rmsd(pair_rmsd_val), format_metric(r["ult_score"])]
-            )
-            table.add_row(*row_cells)
-    elif has_unidock:
-        table.add_column("Best Mode", justify="center", style="dim")
-        table.add_column("UniDock Vina (kcal/mol)", justify="right")
-        table.add_column("CNNscore (Validity)", justify="right", style="green")
-        table.add_column("CNNaffinity (pKd)", justify="right")
-        if has_mmgbsa:
-            table.add_column(
-                "MM-GBSA (kcal/mol)", justify="right", style="bold yellow"
-            )
-        table.add_column("Ultimate Score", justify="right", style="bold magenta")
-
-        for rank_idx, r in enumerate(dedup_rows[:top_k], start=1):
-            modes_str = f"#{r['u_mode']}"
-            row_cells = [
-                str(rank_idx),
-                str(r["frame"]),
-                str(r["title"]),
-                modes_str,
-                format_metric(r["u_vina"]),
-                format_metric(r["u_cnn_sc"]),
-                format_metric(r["u_cnn_aff"]),
-            ]
-            if has_mmgbsa:
-                row_cells.append(
-                    format_metric(r["u_mmgbsa"] if "u_mmgbsa" in r else None)
-                )
-            row_cells.append(format_metric(r["ult_score"]))
-            table.add_row(*row_cells)
-    else:
-        table.add_column("Best Mode", justify="center", style="dim")
-        table.add_column("Glide Score (kcal/mol)", justify="right")
-        table.add_column("CNNscore (Validity)", justify="right", style="green")
-        table.add_column("CNNaffinity (pKd)", justify="right")
-        if has_mmgbsa:
-            table.add_column(
-                "MM-GBSA (kcal/mol)", justify="right", style="bold yellow"
-            )
-        table.add_column("Ultimate Score", justify="right", style="bold magenta")
-
-        for rank_idx, r in enumerate(dedup_rows[:top_k], start=1):
-            modes_str = f"#{r['g_mode']}"
-            row_cells = [
-                str(rank_idx),
-                str(r["frame"]),
-                str(r["title"]),
-                modes_str,
-                format_metric(r["g_score"]),
-                format_metric(r["g_cnn_sc"]),
-                format_metric(r["g_cnn_aff"]),
-            ]
-            if has_mmgbsa:
-                row_cells.append(
-                    format_metric(r["g_mmgbsa"] if "g_mmgbsa" in r else None)
-                )
-            row_cells.append(format_metric(r["ult_score"]))
-            table.add_row(*row_cells)
+            row_cells.append(color_rmsd(pair_rmsd_val))
+        table.add_row(*row_cells)
 
     console.print(
         f"\n[bold green]✓ Virtual Screening Run '{run_name}' saved to 3NF DB ({total_modes_saved} records across {len(summary_rows)} pair(s), 0 Systems spammed).[/bold green]\n"
@@ -336,40 +324,45 @@ def render_redocking_table(
     total_modes_saved: int,
 ) -> None:
     """
-    Renders the 1-to-1 redocking validation table with In-Situ RMSD verdicts and
-    optional MM-GBSA.
-    ARCHITECTURAL NOTE: Uni-Dock is the primary default docking engine; Glide is
-    strictly an optional engine (<1% of runs) and its columns are hidden when unused.
+    Renders the 1-to-1 redocking validation table with In-Situ RMSD verdicts.
+    Strictly suppresses any empty optional columns (Glide, CNN, MM-GBSA, dRMSD).
     """
-    has_glide = any(r["g_score"] is not None for r in summary_rows)
-    has_unidock = any(r["u_vina"] is not None for r in summary_rows)
+    has_glide = _has_row_value(summary_rows, "g_score")
+    has_unidock = _has_row_value(summary_rows, "u_vina")
     dual_engine = has_glide and has_unidock
-    has_mmgbsa = any(
-        ("g_mmgbsa" in r and r["g_mmgbsa"] is not None)
-        or ("u_mmgbsa" in r and r["u_mmgbsa"] is not None)
-        for r in summary_rows
+    has_g_cnn = _has_row_value(summary_rows, "g_cnn_aff") or _has_row_value(
+        summary_rows, "g_cnn_sc"
     )
+    has_u_cnn = _has_row_value(summary_rows, "u_cnn_aff") or _has_row_value(
+        summary_rows, "u_cnn_sc"
+    )
+    has_g_mmgbsa = _has_row_value(summary_rows, "g_mmgbsa")
+    has_u_mmgbsa = _has_row_value(summary_rows, "u_mmgbsa")
+    has_pair_rmsd = dual_engine and _has_row_value(summary_rows, "pair_rmsd")
+
     table = Table(
         title=f"Redocking Validation Run '{run_name}' Summary (Best In-Situ RMSD Poses | Total Modes in DB: {total_modes_saved})",
         show_header=True,
     )
     table.add_column("Frame", style="cyan")
     table.add_column("Native Ligand", style="bold")
-    if has_glide:
-        table.add_column("Glide Best Mode", justify="center")
-        table.add_column("Glide Score", justify="right")
-        table.add_column("Glide CNNaff (p)", justify="right")
-        if has_mmgbsa:
-            table.add_column("Glide MM-GBSA", justify="right", style="bold yellow")
-        table.add_column("Glide Ref RMSD (A)", justify="center")
     if has_unidock:
         table.add_column("UniDock Best Mode", justify="center")
         table.add_column("UniDock Vina", justify="right")
-        table.add_column("UniDock CNNaff (p)", justify="right")
-        if has_mmgbsa:
+        if has_u_cnn:
+            table.add_column("UniDock CNNaff (p)", justify="right")
+        if has_u_mmgbsa:
             table.add_column("UniDock MM-GBSA", justify="right", style="bold yellow")
         table.add_column("UniDock Ref RMSD (A)", justify="center")
-    if dual_engine:
+    if has_glide:
+        table.add_column("Glide Best Mode", justify="center")
+        table.add_column("Glide Score", justify="right")
+        if has_g_cnn:
+            table.add_column("Glide CNNaff (p)", justify="right")
+        if has_g_mmgbsa:
+            table.add_column("Glide MM-GBSA", justify="right", style="bold yellow")
+        table.add_column("Glide Ref RMSD (A)", justify="center")
+    if has_pair_rmsd:
         table.add_column("G<->U dRMSD (A)", justify="center")
     table.add_column("Verdict", justify="center")
 
@@ -404,33 +397,25 @@ def render_redocking_table(
             str(r["frame"]),
             str(r["title"]),
         ]
-        if has_glide:
-            row_cells.extend(
-                [
-                    g_mode_str,
-                    format_metric(r["g_score"]),
-                    g_cnn_str,
-                ]
-            )
-            if has_mmgbsa:
-                row_cells.append(
-                    format_metric(r["g_mmgbsa"] if "g_mmgbsa" in r else None)
-                )
-            row_cells.append(color_rmsd(vg))
         if has_unidock:
-            row_cells.extend(
-                [
-                    u_mode_str,
-                    format_metric(r["u_vina"]),
-                    u_cnn_str,
-                ]
-            )
-            if has_mmgbsa:
+            row_cells.extend([u_mode_str, format_metric(r["u_vina"])])
+            if has_u_cnn:
+                row_cells.append(u_cnn_str)
+            if has_u_mmgbsa:
                 row_cells.append(
                     format_metric(r["u_mmgbsa"] if "u_mmgbsa" in r else None)
                 )
             row_cells.append(color_rmsd(vu))
-        if dual_engine:
+        if has_glide:
+            row_cells.extend([g_mode_str, format_metric(r["g_score"])])
+            if has_g_cnn:
+                row_cells.append(g_cnn_str)
+            if has_g_mmgbsa:
+                row_cells.append(
+                    format_metric(r["g_mmgbsa"] if "g_mmgbsa" in r else None)
+                )
+            row_cells.append(color_rmsd(vg))
+        if has_pair_rmsd:
             pair_rmsd_val = (
                 float(r["pair_rmsd"]) if r["pair_rmsd"] is not None else None
             )
@@ -444,67 +429,11 @@ def render_redocking_table(
     console.print(table)
 
 
-def render_rescore_table(res_csv: Path) -> None:
-    """Renders the post-rescore Prime MM-GBSA consensus ranking summary table."""
-    table = Table(title="Post-Rescore Consensus Ranking Summary", show_header=True)
-    table.add_column("Receptor", style="cyan")
-    table.add_column("Ligand", style="bold")
-    table.add_column("GlideScore", justify="right")
-    table.add_column("UniDock Vina", justify="right")
-    table.add_column("CNN Affinity", justify="right")
-    table.add_column("MM-GBSA (kcal/mol)", justify="right", style="bold magenta")
-    table.add_column("Glide RMSD (A)", justify="center")
-    table.add_column("UniDock RMSD (A)", justify="center")
-    table.add_column("Verdict", justify="center")
-
-    with open(res_csv, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            rec_cell = _csv_cell(row, "Receptor")
-            rec = rec_cell if rec_cell != "-" else _csv_cell(row, "Frame")
-            lig = _csv_cell(row, "Title")
-            gscore = _csv_cell(row, "GlideScore")
-            uscore = _csv_cell(row, "UniDock_Vina")
-            g_cnn = _csv_cell(row, "Glide_CNNaffinity")
-            cnn = g_cnn if g_cnn != "-" else _csv_cell(row, "UniDock_CNNaffinity")
-            mmgbsa = _csv_cell(row, "MMGBSA")
-            g_rmsd = _csv_cell(row, "InSitu_RMSD_Glide_A")
-            n_rmsd = _csv_cell(row, "InSitu_RMSD_UniDock_A")
-
-            vg = float(g_rmsd) if _is_numeric_str(g_rmsd) else None
-            vn = float(n_rmsd) if _is_numeric_str(n_rmsd) else None
-            if (vg is not None and vg <= 2.5) or (vn is not None and vn <= 2.5):
-                verdict = "[bold green]✓ SUCCESS[/bold green]"
-            elif vg is not None or vn is not None:
-                verdict = "[bold yellow]DRIFT[/bold yellow]"
-            else:
-                verdict = "[dim]-[/dim]"
-
-            table.add_row(
-                rec,
-                lig,
-                f"{float(gscore):.2f}" if _is_numeric_str(gscore) else "-",
-                f"{float(uscore):.2f}" if _is_numeric_str(uscore) else "-",
-                f"{float(cnn):.2f}" if _is_numeric_str(cnn) else "-",
-                f"{float(mmgbsa):.2f}" if _is_numeric_str(mmgbsa) else "-",
-                color_rmsd(vg),
-                color_rmsd(vn),
-                verdict,
-            )
-
-    console.print(table)
-
-
 def render_md_metrics_table(
     plan_list: list[dict[str, str | int | list[str]]], cwd: Path
 ) -> None:
-    """Renders the MD trajectory structural stability (RMSD) summary table."""
-    table = Table(title="Molecular Dynamics Trajectory Metrics", show_header=True)
-    table.add_column("Trajectory", style="cyan")
-    table.add_column("Prot BB RMSD (A)", justify="center")
-    table.add_column("Ligand RMSD (A)", justify="center", style="green")
-    table.add_column("Cofactors RMSD (A)", justify="center", style="yellow")
-    table.add_column("Plot Deliverable", style="dim")
+    """Renders MD trajectory stability metrics, hiding any empty columns."""
+    parsed_rows: list[tuple[str, str, str, str, str]] = []
 
     for item in plan_list:
         metrics_dir = Path(str(item["metrics_dir"]))
@@ -524,7 +453,7 @@ def render_md_metrics_table(
             )
             prot_str = f"{p_mean} +- {p_std}" if p_mean != "-" else "-"
 
-            lig_str = "-"
+            lig_str = ""
             cof_strs: list[str] = []
             mols_dict = (
                 data["Molecules"]
@@ -542,7 +471,7 @@ def render_md_metrics_table(
                     c_name = m_key.replace("Cofactor_", "").replace("_RMSD_A", "")
                     cof_strs.append(f"{c_name}: {mean_v}")
 
-            cof_display = ", ".join(cof_strs) if cof_strs else "None"
+            cof_display = ", ".join(cof_strs)
             if plot_f.exists():
                 rel_plot = (
                     str(plot_f.relative_to(cwd))
@@ -550,8 +479,37 @@ def render_md_metrics_table(
                     else str(plot_f)
                 )
             else:
-                rel_plot = "-"
-            table.add_row(str(item["name"]), prot_str, lig_str, cof_display, rel_plot)
+                rel_plot = ""
+            parsed_rows.append(
+                (str(item["name"]), prot_str, lig_str, cof_display, rel_plot)
+            )
+
+    if not parsed_rows:
+        return
+
+    has_lig = any(r[2] != "" for r in parsed_rows)
+    has_cof = any(r[3] != "" for r in parsed_rows)
+    has_plot = any(r[4] != "" for r in parsed_rows)
+
+    table = Table(title="Molecular Dynamics Trajectory Metrics", show_header=True)
+    table.add_column("Trajectory", style="cyan")
+    table.add_column("Prot BB RMSD (A)", justify="center")
+    if has_lig:
+        table.add_column("Ligand RMSD (A)", justify="center", style="green")
+    if has_cof:
+        table.add_column("Cofactors RMSD (A)", justify="center", style="yellow")
+    if has_plot:
+        table.add_column("Plot Deliverable", style="dim")
+
+    for name_s, prot_s, lig_s, cof_s, plot_s in parsed_rows:
+        cells = [name_s, prot_s]
+        if has_lig:
+            cells.append(lig_s if lig_s else "-")
+        if has_cof:
+            cells.append(cof_s if cof_s else "-")
+        if has_plot:
+            cells.append(plot_s if plot_s else "-")
+        table.add_row(*cells)
 
     console.print(table)
 
@@ -675,43 +633,61 @@ def render_stratification_table(
 def render_prep_summary_table(
     prep_rows: list[dict[str, str | int | float | None]],
 ) -> None:
-    """Renders the post-preparation summary table with Epik states and Prime MM-GBSA energies."""
+    """Renders post-preparation summary table, strictly suppressing empty optional columns."""
     if not prep_rows:
         return
 
+    has_cofs = any(
+        r["cofactors_desc"] is not None and str(r["cofactors_desc"]).strip() not in ("", "-")
+        for r in prep_rows
+    )
+    has_epik = _has_row_value(prep_rows, "epik_penalty")
+    has_prime_dg = _has_row_value(prep_rows, "prime_dg")
+    has_prime_strain = _has_row_value(prep_rows, "prime_strain")
+    has_prime_total = _has_row_value(prep_rows, "prime_total_dg")
+
     table = Table(
-        title="Prepared Systems Summary (Epik Microstates & Prime MM-GBSA)",
+        title="Prepared Systems Summary",
         show_header=True,
     )
     table.add_column("Target", style="magenta")
     table.add_column("System", style="bold cyan")
     table.add_column("Ligand (State / q)", style="bold")
-    table.add_column("Cofactors", style="yellow")
-    table.add_column("Epik Pen (Pop %)", justify="right")
-    table.add_column("Prime dG_bind", justify="right", style="bold green")
-    table.add_column("Lig Strain", justify="right")
-    table.add_column("Total dG (Bind+Epik)", justify="right", style="bold magenta")
+    if has_cofs:
+        table.add_column("Cofactors", style="yellow")
+    if has_epik:
+        table.add_column("Epik Pen (Pop %)", justify="right")
+    if has_prime_dg:
+        table.add_column("Prime dG_bind", justify="right", style="bold green")
+    if has_prime_strain:
+        table.add_column("Lig Strain", justify="right")
+    if has_prime_total:
+        table.add_column("Total dG (Bind+Epik)", justify="right", style="bold magenta")
 
     for r in prep_rows:
-        pen_v = r["epik_penalty"]
-        pop_v = r["epik_pop_pct"]
-        if pen_v is not None and pop_v is not None:
-            epik_cell = f"+{float(pen_v):.2f} ({float(pop_v):.1f}%)"
-        elif pen_v is not None:
-            epik_cell = f"+{float(pen_v):.2f}"
-        else:
-            epik_cell = "-"
-
-        table.add_row(
+        cells: list[str] = [
             str(r["target"]),
             str(r["system"]),
             str(r["ligand_desc"]),
-            str(r["cofactors_desc"]),
-            epik_cell,
-            format_metric(r["prime_dg"]),
-            format_metric(r["prime_strain"]),
-            format_metric(r["prime_total_dg"]),
-        )
+        ]
+        if has_cofs:
+            cells.append(str(r["cofactors_desc"]))
+        if has_epik:
+            pen_v = r["epik_penalty"]
+            pop_v = r["epik_pop_pct"]
+            if pen_v is not None and pop_v is not None:
+                cells.append(f"+{float(pen_v):.2f} ({float(pop_v):.1f}%)")
+            elif pen_v is not None:
+                cells.append(f"+{float(pen_v):.2f}")
+            else:
+                cells.append("-")
+        if has_prime_dg:
+            cells.append(format_metric(r["prime_dg"]))
+        if has_prime_strain:
+            cells.append(format_metric(r["prime_strain"]))
+        if has_prime_total:
+            cells.append(format_metric(r["prime_total_dg"]))
+        table.add_row(*cells)
 
     console.print()
     console.print(table)

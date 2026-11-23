@@ -381,7 +381,7 @@ def _ingest_matrix_screening_results(
     session.flush()
 
     summary_rows: list[dict[str, float | int | str | None]] = []
-    pair_metrics_map: dict[tuple[str, str], tuple[float | None, float | None]] = {}
+    pair_rmsd_map: dict[tuple[str, str], float | None] = {}
 
     with open(source_csv, "r", encoding="utf-8") as cf:
         for row in csv.DictReader(cf):
@@ -412,29 +412,24 @@ def _ingest_matrix_screening_results(
             g_cnn_sc = _parse_csv_float(row, "Glide_CNNscore")
             g_cnn_aff = _parse_csv_float(row, "Glide_CNNaffinity")
             g_modes_f = _parse_csv_float(row, "Glide_Modes")
-            g_best_m = _parse_csv_float(row, "Glide_Best_Mode")
             n_glide = (
                 int(g_modes_f)
                 if g_modes_f is not None
                 else (1 if g_score is not None else 0)
             )
-            g_mode_idx = int(g_best_m) if g_best_m is not None else 1
 
             u_vina = _parse_csv_float(row, "UniDock_Vina")
             u_cnn_sc = _parse_csv_float(row, "UniDock_CNNscore")
             u_cnn_aff = _parse_csv_float(row, "UniDock_CNNaffinity")
             u_modes_f = _parse_csv_float(row, "UniDock_Modes")
-            u_best_m = _parse_csv_float(row, "UniDock_Best_Mode")
             n_unidock = (
                 int(u_modes_f)
                 if u_modes_f is not None
                 else (1 if u_vina is not None else 0)
             )
-            u_mode_idx = int(u_best_m) if u_best_m is not None else 1
 
             pair_rmsd = _parse_csv_float(row, "Pose_RMSD")
-            ult_score = _parse_csv_float(row, "Ultimate_Score")
-            pair_metrics_map[(frame_name, m_title)] = (pair_rmsd, ult_score)
+            pair_rmsd_map[(frame_name, m_title)] = pair_rmsd
 
             summary_rows.append(
                 {
@@ -442,8 +437,6 @@ def _ingest_matrix_screening_results(
                     "title": m_title,
                     "n_glide": n_glide,
                     "n_unidock": n_unidock,
-                    "g_mode": g_mode_idx,
-                    "u_mode": u_mode_idx,
                     "g_score": g_score,
                     "g_cnn_aff": g_cnn_aff,
                     "g_cnn_sc": g_cnn_sc,
@@ -451,7 +444,6 @@ def _ingest_matrix_screening_results(
                     "u_cnn_aff": u_cnn_aff,
                     "u_cnn_sc": u_cnn_sc,
                     "pair_rmsd": pair_rmsd,
-                    "ult_score": ult_score,
                 }
             )
 
@@ -562,10 +554,10 @@ def _ingest_matrix_screening_results(
 
             c_sc = parse_mol_float_property(mol, ("CNNscore",))
             c_aff = parse_mol_float_property(mol, ("CNNaffinity",))
-            p_rmsd, u_score = (
-                pair_metrics_map[(frame_name, m_title)]
-                if (frame_name, m_title) in pair_metrics_map
-                else (None, None)
+            p_rmsd = (
+                pair_rmsd_map[(frame_name, m_title)]
+                if (frame_name, m_title) in pair_rmsd_map
+                else None
             )
 
             dp_objects.append(
@@ -581,7 +573,6 @@ def _ingest_matrix_screening_results(
                     cnn_score=c_sc,
                     cnn_affinity=c_aff,
                     cross_engine_rmsd=p_rmsd,
-                    consensus_score=u_score,
                     path_sdf=sdf_path_str,
                 )
             )

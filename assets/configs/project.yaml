@@ -16,7 +16,7 @@ preparation:
 prime_mmgbsa:
   top_n: 1000                        # Number of top substances to evaluate in Prime MM-GBSA (positive integer or "all")
   poses_per_substance: 3             # Number of top poses per substance/engine to evaluate (positive integer, "best"=1, or "all")
-  ranking_metric: "ultimate_score"   # Metric: ultimate_score, unidock_vina, glide
+  ranking_metric: "unidock_vina"     # Metric: unidock_vina, glide, cnn_affinity, cnn_score
   batch_size: 25                     # Poses per distributed Prime MM-GBSA Slurm task
   job_type: "REAL_MIN"               # "REAL_MIN" (local OPLS4 pocket relaxation for Uni-Dock) or "ENERGY" (rigid)
   resources:
