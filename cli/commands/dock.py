@@ -13,6 +13,7 @@ ENGINE ARCHITECTURE POLICY:
 
 import csv
 import json
+import re
 from pathlib import Path
 from typing import Final
 import pandas as pd
@@ -493,6 +494,198 @@ def _apply_cross_engine_rmsd(
                 )
 
 
+_FLOAT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$"
+)
+
+
+def _parse_optional_float(raw: str) -> float | None:
+    """Parses a finite float from an SDF property value string."""
+    cleaned = raw.strip()
+    if not cleaned or not _FLOAT_RE.match(cleaned):
+        return None
+    return float(cleaned)
+
+
+def _extract_sdf_block_meta(
+    block_lines: list[str],
+) -> tuple[str, dict[str, str]]:
+    """Extracts molecule title and raw SDF tag-value map without constructing RDKit Mol."""
+    title = block_lines[0].strip() if block_lines else ""
+    props: dict[str, str] = {}
+    i = 0
+    n_lines = len(block_lines)
+    while i < n_lines:
+        line = block_lines[i]
+        if line.startswith(">") and "<" in line and ">" in line:
+            lt = line.find("<")
+            gt = line.find(">", lt + 1)
+            if lt != -1 and gt != -1:
+                prop_name = line[lt + 1 : gt].strip()
+                if i + 1 < n_lines:
+                    props[prop_name] = block_lines[i + 1].strip()
+                i += 2
+                continue
+        i += 1
+    if not title:
+        for alt_key in ("s_m_title", "title", "Title", "Name", "name"):
+            if alt_key in props and props[alt_key]:
+                title = props[alt_key]
+                break
+    return title, props
+
+
+def _extract_scores_from_props(
+    props: dict[str, str],
+    eng: str,
+    m_title: str,
+    m_idx: int,
+    glide_csv_scores: dict[str, list[float]],
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Extracts (glide_score, vina_affinity, cnn_score, cnn_affinity) from SDF text props."""
+    g_score: float | None = None
+    v_aff: float | None = None
+    if eng == "glide":
+        for gk in ("r_i_docking_score", "docking_score", "r_i_glide_gscore", "gscore"):
+            if gk in props:
+                g_score = _parse_optional_float(props[gk])
+                if g_score is not None:
+                    break
+        if g_score is None and m_title in glide_csv_scores:
+            sc_list = glide_csv_scores[m_title]
+            if m_idx <= len(sc_list):
+                g_score = sc_list[m_idx - 1]
+    else:
+        for vk in ("unidock_vina_score", "minimizedAffinity", "affinity"):
+            if vk in props:
+                v_aff = _parse_optional_float(props[vk])
+                if v_aff is not None:
+                    break
+    c_score = _parse_optional_float(props["CNNscore"]) if "CNNscore" in props else None
+    c_aff = (
+        _parse_optional_float(props["CNNaffinity"]) if "CNNaffinity" in props else None
+    )
+    return g_score, v_aff, c_score, c_aff
+
+
+def _flush_sdf_write_buffer(
+    buf_path: Path | None, buf_chunks: list[str], append_mode: bool
+) -> None:
+    """Flushes buffered SDF pose blocks for one substance to its permanent sharded file."""
+    if buf_path is None or not buf_chunks:
+        return
+    buf_path.parent.mkdir(parents=True, exist_ok=True)
+    mode = "a" if append_mode else "w"
+    with open(buf_path, mode, encoding="utf-8") as out_f:
+        out_f.write("".join(buf_chunks))
+
+
+def _ingest_screening_frame_streaming(
+    session: Session,
+    cwd: Path,
+    r_frame: ReceptorFrame,
+    eng: str,
+    sdf_file: Path,
+    substance_by_title: dict[str, Substance],
+    param_hash_by_key: dict[tuple[int, int, str], str],
+) -> list[int]:
+    """
+    Streams a frame SDF line-by-line in O(1) memory (zero RDKit Mol hydration), writes
+    all `num_modes` poses into permanent sharded cache SDFs, and commits the frame via
+    `bulk_replace_docked_poses`.
+    """
+    glide_csv_scores = (
+        _load_legacy_glide_csv_scores(sdf_file.parent, r_frame.name)
+        if eng == "glide"
+        else {}
+    )
+    mode_counts: dict[str, int] = {}
+    written_paths: set[str] = set()
+    replace_keys: list[CacheKey] = []
+    insert_rows: list[DockedPoseInsertRow] = []
+
+    buf_title = ""
+    buf_path: Path | None = None
+    buf_chunks: list[str] = []
+    buf_append = False
+    cur_lines: list[str] = []
+    rec_idx = 0
+
+    with open(sdf_file, "r", encoding="utf-8", errors="replace") as rf:
+        for line in rf:
+            cur_lines.append(line)
+            if line.strip() != "$$$$":
+                continue
+            rec_idx += 1
+            m_title, props = _extract_sdf_block_meta(cur_lines)
+            if not m_title:
+                raise ValueError(
+                    f"FATAL: Unnamed molecule record at index {rec_idx} in {sdf_file}!"
+                )
+            if m_title not in substance_by_title:
+                raise KeyError(
+                    f"FATAL: Substance '{m_title}' in {sdf_file} was not declared in docking plan!"
+                )
+            sub_obj = substance_by_title[m_title]
+            key = (r_frame.id, sub_obj.id, eng)
+            if key not in param_hash_by_key:
+                raise KeyError(
+                    f"FATAL: Missing param_hash for ({r_frame.name}, {m_title}, {eng})!"
+                )
+            p_hash = param_hash_by_key[key]
+            perm_sdf = _cache_sdf_path(cwd, r_frame.name, eng, p_hash, sub_obj.inchikey)
+            perm_sdf_str = str(perm_sdf)
+
+            m_idx = (mode_counts[m_title] + 1) if m_title in mode_counts else 1
+            mode_counts[m_title] = m_idx
+            if m_idx == 1:
+                replace_keys.append((r_frame.id, sub_obj.id, eng, p_hash))
+
+            block_str = "".join(cur_lines)
+            cur_lines = []
+
+            if m_title == buf_title and buf_path is not None:
+                buf_chunks.append(block_str)
+            else:
+                _flush_sdf_write_buffer(buf_path, buf_chunks, buf_append)
+                if buf_path is not None:
+                    written_paths.add(str(buf_path))
+                buf_title = m_title
+                buf_path = perm_sdf
+                buf_append = perm_sdf_str in written_paths
+                buf_chunks = [block_str]
+
+            g_score, v_aff, c_score, c_aff = _extract_scores_from_props(
+                props, eng, m_title, m_idx, glide_csv_scores
+            )
+            insert_rows.append(
+                DockedPoseInsertRow(
+                    receptor_frame_id=r_frame.id,
+                    substance_id=sub_obj.id,
+                    substance_state_id=None,
+                    engine=eng,
+                    param_hash=p_hash,
+                    mode_index=m_idx,
+                    glide_score=g_score,
+                    vina_affinity=v_aff,
+                    cnn_score=c_score,
+                    cnn_affinity=c_aff,
+                    insitu_rmsd=None,
+                    cross_engine_rmsd=None,
+                    path_sdf=perm_sdf_str,
+                )
+            )
+
+    _flush_sdf_write_buffer(buf_path, buf_chunks, buf_append)
+    frame_pose_ids = bulk_replace_docked_poses(session, replace_keys, insert_rows)
+    session.commit()
+    console.print(
+        f"[green]✓ Cached frame '{r_frame.name}' ({eng}): "
+        f"{len(mode_counts)} substance(s), {len(insert_rows)} pose mode(s) committed to SQLite.[/green]"
+    )
+    return frame_pose_ids
+
+
 def _ingest_delta_poses_into_cache(
     session: Session,
     cwd: Path,
@@ -504,9 +697,30 @@ def _ingest_delta_poses_into_cache(
     """
     Streams receipt SDFs from a delta docking run, writes ALL `num_modes` poses of each
     substance to its permanent sharded cache SDF, and bulk-inserts all modes into
-    `docked_poses` via SQLite Core `executemany`. Returns newly inserted `DockedPose.id`s.
+    `docked_poses` via SQLite Core `executemany`.
+    Uses O(1)-RAM text streaming + per-frame commits for screening (`ref_mol_by_frame is None`),
+    and RDKit symmetry RMSD path strictly for 1-to-1 redocking.
     """
     receipt_map = _parse_dock_receipt(cwd)
+    if ref_mol_by_frame is None:
+        all_new_ids: list[int] = []
+        for (frame_name, eng), sdf_file in sorted(receipt_map.items()):
+            if frame_name not in frame_by_name:
+                raise KeyError(
+                    f"FATAL: Frame '{frame_name}' in receipt was not declared in docking plan!"
+                )
+            frame_ids = _ingest_screening_frame_streaming(
+                session=session,
+                cwd=cwd,
+                r_frame=frame_by_name[frame_name],
+                eng=eng,
+                sdf_file=sdf_file,
+                substance_by_title=substance_by_title,
+                param_hash_by_key=param_hash_by_key,
+            )
+            all_new_ids.extend(frame_ids)
+        return all_new_ids
+
     insert_rows: list[DockedPoseInsertRow] = []
     replace_keys: list[CacheKey] = []
     parsed_for_xrmsd: CrossRmsdBucket = {}
