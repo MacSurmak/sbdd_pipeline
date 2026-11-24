@@ -12,10 +12,16 @@ ARCHITECTURAL ROLE:
 """
 
 import argparse
+import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
+from typing import Final
 import MDAnalysis as mda
-from core.runtime.executor import run_isolated_cmd
+
+DIAG_TAIL_LINES: Final[int] = 60
+MAX_MDOUT_FILES_SHOWN: Final[int] = 4
 
 
 def sanitize_mmpbsa_delta_csv(csv_path: Path) -> None:
@@ -82,6 +88,76 @@ def sanitize_mmpbsa_delta_csv(csv_path: Path) -> None:
     raw_copy = csv_path.with_name("raw_" + csv_path.name)
     shutil.copy2(csv_path, raw_copy)
     csv_path.write_text("\n".join(clean_lines) + "\n", encoding="utf-8")
+
+
+
+def _tail_file_lines(path: Path, max_lines: int) -> str:
+    """Returns the last `max_lines` lines of a text file for crash diagnostics."""
+    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(raw_lines[-max_lines:])
+
+
+def _dump_mmpbsa_scratch_diagnostics(input_file: Path) -> None:
+    """
+    Dumps `mmpbsa*.in`, `gmx_MMPBSA.log`, and `sander` `*.mdout*` tails to stderr before
+    node-local `$SLURM_TMPDIR` is purged on failure.
+    """
+    cwd = Path.cwd()
+    if input_file.exists():
+        print(
+            f"--- {input_file.name} ---\n"
+            f"{input_file.read_text(encoding='utf-8', errors='replace')}",
+            file=sys.stderr,
+            flush=True,
+        )
+    log_path = cwd / "gmx_MMPBSA.log"
+    if log_path.exists() and log_path.stat().st_size > 0:
+        print(
+            f"--- {log_path.name} (tail {DIAG_TAIL_LINES}) ---\n"
+            f"{_tail_file_lines(log_path, DIAG_TAIL_LINES)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    mdout_files = [
+        entry
+        for entry in sorted(cwd.iterdir())
+        if entry.is_file() and ".mdout" in entry.name and entry.stat().st_size > 0
+    ]
+    for mdout in mdout_files[:MAX_MDOUT_FILES_SHOWN]:
+        print(
+            f"--- {mdout.name} (tail {DIAG_TAIL_LINES}) ---\n"
+            f"{_tail_file_lines(mdout, DIAG_TAIL_LINES)}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _run_gmx_mmpbsa_with_diagnostics(
+    cmd: list[str], desc: str, input_file: Path
+) -> None:
+    """Runs gmx_MMPBSA fail-fast and dumps scratch sander mdout diagnostics on non-zero exit."""
+    print(f"[{desc}] Exec: {' '.join(cmd)}", flush=True)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        timeout=86400,
+        check=False,
+    )
+    if res.returncode != 0:
+        print(
+            f"FATAL: {desc} failed with exit code {res.returncode}!\n"
+            f"Command: {' '.join(cmd)}\n"
+            f"--- STDOUT ---\n{res.stdout}\n"
+            f"--- STDERR ---\n{res.stderr}",
+            file=sys.stderr,
+            flush=True,
+        )
+        _dump_mmpbsa_scratch_diagnostics(input_file)
+        raise RuntimeError(
+            f"FATAL: {desc} failed with exit code {res.returncode}!"
+        )
 
 
 def main() -> None:
@@ -187,7 +263,7 @@ def main() -> None:
         else ["gmx_MMPBSA"]
     )
 
-    run_isolated_cmd(
+    _run_gmx_mmpbsa_with_diagnostics(
         mpirun
         + [
             "-O",
@@ -211,9 +287,7 @@ def main() -> None:
             "thermodynamics_mmpbsa_pb.csv",
         ],
         desc="gmx_MMPBSA Primary Calculation",
-        timeout_s=86400,
-        env=None,
-        input_text=None,
+        input_file=Path("mmpbsa_run.in"),
     )
 
     sanitize_mmpbsa_delta_csv(Path("thermodynamics_mmpbsa_pb.csv"))
@@ -237,7 +311,7 @@ def main() -> None:
         )
         Path("mmpbsa_decomp.in").write_text(formatted_decomp, encoding="utf-8")
 
-        run_isolated_cmd(
+        _run_gmx_mmpbsa_with_diagnostics(
             mpirun
             + [
                 "-O",
@@ -263,9 +337,7 @@ def main() -> None:
                 "decomposition_mmpbsa_gb.csv",
             ],
             desc="gmx_MMPBSA Per-Residue Decomposition",
-            timeout_s=86400,
-            env=None,
-            input_text=None,
+            input_file=Path("mmpbsa_decomp.in"),
         )
 
 
