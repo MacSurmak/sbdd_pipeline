@@ -15,5 +15,6 @@ inp = {INP},
 bcopt = 5,
 nfocus = 1,
 cutfd = 7.0,
-cutnb = 99.0
+cutnb = 99.0,
+maxarcdot = 15000
 /

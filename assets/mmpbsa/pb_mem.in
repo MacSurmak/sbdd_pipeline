@@ -21,5 +21,6 @@ nfocus = 1,
 solvopt = 2,
 eneopt = 1,
 cutfd = 7.0,
-cutnb = 99.0
+cutnb = 99.0,
+maxarcdot = 15000
 /
