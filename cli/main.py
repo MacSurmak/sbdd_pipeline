@@ -20,6 +20,7 @@ from cli.commands.dynamics import run_dynamics
 from cli.commands.heal import run_heal
 from cli.commands.md_setup import run_md_setup
 from cli.commands.prep import run_prep
+from cli.commands.promote import run_promote
 from cli.commands.project import run_clean, run_init, run_md_init, run_status
 from cli.commands.rescore import run_rescore
 from cli.commands.analysis import (
@@ -287,6 +288,28 @@ def main() -> None:
         "--system-prefix",
         default="hit",
         help="Prefix for generated Holo systems (default: hit)",
+    )
+
+    # 3.6 promote (DockedPose -> 3NF MD System)
+    p_promote = subparsers.add_parser(
+        "promote",
+        help="Promote explicit (substance, frame, mode) docked poses into raw MD Systems",
+    )
+    p_promote.add_argument(
+        "--file",
+        help="CSV/TSV manifest with required columns: substance,frame,mode (optional: name)",
+    )
+    p_promote.add_argument("--substance", help="Substance name or InChIKey")
+    p_promote.add_argument("--frame", help="Ready ReceptorFrame name")
+    p_promote.add_argument("--mode", type=int, help="1-based docked pose mode index")
+    p_promote.add_argument(
+        "--run", help="Optional DockingRun name to disambiguate cached param_hash"
+    )
+    p_promote.add_argument("--name", help="Optional custom System name (single-pose mode)")
+    p_promote.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace an existing System with the same name",
     )
 
     # 4. mmgbsa / mm-gbsa
@@ -668,6 +691,16 @@ def main() -> None:
             urgent=args.urgent,
             local=args.local,
             resume=not args.no_resume,
+        )
+    elif subcmd == "promote":
+        run_promote(
+            manifest_file=args.file,
+            substance=args.substance,
+            frame=args.frame,
+            mode=args.mode,
+            run_name=args.run,
+            name=args.name,
+            force=args.force,
         )
     elif subcmd == "mmgbsa":
         run_rescore(
