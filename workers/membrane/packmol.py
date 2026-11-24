@@ -10,6 +10,7 @@ ARCHITECTURAL ROLE:
 """
 
 import argparse
+import os
 from pathlib import Path
 from core.runtime.executor import run_isolated_cmd
 
@@ -57,11 +58,17 @@ def main() -> None:
         "-o",
         f"{args.out_id}_mem_complex",
     ]
+    cache_root = (Path.cwd() / ".packmol_cache").resolve()
+    cache_root.mkdir(parents=True, exist_ok=True)
+    exec_env = os.environ.copy()
+    exec_env["NUMBA_CACHE_DIR"] = str(cache_root)
+    exec_env["XDG_CACHE_HOME"] = str(cache_root)
+    exec_env["HOME"] = str(cache_root)
     run_isolated_cmd(
         cmd,
         desc="Packmol-Memgen Lipid Bilayer Packing",
         timeout_s=7200,
-        env=None,
+        env=exec_env,
         input_text=None,
     )
 
