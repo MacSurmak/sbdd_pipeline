@@ -15,7 +15,9 @@ process PARAMETRIZE_SUBSTANCE_OPENFF {
     script:
     def charges_arg = (charges_crg && charges_crg.name != 'NO_CHARGES') ? "--charges ${charges_crg}" : ""
     def ff_file = meta.forcefield.endsWith('.offxml') ? meta.forcefield : "${meta.forcefield}.offxml"
+    def worker_md5 = file("${projectDir}/workers/param/openff_param.py").text.md5()
     """
+    # openff_param_md5=${worker_md5}
     export HOME="${params.outdir}"
     export XDG_CACHE_HOME="${params.outdir}/.cache"
     mkdir -p "${params.outdir}/.cache/OPENFF_NAGL_MODELS"
