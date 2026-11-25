@@ -12,7 +12,6 @@ ARCHITECTURAL ROLE:
 """
 
 import argparse
-import math
 from pathlib import Path
 from typing import List
 from openff.interchange import Interchange
@@ -23,7 +22,7 @@ from openff.units import unit
 from rdkit import Chem
 from core.chem.constants import (
     ALPHANUMERIC,
-    AMBER_RESERVED_TYPES,
+    AMBER_RESERVED_TYPES_LOWER,
     NM_TO_ANGSTROM,
     SAFE_PREFIXES,
     SIGMA_TO_RMIN_HALF_FACTOR,
@@ -33,44 +32,34 @@ from core.chem.formats.sdf import read_first_sdf_mol
 
 
 def allocate_atom_types(n_atoms: int, start_prefix: str) -> List[str]:
-    """Allocates disjoint 2-character atom types guaranteed not to collide with AMBER."""
+    """
+    Allocates disjoint 2-character atom types guaranteed not to collide (case-insensitively)
+    with AMBER ff19SB / Lipid21 / GAFF2 reserved types (e.g. 1C/1c, 2C/2c, 3C/3c).
+    """
     if start_prefix not in SAFE_PREFIXES:
         raise ValueError(
             f"FATAL: Invalid starting prefix '{start_prefix}'. Must be in SAFE_PREFIXES: {SAFE_PREFIXES}"
         )
 
-    base_len = len(ALPHANUMERIC)
-    prefixes_needed = math.ceil(n_atoms / base_len)
     start_idx = SAFE_PREFIXES.index(start_prefix)
-
     max_allowed = 5 if start_prefix == "1" else 2
-    if prefixes_needed > max_allowed:
-        raise OverflowError(
-            f"FATAL: Molecule ({n_atoms} atoms) requires {prefixes_needed} prefix block(s), "
-            f"exceeding allocated slot capacity of {max_allowed} block(s) ({max_allowed * base_len} types)!"
-        )
-
-    if start_idx + prefixes_needed > len(SAFE_PREFIXES):
-        raise OverflowError(
-            f"FATAL: Insufficient safe prefixes remaining ({len(SAFE_PREFIXES) - start_idx}) "
-            f"to allocate {prefixes_needed} block(s) for molecule ({n_atoms} atoms)."
-        )
+    end_idx = min(len(SAFE_PREFIXES), start_idx + max_allowed)
+    allowed_prefixes = SAFE_PREFIXES[start_idx:end_idx]
 
     assigned: list[str] = []
-    for i in range(n_atoms):
-        p_offset = i // base_len
-        s_idx = i % base_len
-        p_char = SAFE_PREFIXES[start_idx + p_offset]
-        s_char = ALPHANUMERIC[s_idx]
-        token = f"{p_char}{s_char}"
+    for p_char in allowed_prefixes:
+        for s_char in ALPHANUMERIC:
+            token = f"{p_char}{s_char}"
+            if token.lower() in AMBER_RESERVED_TYPES_LOWER or token[0].islower():
+                continue
+            assigned.append(token)
+            if len(assigned) == n_atoms:
+                return assigned
 
-        if token in AMBER_RESERVED_TYPES or token[0].islower():
-            raise ValueError(
-                f"FATAL: Generated atom type '{token}' violates AMBER reservation constraint!"
-            )
-        assigned.append(token)
-
-    return assigned
+    raise OverflowError(
+        f"FATAL: Molecule ({n_atoms} atoms) exceeds collision-free slot capacity "
+        f"({len(assigned)} available types across prefixes '{allowed_prefixes}')!"
+    )
 
 
 def load_external_crg_charges(charges_path: Path, expected_atoms: int) -> List[float]:

@@ -1077,6 +1077,22 @@ def _optimize_template(
     )
 
 
+def _verify_hydrogen_atomic_numbers(struct: pmd.Structure) -> None:
+    """Fails fast if any atom with hydrogen mass (< 1.5 Da) has atomic_number != 1."""
+    for atom in struct.atoms:
+        r_name = (
+            str(atom.residue.name).strip().upper() if atom.residue is not None else ""
+        )
+        if r_name in WATER_RESIDUES or int(atom.atomic_number) == 0:
+            continue
+        if float(atom.mass) < 1.5 and int(atom.atomic_number) != 1:
+            raise ValueError(
+                f"FATAL TOPOLOGY CORRUPTION: Atom {r_name}:{atom.name} (type='{atom.type}') "
+                f"has hydrogen mass ({float(atom.mass):.3f} Da) but atomic_number={int(atom.atomic_number)}! "
+                "Likely AMBER/tLEaP atom-type collision."
+            )
+
+
 def apply_spectral_hmr(
     struct: pmd.Structure,
     cfg: SpectralHmrConfig,
@@ -1098,6 +1114,8 @@ def apply_spectral_hmr(
     if not bool(np.all(np.isfinite(coords_ang))):
         raise ValueError("FATAL: Non-finite coordinates detected before Spectral HMR!")
 
+    _verify_hydrogen_atomic_numbers(struct)
+
     mass_before = sum(float(a.mass) for a in struct.atoms)
     templates = _extract_unique_templates(struct, coords_ang * ANG_TO_NM)
     if not templates:
@@ -1114,7 +1132,7 @@ def apply_spectral_hmr(
     if failed:
         details = "; ".join(
             f"{r.res_name}(alpha={r.opt_alpha:.4f}, min_gap={r.min_gap_4to1:.4f}, "
-            f"top6={list(r.top6_alphas)}, dt_cert={r.dt_cert_fs:.2f}fs)"
+            f"top6={list(r.top6_alphas)}, bottleneck={list(r.bottleneck_atoms)}, dt_cert={r.dt_cert_fs:.2f}fs)"
             for r in failed
         )
         raise RuntimeError(

@@ -191,6 +191,9 @@ AMBER_RESERVED_TYPES: Final[frozenset[str]] = frozenset(
         "LP",
     }
 )
+AMBER_RESERVED_TYPES_LOWER: Final[frozenset[str]] = frozenset(
+    t.lower() for t in AMBER_RESERVED_TYPES
+)
 
 # Disjoint ahead-of-time prefix characters for collision-free OpenFF atom types in tLEaP.
 SAFE_PREFIXES: Final[str] = "1234567890JQXUWYG"
