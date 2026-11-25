@@ -179,8 +179,10 @@ workflow RUN_CHUNKED_MD {
     }
 
     sys_files = step_1.sys_files
+    ch_grompp_audit = GMX_EQUILIBRATION.out.grompp_audit.mix(step_1.grompp_audit)
 
     emit:
-    sys_files   = sys_files
-    final_state = ch_curr
+    sys_files    = sys_files
+    final_state  = ch_curr
+    grompp_audit = ch_grompp_audit
 }

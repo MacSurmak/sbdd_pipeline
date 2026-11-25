@@ -18,6 +18,7 @@ process RUN_MD_CHUNK {
     tuple val(meta), path("out.gro"), path("out.cpt"), path("out.tpr"), path(topol_top, includeInputs: true), path(index_ndx, includeInputs: true), path("posre_*.itp", includeInputs: true), emit: state
     tuple val(meta), path("md_${chunk_idx}.xtc"), emit: xtc
     tuple val(meta), path("sys_ref.tpr"), path(topol_top, includeInputs: true), path(index_ndx, includeInputs: true), emit: sys_files
+    path("grompp_audit.jsonl"), emit: grompp_audit
 
     script:
     """
@@ -32,6 +33,7 @@ process RUN_MD_CHUNK {
         --cpus ${task.cpus} \\
         --posre_files posre_*.itp \\
         --sys_name "${meta.id}_R${meta.rep}_C${chunk_idx}" \\
-        --prod_flags "${prod_flags}"
+        --prod_flags "${prod_flags}" \\
+        --maxwarn ${meta.maxwarn}
     """
 }

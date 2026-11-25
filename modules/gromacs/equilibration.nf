@@ -15,6 +15,7 @@ process GMX_EQUILIBRATION {
     output:
     tuple val(meta), path("eq_final.gro"), path("eq_final.cpt"), path("eq_final.tpr"), emit: equilibrated_state
     tuple val(meta), path("*.log"), emit: logs
+    path("grompp_audit.jsonl"), emit: grompp_audit
 
     script:
     """
@@ -26,6 +27,7 @@ process GMX_EQUILIBRATION {
         --posre_files posre_*.itp \\
         --sys_name "${meta.id}" \\
         --minim_flags "${minim_flags}" \\
-        --eq_flags "${eq_flags}"
+        --eq_flags "${eq_flags}" \\
+        --maxwarn ${meta.maxwarn}
     """
 }

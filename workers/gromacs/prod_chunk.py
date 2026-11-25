@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 from core.runtime.executor import resolve_container_binary, run_isolated_cmd
+from core.runtime.grompp import run_grompp_audited
 
 
 def _run_mdrun_live(cmd: list[str]) -> None:
@@ -49,6 +50,7 @@ def main() -> None:
     parser.add_argument("--posre_files", nargs="+", required=True)
     parser.add_argument("--sys_name", required=True)
     parser.add_argument("--prod_flags", required=True)
+    parser.add_argument("--maxwarn", type=int, required=True)
     args = parser.parse_args()
 
     for p in args.posre_files:
@@ -74,14 +76,16 @@ def main() -> None:
     dt_ps = float(dt_match.group(1))
     steps = int(round((float(args.chunk_ns) * 1000.0) / dt_ps))
     ext_ps = int(round(float(args.chunk_ns) * 1000.0))
+    audit_jsonl = Path("grompp_audit.jsonl")
+    audit_jsonl.write_text("", encoding="utf-8")
     gmx_bin = resolve_container_binary("gmx", "/opt/containers/bin/gmx")
 
     if int(args.chunk_idx) == 1:
         mdp = re.sub(r"nsteps\s*=.*", f"nsteps = {steps}", mdp_content)
         Path("md_run.mdp").write_text(mdp, encoding="utf-8")
 
-        run_isolated_cmd(
-            [
+        run_grompp_audited(
+            cmd_without_maxwarn=[
                 gmx_bin,
                 "grompp",
                 "-f",
@@ -98,13 +102,12 @@ def main() -> None:
                 str(args.topol),
                 "-n",
                 str(args.ndx),
-                "-maxwarn",
-                "0",
             ],
-            desc="gmx grompp [chunk 1]",
+            sys_name=str(args.sys_name),
+            stage="prod_chunk_1",
+            maxwarn=int(args.maxwarn),
+            audit_jsonl_path=audit_jsonl,
             timeout_s=1800,
-            env=None,
-            input_text=None,
         )
         run_cmd = [
             gmx_bin,

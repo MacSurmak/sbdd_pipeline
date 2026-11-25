@@ -368,6 +368,11 @@ def main() -> None:
     p_dyn.add_argument(
         "--target", help="Simulate all ready Systems belonging to a specific Target"
     )
+    p_dyn.add_argument(
+        "--maxwarn",
+        default=None,
+        help="Explicit per-system grompp maxwarn overrides in format 'SYS=N[,SYS2=M]' (default: 0 for all)",
+    )
     add_common_wf_args(p_dyn)
 
     # 7. traj-mmpbsa
@@ -740,6 +745,7 @@ def main() -> None:
             urgent=args.urgent,
             local=args.local,
             resume=not args.no_resume,
+            maxwarn=args.maxwarn,
         )
     elif subcmd == "traj-flag":
         run_flag_traj(

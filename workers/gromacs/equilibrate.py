@@ -16,7 +16,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from core.runtime.executor import resolve_container_binary, run_isolated_cmd
+from core.runtime.executor import resolve_container_binary
+from core.runtime.grompp import run_grompp_audited
 
 
 def _run_mdrun_live(cmd: list[str]) -> None:
@@ -48,6 +49,7 @@ def main() -> None:
     parser.add_argument("--sys_name", required=True)
     parser.add_argument("--minim_flags", required=True)
     parser.add_argument("--eq_flags", required=True)
+    parser.add_argument("--maxwarn", type=int, required=True)
     args = parser.parse_args()
 
     for p in args.posre_files:
@@ -60,6 +62,9 @@ def main() -> None:
     protocol_p = Path("protocol.txt")
     if not protocol_p.exists():
         raise FileNotFoundError("FATAL: protocol.txt playlist not found!")
+
+    audit_jsonl = Path("grompp_audit.jsonl")
+    audit_jsonl.write_text("", encoding="utf-8")
 
     gmx_bin = resolve_container_binary("gmx", "/opt/containers/bin/gmx")
     prev_gro = str(args.input_gro)
@@ -98,18 +103,17 @@ def main() -> None:
                 str(args.topol),
                 "-n",
                 str(args.ndx),
-                "-maxwarn",
-                "0",
             ]
             if prev_cpt and Path(prev_cpt).exists() and p_type != "minim":
                 grompp_cmd.extend(["-t", prev_cpt])
 
-            run_isolated_cmd(
-                grompp_cmd,
-                desc=f"gmx grompp [{stage}]",
+            run_grompp_audited(
+                cmd_without_maxwarn=grompp_cmd,
+                sys_name=str(args.sys_name),
+                stage=stage,
+                maxwarn=int(args.maxwarn),
+                audit_jsonl_path=audit_jsonl,
                 timeout_s=1800,
-                env=None,
-                input_text=None,
             )
 
             exec_flags = args.minim_flags if p_type == "minim" else args.eq_flags

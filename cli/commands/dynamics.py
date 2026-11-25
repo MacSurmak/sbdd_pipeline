@@ -13,6 +13,7 @@ from core.config import build_nextflow_args, load_project_configs, require_secti
 from core.config.schemas.md import build_dynamics_config_dict
 from core.db import System, Target, Trajectory, get_session
 from core.runtime.executor import assert_permanent_path
+from core.runtime.grompp import parse_maxwarn_spec, print_grompp_audit_jsonl
 from core.runtime.orchestrator import execute_nextflow
 
 console: Final[Console] = Console()
@@ -24,6 +25,7 @@ def run_dynamics(
     urgent: bool,
     local: bool,
     resume: bool,
+    maxwarn: str | None,
 ) -> None:
     """Executes chunked MD and guarantees atomic registration of Trajectory records."""
     cwd = Path.cwd()
@@ -154,6 +156,19 @@ def run_dynamics(
     }
     session.close()
 
+    valid_sys_names = {str(item["id"]) for item in plan_list}
+    maxwarn_map = parse_maxwarn_spec(maxwarn, valid_sys_names)
+    for item in plan_list:
+        sys_id = str(item["id"])
+        item["maxwarn"] = maxwarn_map[sys_id] if sys_id in maxwarn_map else 0
+
+    if maxwarn_map:
+        pairs = ", ".join(f"{k}={v}" for k, v in sorted(maxwarn_map.items()))
+        console.print(
+            f"[bold yellow]⚠ Explicit grompp --maxwarn overrides active: {pairs} "
+            f"(all other systems strictly maxwarn=0)[/bold yellow]"
+        )
+
     md_plan_payload = {
         "config": build_dynamics_config_dict(configs, cwd, max_reps_dispatch),
         "systems": plan_list,
@@ -164,6 +179,8 @@ def run_dynamics(
 
     receipt_file = cwd / "dynamics_receipt.tsv"
     receipt_file.unlink(missing_ok=True)
+    grompp_audit_file = cwd / "grompp_audit.jsonl"
+    grompp_audit_file.unlink(missing_ok=True)
 
     console.print(
         f"[bold cyan]Dispatched MD for {len(plan_list)} System(s): {[s['id'] for s in plan_list]}[/bold cyan]"
@@ -186,6 +203,8 @@ def run_dynamics(
         auto_clean=False,
         configs=configs,
     )
+
+    print_grompp_audit_jsonl(grompp_audit_file, console)
 
     if ret_code != 0:
         raise RuntimeError(

@@ -16,7 +16,8 @@ workflow DYNAMICS_WF {
     ch_systems_to_simulate = Channel.fromList(systemsList).map { target ->
         def meta = [
             id: target.id,
-            project: params.project_name
+            project: params.project_name,
+            maxwarn: (target.maxwarn as int)
         ]
         def gro = file(target.gro).toAbsolutePath()
         def top = file(target.top).toAbsolutePath()
@@ -37,6 +38,8 @@ workflow DYNAMICS_WF {
         ch_prod_protocol,
         cfg
     )
+
+    RUN_CHUNKED_MD.out.grompp_audit.collectFile(name: 'grompp_audit.jsonl', storeDir: params.outdir)
 
     RUN_CHUNKED_MD.out.final_state.map { meta, out_gro, out_cpt, out_tpr, top, ndx, pos ->
         def raw_dir = file("${params.outdir}/md_runs/${meta.id}/rep_${meta.rep}/raw").toAbsolutePath()
