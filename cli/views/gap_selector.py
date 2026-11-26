@@ -70,7 +70,7 @@ def _render_selector_panel(
         key = (gap.orig_start, gap.orig_end)
         is_sel = key in selected
         pointer = "[bold cyan]>[/bold cyan]" if idx == cursor else " "
-        box = "[bold green][x][/bold green]" if is_sel else "[dim][ ][/dim]"
+        box = "[bold green]✔[/bold green]" if is_sel else "[dim]·[/dim]"
         seq_prev = (
             gap.sequence
             if len(gap.sequence) <= _SEQ_PREVIEW_MAX
