@@ -98,9 +98,10 @@ def _render_selector_panel(
     windows = plan_domain_and_window_inpainting(
         len(report.clamped_seq), report.internal_gaps, selected
     )
+    offset = report.first_resolved - 1
     if windows:
         win_desc = ", ".join(
-            f"[{w.start}..{w.end}] ({w.end - w.start + 1} aa, {len(w.gaps)}g)"
+            f"[{w.start + offset}..{w.end + offset}] ({w.end - w.start + 1} aa, {len(w.gaps)}g)"
             for w in windows
         )
     else:
