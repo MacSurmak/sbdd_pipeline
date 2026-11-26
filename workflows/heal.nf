@@ -20,6 +20,7 @@ workflow HEAL_WF {
             id: task.frame_id,
             target: task.target_name,
             fasta_seq: task.fasta_seq,
+            heal_gaps_json: groovy.json.JsonOutput.toJson(task.heal_gaps),
             project: params.project_name
         ]
         [ meta, raw_pdb ]

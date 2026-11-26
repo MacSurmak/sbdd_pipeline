@@ -8,6 +8,8 @@ from pathlib import Path
 import sys
 from typing import Final
 from rich.console import Console
+from cli.views.gap_selector import select_gaps_interactive
+from core.chem.gaps import detect_structure_gaps
 from core.config import build_nextflow_args, load_project_configs
 from core.db import ReceptorFrame, Target, get_session
 from core.runtime.orchestrator import execute_nextflow
@@ -73,12 +75,16 @@ def run_heal(
 
     heal_plan = []
     for f in broken_frames:
+        raw_pdb_path = Path(f.path).resolve()
+        gap_report = detect_structure_gaps(raw_pdb_path, str(f.target.reference_sequence))
+        selected_pairs = select_gaps_interactive(f.name, gap_report, console)
         heal_plan.append(
             {
                 "target_name": f.target.name,
                 "frame_id": f.name,
-                "path_raw": str(Path(f.path).resolve()),
+                "path_raw": str(raw_pdb_path),
                 "fasta_seq": f.target.reference_sequence,
+                "heal_gaps": [[s, e] for s, e in selected_pairs],
             }
         )
 

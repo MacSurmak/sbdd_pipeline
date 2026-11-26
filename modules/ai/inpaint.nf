@@ -19,6 +19,7 @@ process HEAL_STRUCTURE {
     colabfold_python ${projectDir}/workers/heal/loop_inpaint.py \\
         --crystal ${raw_pdb} \\
         --fasta_seq "${meta.fasta_seq}" \\
+        --heal_gaps '${meta.heal_gaps_json}' \\
         --out_pdb final_complex.pdb \\
         --out_report healing_report.txt
     """
