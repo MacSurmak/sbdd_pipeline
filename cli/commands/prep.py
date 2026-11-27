@@ -391,6 +391,44 @@ def _enumerate_bound_substances(
     return states_by_sub_id
 
 
+def _filter_states_by_population(
+    states_by_sub_id: dict[int, list[EpikStateEntry]],
+    min_population_pct: float,
+) -> dict[int, list[EpikStateEntry]]:
+    """
+    Filters enumerated Epik microstates per substance by minimum aqueous population (%).
+    Always retains the most populated state so no bound substance is dropped.
+    """
+    filtered: dict[int, list[EpikStateEntry]] = {}
+    for sub_id, entries in states_by_sub_id.items():
+        if not entries:
+            filtered[sub_id] = []
+            continue
+        ranked = sorted(
+            entries,
+            key=lambda e: (-e.population_pct, e.state_penalty, e.state.state_hash),
+        )
+        kept = [e for e in ranked if e.population_pct >= min_population_pct]
+        if not kept:
+            kept = [ranked[0]]
+        kept_ids = {e.state.id for e in kept}
+        dropped = [e for e in ranked if e.state.id not in kept_ids]
+        if dropped:
+            sub_name = str(ranked[0].state.substance.name)
+            dropped_desc = ", ".join(
+                f"q={e.state.formal_charge:+d} ({e.population_pct:.1f}%)"
+                if e.state.formal_charge != 0
+                else f"q=0 ({e.population_pct:.1f}%)"
+                for e in dropped
+            )
+            console.print(
+                f"  [dim]Skipping {len(dropped)} minor state(s) for {sub_name} "
+                f"(< {min_population_pct:.1f}%): {dropped_desc}[/dim]"
+            )
+        filtered[sub_id] = kept
+    return filtered
+
+
 def _format_branch_tag(
     branched_items: list[tuple[str, SubstanceState, list[SubstanceState]]],
 ) -> str:
@@ -495,10 +533,11 @@ def run_prep(
     configs = load_project_configs(cwd)
     prep_cfg = build_prep_config_dict(configs)
     max_combos = int(str(prep_cfg["max_state_combinations"]))
+    min_state_pop_pct = float(str(prep_cfg["min_state_population_pct"]))
 
     states_by_sub_id: dict[int, list[EpikStateEntry]] = {}
     if raw_frames:
-        states_by_sub_id = _enumerate_bound_substances(
+        raw_states_by_sub_id = _enumerate_bound_substances(
             session=session,
             cwd=cwd,
             raw_frames=raw_frames,
@@ -507,6 +546,10 @@ def run_prep(
             urgent=urgent,
             local=local,
             resume=resume,
+        )
+        states_by_sub_id = _filter_states_by_population(
+            raw_states_by_sub_id,
+            min_state_pop_pct,
         )
 
     rec_plan: list[dict[str, str | list[str] | list[dict[str, str | int | bool | None]]]] = []

@@ -10,6 +10,7 @@ preparation:
   ph_tolerance: 1.0
   epik_max_states: 16
   max_state_combinations: 4
+  min_state_population_pct: 10.0
   minimize_rmsd: 0.3
   cap_termini: true
 

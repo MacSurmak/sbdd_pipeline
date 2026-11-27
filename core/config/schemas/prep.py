@@ -10,8 +10,18 @@ ARCHITECTURAL ROLE:
 """
 
 from typing import Final
-from core.config.base import ConfigDict, optional_section, parse_bool, require_section
+
+from core.config.base import (
+    ConfigDict,
+    ConfigValue,
+    optional_section,
+    parse_bool,
+    require_section,
+)
 from core.config.schemas.docking import build_rescore_config_dict
+
+MIN_STATE_POPULATION_LOWER_BOUND: Final[float] = 0.0
+MIN_STATE_POPULATION_UPPER_BOUND: Final[float] = 100.0
 
 VALID_PPM_MEMBRANE_CODES: Final[frozenset[str]] = frozenset(
     {
@@ -41,6 +51,19 @@ VALID_PPM_MEMBRANE_CODES: Final[frozenset[str]] = frozenset(
 )
 
 
+def _parse_min_state_population_pct(raw_val: ConfigValue) -> float:
+    """Validates `preparation.min_state_population_pct` within [0.0, 100.0]."""
+    val = float(str(raw_val))
+    if not (
+        MIN_STATE_POPULATION_LOWER_BOUND <= val <= MIN_STATE_POPULATION_UPPER_BOUND
+    ):
+        raise ValueError(
+            "FATAL: 'preparation.min_state_population_pct' must be in [0.0, 100.0], "
+            f"got {val}!"
+        )
+    return val
+
+
 def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
     """
     Validates receptor, ligand, and membrane preparation settings and returns a
@@ -52,6 +75,7 @@ def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
         "ph_tolerance",
         "epik_max_states",
         "max_state_combinations",
+        "min_state_population_pct",
         "minimize_rmsd",
         "cap_termini",
     ):
@@ -69,6 +93,9 @@ def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
         raise ValueError(
             "FATAL: 'preparation.epik_max_states' and 'preparation.max_state_combinations' must be positive integers!"
         )
+    min_state_population_pct = _parse_min_state_population_pct(
+        prep_cfg["min_state_population_pct"]
+    )
     rescore_cfg = build_rescore_config_dict(config)
 
     glide_cfg = require_section(config, "glide", "glide.yaml")
@@ -142,6 +169,7 @@ def build_prep_config_dict(config: ConfigDict) -> ConfigDict:
         "ph_tolerance": float(str(prep_cfg["ph_tolerance"])),
         "epik_max_states": epik_max_states,
         "max_state_combinations": max_state_combos,
+        "min_state_population_pct": min_state_population_pct,
         "minimize_rmsd": float(str(prep_cfg["minimize_rmsd"])),
         "cap_termini": parse_bool(prep_cfg["cap_termini"], "preparation.cap_termini"),
         "membrane": is_mem,
