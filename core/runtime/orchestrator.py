@@ -184,6 +184,47 @@ def _resolve_entrypoint_session_id(
     return None
 
 
+def _configure_nextflow_env(scratch_nxf_home: Path, env: dict[str, str]) -> None:
+    """
+    Configures isolated offline Nextflow runtime environment from local `~/.nextflow`,
+    suppresses default/Tower plugin downloads, and forces JVM `FORK` launch mode.
+    """
+    home_nxf = Path.home() / ".nextflow"
+    for subdir in ("framework", "plugins"):
+        src = home_nxf / subdir
+        dst = scratch_nxf_home / subdir
+        if not src.exists() or dst.is_symlink():
+            continue
+        if dst.exists():
+            if dst.is_dir() and any(dst.iterdir()):
+                continue
+            shutil.rmtree(dst)
+        dst.symlink_to(src)
+
+    plugins_src = home_nxf / "plugins"
+    if plugins_src.exists():
+        env["NXF_PLUGINS_DIR"] = str(plugins_src.resolve())
+
+    env["NXF_PLUGINS_DEFAULT"] = "false"
+    env["NXF_DISABLE_CHECK_LATEST"] = "true"
+    for tower_key in (
+        "TOWER_ACCESS_TOKEN",
+        "TOWER_WORKSPACE_ID",
+        "TOWER_API_ENDPOINT",
+        "NXF_TOWER_ACCESS_TOKEN",
+    ):
+        env.pop(tower_key, None)
+
+    fw_dir = scratch_nxf_home / "framework"
+    if fw_dir.exists() and any(fw_dir.iterdir()):
+        env["NXF_OFFLINE"] = "true"
+
+    nxf_opts = env["NXF_OPTS"].strip() if "NXF_OPTS" in env else ""
+    fork_flag = "-Djdk.lang.Process.launchMechanism=FORK"
+    if fork_flag not in nxf_opts:
+        env["NXF_OPTS"] = f"{nxf_opts} {fork_flag}".strip()
+
+
 def execute_nextflow(
     entrypoint: str,
     extra_args: list[str],
@@ -235,6 +276,7 @@ def execute_nextflow(
     env = os.environ.copy()
     env["NXF_HOME"] = str(scratch_nxf_home.resolve())
     env["NXF_WORK"] = str(scratch_work.resolve())
+    _configure_nextflow_env(scratch_nxf_home, env)
 
     cmd = [
         "nextflow",
