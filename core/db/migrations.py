@@ -35,7 +35,7 @@ from core.db.models import (
     library_substances,
 )
 
-SCHEMA_VERSION: Final[int] = 8
+SCHEMA_VERSION: Final[int] = 9
 
 
 def _backfill_substance_state_metadata(conn: Connection) -> None:
