@@ -275,6 +275,19 @@ def migrate_schema(engine: Engine) -> None:
                     )
             _backfill_substance_state_metadata(conn)
 
+        cursor_mp = conn.exec_driver_sql("PRAGMA table_info(mmpbsa_runs)")
+        existing_mp_cols = {row[1] for row in cursor_mp.fetchall()}
+        if existing_mp_cols:
+            for eq_col in ("delta_g_equilibrium_mean", "delta_g_equilibrium_sem"):
+                if eq_col not in existing_mp_cols:
+                    conn.exec_driver_sql(
+                        f"ALTER TABLE mmpbsa_runs ADD COLUMN {eq_col} FLOAT"
+                    )
+            if "delta_g_boltzmann_total" in existing_mp_cols:
+                conn.exec_driver_sql(
+                    "ALTER TABLE mmpbsa_runs DROP COLUMN delta_g_boltzmann_total"
+                )
+
     target_tables: list[Table] = [
         t
         for t in (

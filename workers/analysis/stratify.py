@@ -8,7 +8,7 @@ ARCHITECTURAL ROLE:
   Performs bijective Point-to-State projection between independent thermodynamic
   evaluations `dG(t_j)` and conformational cluster states `C(t_j)` without synthetic
   interpolation, gating non-equilibrium transition spikes via Exclusion-First plateau
-  detection and computing the Boltzmann ensemble aggregate free energy.
+  detection and computing the equilibrium ensemble mean free energy and inter-replicate SEM.
 =========================================================================================
 """
 
@@ -19,10 +19,10 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
+from matplotlib.lines import Line2D
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from core.chem.constants import BOLTZMANN_KCAL_MOL_K
 
 type StratifyClusterStat = dict[str, int | float | str | None]
 type StratifySummary = dict[
@@ -232,7 +232,6 @@ def stratify_system_mmpbsa(
     labels_path: Path,
     time_map_path: Path,
     manifest_records: list[dict[str, str]],
-    temp_k: float,
     plateau_enabled: bool,
     paradigm: str,
     smoothing_tau_ns: float,
@@ -394,12 +393,9 @@ def stratify_system_mmpbsa(
 
     unique_clusters = sorted(list(set(int(x) for x in df_strat["cluster_id"])))
     cluster_results: list[StratifyClusterStat] = []
-    boltzmann_log_terms: list[float] = []
-    kbt = BOLTZMANN_KCAL_MOL_K * temp_k
 
-    total_plateau_points = sum(
-        1 for row in stratified_samples if bool(row["is_plateau"])
-    )
+    all_eq_rows = [row for row in stratified_samples if bool(row["is_plateau"])]
+    total_plateau_points = len(all_eq_rows)
     if total_plateau_points == 0:
         raise ValueError(
             f"FATAL: Zero equilibrium plateau samples detected across entire system '{system_name}'!"
@@ -454,8 +450,6 @@ def stratify_system_mmpbsa(
                 float(std_dg / np.sqrt(len(dg_vals))) if len(dg_vals) > 1 else 0.0
             )
 
-        boltzmann_log_terms.append(math.log(pop_fraction) - (mean_dg / kbt))
-
         cluster_results.append(
             {
                 "cluster_id": int(cid),
@@ -469,25 +463,38 @@ def stratify_system_mmpbsa(
             }
         )
 
-    if not boltzmann_log_terms:
-        raise ValueError(
-            f"FATAL: Zero equilibrium basins contributed to Boltzmann partition sum for '{system_name}'!"
-        )
-    max_log_term = max(boltzmann_log_terms)
-    lse = max_log_term + math.log(
-        sum(math.exp(lt - max_log_term) for lt in boltzmann_log_terms)
+    eq_by_rep: dict[str, list[float]] = {}
+    for row in all_eq_rows:
+        r_lbl = str(row["replicate"])
+        if r_lbl not in eq_by_rep:
+            eq_by_rep[r_lbl] = []
+        eq_by_rep[r_lbl].append(float(row["delta_g"]))
+    eq_rep_means = np.asarray(
+        [sum(vals) / float(len(vals)) for vals in eq_by_rep.values()],
+        dtype=np.float64,
     )
-    boltzmann_total_dg = -kbt * lse
-    if not math.isfinite(boltzmann_total_dg):
+    eq_all_vals = np.asarray(
+        [float(row["delta_g"]) for row in all_eq_rows],
+        dtype=np.float64,
+    )
+    eq_mean_dg = float(np.mean(eq_rep_means))
+    if len(eq_rep_means) > 1:
+        eq_sem_dg = float(np.std(eq_rep_means, ddof=1) / np.sqrt(len(eq_rep_means)))
+    elif len(eq_all_vals) > 1:
+        eq_sem_dg = float(np.std(eq_all_vals, ddof=1) / np.sqrt(len(eq_all_vals)))
+    else:
+        eq_sem_dg = 0.0
+    if not (math.isfinite(eq_mean_dg) and math.isfinite(eq_sem_dg)):
         raise ValueError(
-            f"FATAL: Non-finite Boltzmann free energy ({boltzmann_total_dg}) computed for '{system_name}'!"
+            f"FATAL: Non-finite equilibrium free energy ({eq_mean_dg} +- {eq_sem_dg}) for '{system_name}'!"
         )
 
     summary_manifest: StratifySummary = {
         "system": system_name,
-        "temperature_kelvin": temp_k,
         "total_independent_samples": total_energy_points,
-        "boltzmann_total_delta_g": round(boltzmann_total_dg, 3),
+        "equilibrium_samples": total_plateau_points,
+        "equilibrium_mean_delta_g": round(eq_mean_dg, 3),
+        "equilibrium_sem_delta_g": round(eq_sem_dg, 3),
         "clusters": cluster_results,
     }
 
@@ -593,7 +600,7 @@ def stratify_system_mmpbsa(
     for c_stat in cluster_results:
         cid = int(str(c_stat["cluster_id"]))
         c_col = color_map[cid]
-        line = plt.Line2D([0], [0], color=c_col, lw=2.8)
+        line = Line2D([0], [0], color=c_col, lw=2.8)
         if c_stat["delta_g_mean"] is None:
             lbl = (
                 f"Basin #{cid}: transient (excluded, "
@@ -609,7 +616,7 @@ def stratify_system_mmpbsa(
         custom_lines.append(line)
         legend_labels.append(lbl)
 
-    line_trans = plt.Line2D([0], [0], color="red", alpha=0.3, lw=4.0)
+    line_trans = Line2D([0], [0], color="red", alpha=0.3, lw=4.0)
     custom_lines.append(line_trans)
     legend_labels.append(
         f"Excluded Non-Equilibrium Transition (|d_mu| >= {significance_z_crit} sigma or tau < {min_dwell_ns} ns)"
@@ -652,7 +659,6 @@ def main() -> None:
     parser.add_argument("--labels", required=True)
     parser.add_argument("--time_map", required=True)
     parser.add_argument("--replicates_manifest", required=True)
-    parser.add_argument("--temp_k", type=float, required=True)
     parser.add_argument("--paradigm", required=True)
     parser.add_argument("--smoothing_tau_ns", type=float, required=True)
     parser.add_argument("--significance_z_crit", type=float, required=True)
@@ -682,7 +688,6 @@ def main() -> None:
         labels_path=Path(args.labels),
         time_map_path=Path(args.time_map),
         manifest_records=manifest_records,
-        temp_k=float(args.temp_k),
         plateau_enabled=(not bool(args.disable_plateau_detection)),
         paradigm=str(args.paradigm),
         smoothing_tau_ns=float(args.smoothing_tau_ns),

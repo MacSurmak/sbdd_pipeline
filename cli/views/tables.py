@@ -587,7 +587,10 @@ def render_clustering_basin_table(
 def render_stratification_table(
     sys_name: str,
     clustering_name: str,
-    boltz_total: float,
+    eq_mean: float,
+    eq_sem: float,
+    eq_samples: int,
+    total_samples: int,
     clusters_list: list[dict[str, int | float | str | None]],
     out_plot: Path,
     out_ts: Path,
@@ -623,7 +626,9 @@ def render_stratification_table(
     console.print(table)
     console.print(
         f"===========================================================================\n"
-        f" [bold magenta]{sys_name} (Boltzmann dG_total):[/bold magenta] [bold green]{boltz_total:.2f} kcal/mol[/bold green]\n"
+        f" [bold magenta]{sys_name} (Equilibrium dG_eq):[/bold magenta] "
+        f"[bold green]{eq_mean:.2f} +- {eq_sem:.2f} kcal/mol[/bold green] "
+        f"[dim]({eq_samples}/{total_samples} equilibrium frames)[/dim]\n"
         f"==========================================================================="
     )
     console.print(f"[dim]Plot:[/dim] {out_plot}")

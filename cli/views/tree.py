@@ -284,14 +284,17 @@ def print_tree(
                             "[bold magenta]MM-PBSA Thermodynamic Runs[/bold magenta]"
                         )
                         for m_run in mmpbsa_runs:
-                            boltz_str = (
-                                f", Boltzmann dG={m_run.delta_g_boltzmann_total:.2f} kcal/mol"
-                                if m_run.delta_g_boltzmann_total is not None
+                            eq_str = (
+                                f", Equilibrium dG={m_run.delta_g_equilibrium_mean:.2f} +- {m_run.delta_g_equilibrium_sem:.2f} kcal/mol"
+                                if (
+                                    m_run.delta_g_equilibrium_mean is not None
+                                    and m_run.delta_g_equilibrium_sem is not None
+                                )
                                 else ""
                             )
                             mmpbsa_branch.add(
                                 f"[magenta]Run #{m_run.id}[/magenta]: [green]dG={m_run.delta_g_overall_mean:.2f} +- {m_run.delta_g_overall_sem:.2f} kcal/mol[/green]"
-                                f"{boltz_str} [dim](interval={m_run.sample_interval_ps} ps, T={m_run.temperature} K)[/dim]"
+                                f"{eq_str} [dim](interval={m_run.sample_interval_ps} ps, T={m_run.temperature} K)[/dim]"
                             )
 
                     c_runs = (

@@ -390,7 +390,7 @@ def main() -> None:
     # 7.5 traj-stratify (Conformation-conditioned MM-PBSA energy stratification)
     p_strat = subparsers.add_parser(
         "traj-stratify",
-        help="Stratify independent MM-PBSA evaluations across conformational macro-basins and compute Boltzmann total",
+        help="Stratify independent MM-PBSA evaluations across conformational macro-basins and compute equilibrium ensemble mean",
     )
     p_strat.add_argument(
         "--system", help="Physical system name to stratify (e.g. sys_RY12_clean_KVR)"
@@ -402,11 +402,6 @@ def main() -> None:
     )
     p_strat.add_argument(
         "--clustering", help="Explicit name of the ClusteringRun to stratify against"
-    )
-    p_strat.add_argument(
-        "--temp-k",
-        type=float,
-        help="Simulation temperature in Kelvin (default from DB)",
     )
 
     # 7.0 traj-flag
@@ -793,7 +788,6 @@ def main() -> None:
             system=args.system,
             all_systems=args.all,
             clustering=args.clustering,
-            temp_k=args.temp_k,
         )
     elif subcmd == "traj-metrics":
         run_metrics(

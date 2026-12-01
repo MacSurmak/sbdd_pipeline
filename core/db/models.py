@@ -596,7 +596,8 @@ class MmpbsaRun(Base):
     path_csv: Mapped[str] = mapped_column(String, nullable=False)
     delta_g_overall_mean: Mapped[float] = mapped_column(Float, nullable=False)
     delta_g_overall_sem: Mapped[float] = mapped_column(Float, nullable=False)
-    delta_g_boltzmann_total: Mapped[float | None] = mapped_column(Float, nullable=True)
+    delta_g_equilibrium_mean: Mapped[float | None] = mapped_column(Float, nullable=True)
+    delta_g_equilibrium_sem: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
     )

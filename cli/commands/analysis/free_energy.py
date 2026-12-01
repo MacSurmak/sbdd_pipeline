@@ -365,7 +365,6 @@ def run_stratify(
     system: str | None,
     all_systems: bool,
     clustering: str | None,
-    temp_k: float | None,
 ) -> None:
     """Projects independent MM-PBSA measurements `dG(t)` onto conformational macro-basins `C(t)`."""
     cwd = Path.cwd()
@@ -449,11 +448,6 @@ def run_stratify(
         out_json = task_dir / "stratification_summary.json"
         out_plot = task_dir / f"{target_c_run.name}_stratified_rmsd.png"
         out_ts = task_dir / "stratified_timeseries.tsv"
-        effective_temp = (
-            float(temp_k)
-            if temp_k is not None
-            else float(str(m_run.temperature))
-        )
 
         clean_trajs = (
             session.query(Trajectory)
@@ -487,7 +481,6 @@ def run_stratify(
             labels_path=labels_p,
             time_map_path=time_map_p,
             manifest_records=rep_manifest_data,
-            temp_k=effective_temp,
             plateau_enabled=bool(plateau_cfg["enabled"]),
             paradigm=str(plateau_cfg["paradigm"]),
             smoothing_tau_ns=float(str(plateau_cfg["smoothing_tau_ns"])),
@@ -502,8 +495,12 @@ def run_stratify(
             out_timeseries=out_ts.resolve(),
         )
 
-        boltz_total = float(str(strat_data["boltzmann_total_delta_g"]))
-        m_run.delta_g_boltzmann_total = boltz_total
+        eq_mean = float(str(strat_data["equilibrium_mean_delta_g"]))
+        eq_sem = float(str(strat_data["equilibrium_sem_delta_g"]))
+        eq_samples = int(str(strat_data["equilibrium_samples"]))
+        total_samples = int(str(strat_data["total_independent_samples"]))
+        m_run.delta_g_equilibrium_mean = eq_mean
+        m_run.delta_g_equilibrium_sem = eq_sem
 
         clusters_list = (
             strat_data["clusters"]
@@ -533,7 +530,10 @@ def run_stratify(
         render_stratification_table(
             sys_name=str(sys_obj.name),
             clustering_name=str(target_c_run.name),
-            boltz_total=boltz_total,
+            eq_mean=eq_mean,
+            eq_sem=eq_sem,
+            eq_samples=eq_samples,
+            total_samples=total_samples,
             clusters_list=clusters_list,
             out_plot=out_plot,
             out_ts=out_ts,
