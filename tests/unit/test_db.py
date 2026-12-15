@@ -1,25 +1,32 @@
-"""Comprehensive 3NF relational, cascade, scratch-guard, and repository tests for sbdd.db."""
+"""Comprehensive 3NF relational, FK, rollback, cascade, scratch-guard, and repository tests for sbdd.db."""
 
+import hashlib
 from pathlib import Path
 from typing import Final
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from sbdd.db import (
     FRAMEWORK_DIR,
     Artifact,
+    ClusteringRun,
     DockingPose,
     DockingRun,
     DockingRunPose,
+    EpikRun,
+    EpikRunState,
     MdSystem,
     MmpbsaReplicate,
     ReceptorFrame,
+    StructuralPose,
     Substance,
     SubstanceState,
     SystemRestraint,
     Target,
     TrajectoryChunk,
+    TrajectoryCluster,
     create_docking_run,
     get_next_chunk_index,
     init_project_db,
@@ -40,24 +47,32 @@ EXPECTED_RANKING_COUNT: Final[int] = 2
 STRONG_VINA_AFFINITY: Final[float] = -9.8
 WEAK_VINA_AFFINITY: Final[float] = -6.4
 EXPECTED_RESTRAINT_STEPS: Final[int] = 4
+EXPECTED_GAT1_COFACTOR_COUNT: Final[int] = 3
+EXPECTED_EPIK_POPULATION: Final[float] = 98.5
+EXPECTED_CLUSTER_FRAMES: Final[int] = 420
+
+
+def _reg_art(session: Session, key: str, *, kind: str = "file") -> Artifact:
+    """Helper registering a deterministic Artifact row for strict FK compliance."""
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return register_artifact(
+        session, ArtifactRef(key=key, sha256=digest, size_bytes=64), kind=kind
+    )
 
 
 # ---------------------------------------------------------------------------
-# 1. Session guards (Codebase Immutability, No Ghost DBs, WAL & FK PRAGMAs)
+# 1. Session guards, WAL/FK PRAGMAs & transaction rollback on exception
 # ---------------------------------------------------------------------------
 
 
 def test_session_guards_and_sqlite_wal_pragmas(tmp_path: Path) -> None:
-    # Codebase Immutability Guard: never allow DB inside repository directory
     with pytest.raises(PermissionError, match="pipeline codebase"):
         init_project_db(FRAMEWORK_DIR / "sbdd_state.db", create_if_missing=True)
 
-    # No Ghost DB Guard: fail-fast when DB is absent and create_if_missing=False
     missing_db = tmp_path / "uninitialized" / "sbdd_state.db"
     with pytest.raises(FileNotFoundError, match="not found"):
         init_project_db(missing_db, create_if_missing=False)
 
-    # Create fresh DB and verify SQLite WAL + foreign_keys=ON PRAGMAs
     db_path = tmp_path / "proj" / "sbdd_state.db"
     engine, factory = init_project_db(db_path, create_if_missing=True)
     try:
@@ -70,8 +85,23 @@ def test_session_guards_and_sqlite_wal_pragmas(tmp_path: Path) -> None:
         engine.dispose()
 
 
+def test_session_scope_rolls_back_partial_writes_on_exception(tmp_path: Path) -> None:
+    engine, factory = init_project_db(tmp_path / "sbdd_state.db", create_if_missing=True)
+    try:
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            with session_scope(factory) as s:
+                s.add(Target(name="ROLLED_BACK_TARGET"))
+                s.flush()
+                raise RuntimeError("simulated crash")
+
+        with session_scope(factory) as s:
+            assert s.scalars(select(Target)).all() == []
+    finally:
+        engine.dispose()
+
+
 # ---------------------------------------------------------------------------
-# 2. Zero Scratch Leakage Barrier on all artifact_key columns
+# 2. Zero Scratch Leakage Barrier & Strict Artifact Foreign Key enforcement
 # ---------------------------------------------------------------------------
 
 
@@ -105,6 +135,50 @@ def test_orm_scratch_barrier_blocks_ephemeral_and_traversal_paths(
             end_ns=25.0,
             xtc_artifact_key=bad_path,
         )
+
+
+def test_strict_artifact_foreign_key_rejects_unregistered_key_and_restricts_delete(
+    tmp_path: Path,
+) -> None:
+    engine, factory = init_project_db(tmp_path / "sbdd_state.db", create_if_missing=True)
+    try:
+        # Unregistered artifact_key MUST fail FK check at DB level
+        with pytest.raises(IntegrityError):
+            with session_scope(factory) as s:
+                t = Target(name="GAT1")
+                s.add(t)
+                s.flush()
+                s.add(
+                    ReceptorFrame(
+                        target_id=t.id,
+                        name="orphan_frame",
+                        artifact_key="receptors/unregistered.pdb",
+                    )
+                )
+
+        # Registered artifact referenced by ReceptorFrame MUST block deletion (RESTRICT)
+        with session_scope(factory) as s:
+            art = _reg_art(s, "receptors/registered.pdb", kind="pdb")
+            t = Target(name="GAT1")
+            s.add(t)
+            s.flush()
+            s.add(
+                ReceptorFrame(
+                    target_id=t.id,
+                    name="valid_frame",
+                    artifact_key=art.key,
+                )
+            )
+
+        with pytest.raises(IntegrityError):
+            with session_scope(factory) as s:
+                art_row = s.scalar(
+                    select(Artifact).where(Artifact.key == "receptors/registered.pdb")
+                )
+                assert art_row is not None
+                s.delete(art_row)
+    finally:
+        engine.dispose()
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +231,11 @@ def test_m2m_library_dedup_docking_cache_ranking_and_run_delete_safety(
     engine, factory = init_project_db(tmp_path / "sbdd_state.db", create_if_missing=True)
     try:
         with session_scope(factory) as s:
+            _reg_art(s, "receptors/GAT1/7SK2.pdb", kind="pdb")
+            _reg_art(s, "substances/qn/ala.sdf", kind="sdf")
+            _reg_art(s, "docking/GAT1/eoh_m1.sdf", kind="sdf")
+            _reg_art(s, "docking/GAT1/ala_m1.sdf", kind="sdf")
+
             target = Target(name="GAT1")
             s.add(target)
             s.flush()
@@ -168,7 +247,6 @@ def test_m2m_library_dedup_docking_cache_ranking_and_run_delete_safety(
             s.add(frame)
             s.flush()
 
-            # Same InChIKey added to 2 libraries -> single Substance row, 2 Library links
             sub1_a = upsert_substance_with_library(
                 s,
                 inchikey="QNAYBMKLOCPYGJ-UWTATZPHSA-N",
@@ -197,7 +275,6 @@ def test_m2m_library_dedup_docking_cache_ranking_and_run_delete_safety(
             assert sub1_a.id == sub1_b.id
             assert len(sub1_a.libraries) == EXPECTED_LIBRARY_COUNT
 
-            # Cache poses & attach to DockingRun
             param_hash = "d" * 64
             pose_weak = DockingPose(
                 receptor_frame_id=frame.id,
@@ -235,25 +312,22 @@ def test_m2m_library_dedup_docking_cache_ranking_and_run_delete_safety(
             )
             s.flush()
 
-            # Physical energy ranking: -9.8 MUST come before -6.4
             ranking = query_docking_run_ranking(s, run.id)
             assert len(ranking) == EXPECTED_RANKING_COUNT
             assert ranking[0].vina_affinity == STRONG_VINA_AFFINITY
             assert ranking[0].substance_name == "L-Ala"
             assert ranking[1].vina_affinity == WEAK_VINA_AFFINITY
 
-            # Deleting DockingRun must NOT destroy cached DockingPose rows!
             s.delete(run)
             s.flush()
-            remaining_poses = s.scalars(select(DockingPose)).all()
-            assert len(remaining_poses) == EXPECTED_RANKING_COUNT
+            assert len(s.scalars(select(DockingPose)).all()) == EXPECTED_RANKING_COUNT
             assert s.scalar(select(DockingRun)) is None
     finally:
         engine.dispose()
 
 
 # ---------------------------------------------------------------------------
-# 5. Dynamic MD Chunks (>20, no Nextflow ceiling), Restraints & Cascade FKs
+# 5. Dynamic MD Chunks (>20), Restraints, MM-PBSA & Cascade Delete
 # ---------------------------------------------------------------------------
 
 
@@ -261,6 +335,10 @@ def test_dynamic_md_chunks_restraints_mmpbsa_and_cascade_delete(tmp_path: Path) 
     engine, factory = init_project_db(tmp_path / "sbdd_state.db", create_if_missing=True)
     try:
         with session_scope(factory) as s:
+            _reg_art(s, "receptors/f1.pdb", kind="pdb")
+            _reg_art(s, "md/sys1/solv.gro", kind="gro")
+            _reg_art(s, "mmpbsa/sys1/r1.csv", kind="csv")
+
             target = Target(name="GAT1")
             s.add(target)
             s.flush()
@@ -302,7 +380,6 @@ def test_dynamic_md_chunks_restraints_mmpbsa_and_cascade_delete(tmp_path: Path) 
             s.add(md_sys)
             s.flush()
 
-            # Dynamic restraint ladder (4 arbitrary steps)
             for idx, force_kj in enumerate((1000.0, 500.0, 100.0, 10.0), start=1):
                 s.add(
                     SystemRestraint(
@@ -314,8 +391,9 @@ def test_dynamic_md_chunks_restraints_mmpbsa_and_cascade_delete(tmp_path: Path) 
                     )
                 )
 
-            # Dynamic chunks 1..25 (proving >20 Nextflow ceiling is completely gone)
             for chunk_i in range(1, DYNAMIC_CHUNK_COUNT + 1):
+                xtc_key = f"md/sys1/r1_c{chunk_i:03d}.xtc"
+                _reg_art(s, xtc_key, kind="xtc")
                 s.add(
                     TrajectoryChunk(
                         md_system_id=md_sys.id,
@@ -324,7 +402,7 @@ def test_dynamic_md_chunks_restraints_mmpbsa_and_cascade_delete(tmp_path: Path) 
                         start_ns=(chunk_i - 1) * 20.0,
                         end_ns=chunk_i * 20.0,
                         status="done",
-                        xtc_artifact_key=f"md/sys1/r1_c{chunk_i:03d}.xtc",
+                        xtc_artifact_key=xtc_key,
                     )
                 )
             s.add(
@@ -345,10 +423,8 @@ def test_dynamic_md_chunks_restraints_mmpbsa_and_cascade_delete(tmp_path: Path) 
                 == EXPECTED_NEXT_CHUNK_AFTER_25
             )
             assert get_next_chunk_index(s, md_system_id=md_sys.id, replicate=2) == 1
-
             md_sys_id = md_sys.id
 
-        # Duplicate (md_system_id, replicate, chunk_index) must fail 3NF unique constraint
         with pytest.raises(IntegrityError):
             with session_scope(factory) as s:
                 s.add(
@@ -361,7 +437,6 @@ def test_dynamic_md_chunks_restraints_mmpbsa_and_cascade_delete(tmp_path: Path) 
                     )
                 )
 
-        # Verify CASCADE delete from Target wipes frames, md_systems, restraints, chunks, mmpbsa
         with session_scope(factory) as s:
             t_del = s.scalar(select(Target).where(Target.name == "GAT1"))
             assert t_del is not None
@@ -371,5 +446,173 @@ def test_dynamic_md_chunks_restraints_mmpbsa_and_cascade_delete(tmp_path: Path) 
             assert s.scalars(select(TrajectoryChunk)).all() == []
             assert s.scalars(select(SystemRestraint)).all() == []
             assert s.scalars(select(MmpbsaReplicate)).all() == []
+    finally:
+        engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 6. Cofactors (GAT-1 2x Na+ + Cl-), EpikRun/State & Clustering/Medoids
+# ---------------------------------------------------------------------------
+
+
+def test_gat1_cofactors_epik_runs_and_clustering_medoid_lineage(tmp_path: Path) -> None:
+    engine, factory = init_project_db(tmp_path / "sbdd_state.db", create_if_missing=True)
+    try:
+        with session_scope(factory) as s:
+            for key in (
+                "receptors/GAT1/7SK2.pdb",
+                "receptors/GAT1/medoid_c0.pdb",
+                "cofactors/GAT1/na1.pdb",
+                "cofactors/GAT1/na2.pdb",
+                "cofactors/GAT1/cl1.pdb",
+                "clustering/GAT1/labels.npy",
+                "clustering/GAT1/time_map.json",
+            ):
+                _reg_art(s, key)
+
+            target = Target(name="GAT1")
+            s.add(target)
+            s.flush()
+            frame = ReceptorFrame(
+                target_id=target.id,
+                name="GAT1_7SK2",
+                artifact_key="receptors/GAT1/7SK2.pdb",
+            )
+            na_sub = Substance(
+                inchikey="FKNQFGJONOIPTF-UHFFFAOYSA-N",
+                smiles="[Na+]",
+                name="Sodium",
+                res_name="NA",
+                substance_type="ion",
+            )
+            cl_sub = Substance(
+                inchikey="VEXZGXHMUGYJMC-UHFFFAOYSA-N",
+                smiles="[Cl-]",
+                name="Chloride",
+                res_name="CL",
+                substance_type="ion",
+            )
+            s.add_all([frame, na_sub, cl_sub])
+            s.flush()
+
+            na_state = SubstanceState(
+                substance_id=na_sub.id,
+                state_hash="na_plus_0001",
+                isomeric_smiles="[Na+]",
+                formal_charge=1,
+            )
+            cl_state = SubstanceState(
+                substance_id=cl_sub.id,
+                state_hash="cl_minus_001",
+                isomeric_smiles="[Cl-]",
+                formal_charge=-1,
+            )
+            s.add_all([na_state, cl_state])
+            s.flush()
+
+            # Epik pH enumeration cache + state penalty
+            epik = EpikRun(
+                substance_id=na_sub.id,
+                target_ph=7.4,
+                ph_tolerance=2.0,
+                max_states=8,
+            )
+            s.add(epik)
+            s.flush()
+            epik_state = EpikRunState(
+                epik_run_id=epik.id,
+                substance_state_id=na_state.id,
+                state_penalty=0.0,
+                population_pct=EXPECTED_EPIK_POPULATION,
+            )
+            s.add(epik_state)
+            s.flush()
+            assert len(epik.run_states) == 1
+            assert epik.run_states[0].population_pct == EXPECTED_EPIK_POPULATION
+
+            # GAT-1 structural cofactors: 2 distinct Na+ sites + 1 Cl- site
+            na1 = StructuralPose(
+                substance_state_id=na_state.id,
+                receptor_frame_id=frame.id,
+                name="GAT1_NA1",
+                role="ion",
+                res_name="NA",
+                artifact_key="cofactors/GAT1/na1.pdb",
+            )
+            na2 = StructuralPose(
+                substance_state_id=na_state.id,
+                receptor_frame_id=frame.id,
+                name="GAT1_NA2",
+                role="ion",
+                res_name="NA",
+                artifact_key="cofactors/GAT1/na2.pdb",
+            )
+            cl1 = StructuralPose(
+                substance_state_id=cl_state.id,
+                receptor_frame_id=frame.id,
+                name="GAT1_CL1",
+                role="ion",
+                res_name="CL",
+                artifact_key="cofactors/GAT1/cl1.pdb",
+            )
+            s.add_all([na1, na2, cl1])
+            s.flush()
+
+            md_sys = MdSystem(
+                target_id=target.id,
+                receptor_frame_id=frame.id,
+                name="GAT1_holo_2Na_1Cl",
+                membrane=True,
+                cofactors=[na1, na2, cl1],
+            )
+            s.add(md_sys)
+            s.flush()
+            assert len(md_sys.cofactors) == EXPECTED_GAT1_COFACTOR_COUNT
+
+            # ClusteringRun -> TrajectoryCluster -> derived medoid ReceptorFrame
+            crun = ClusteringRun(
+                md_system_id=md_sys.id,
+                name="tica_hdbscan_v1",
+                feature_group="Pocket_CA",
+                align_group="TM_Helices",
+                algorithm="hdbscan",
+                dim_reduction="tica",
+                labels_artifact_key="clustering/GAT1/labels.npy",
+                time_map_artifact_key="clustering/GAT1/time_map.json",
+            )
+            s.add(crun)
+            s.flush()
+            cluster = TrajectoryCluster(
+                clustering_run_id=crun.id,
+                cluster_index=0,
+                cluster_rank=1,
+                population_fraction=0.62,
+                frame_count=EXPECTED_CLUSTER_FRAMES,
+                medoid_replicate=1,
+                medoid_frame=184,
+                medoid_time_ns=92.0,
+                compactness_spread=0.14,
+            )
+            s.add(cluster)
+            s.flush()
+
+            medoid_frame = ReceptorFrame(
+                target_id=target.id,
+                name="GAT1_medoid_c0",
+                source_type="md_medoid",
+                parent_frame_id=frame.id,
+                source_cluster_id=cluster.id,
+                artifact_key="receptors/GAT1/medoid_c0.pdb",
+            )
+            s.add(medoid_frame)
+            s.flush()
+            assert medoid_frame.source_cluster_id == cluster.id
+
+            # Deleting ClusteringRun wipes TrajectoryCluster but keeps medoid ReceptorFrame (SET NULL)
+            s.delete(crun)
+            s.flush()
+            s.refresh(medoid_frame)
+            assert s.scalars(select(TrajectoryCluster)).all() == []
+            assert medoid_frame.source_cluster_id is None
     finally:
         engine.dispose()
