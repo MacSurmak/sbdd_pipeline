@@ -56,14 +56,19 @@ class PrepOverride(BaseModel):
 
 
 class DockingConfig(BaseModel):
-    """Molecular docking stage parameters."""
+    """Molecular docking stage parameters (strictly aligned with Uni-Dock)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     engine: Literal["unidock"] = "unidock"
-    exhaustiveness: int = Field(default=128, ge=1)
-    num_modes: int = Field(default=9, ge=1)
-    autobox_add_angstrom: float = Field(default=4.0, ge=0.0)
+    search_mode: Literal["fast", "balance", "detail"] = "balance"
+    scoring: Literal["vina", "vinardo", "ad4"] = "vina"
+    refine_step: int = Field(default=5, ge=1, le=50)
+    num_modes: int = Field(default=9, ge=1, le=50)
+    energy_range: float = Field(default=3.0, gt=0.0, le=20.0)
+    epik_penalties: bool = True
+    autobox_add_angstrom: float = Field(default=4.0, ge=0.0, le=25.0)
+    seed: int = Field(default=42, ge=0)
     box_dims_angstrom: tuple[float, float, float] | None = None
 
     @field_validator("box_dims_angstrom")
@@ -80,9 +85,14 @@ class DockingOverride(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     engine: Literal["unidock"] | None = None
-    exhaustiveness: int | None = Field(default=None, ge=1)
-    num_modes: int | None = Field(default=None, ge=1)
-    autobox_add_angstrom: float | None = Field(default=None, ge=0.0)
+    search_mode: Literal["fast", "balance", "detail"] | None = None
+    scoring: Literal["vina", "vinardo", "ad4"] | None = None
+    refine_step: int | None = Field(default=None, ge=1, le=50)
+    num_modes: int | None = Field(default=None, ge=1, le=50)
+    energy_range: float | None = Field(default=None, gt=0.0, le=20.0)
+    epik_penalties: bool | None = None
+    autobox_add_angstrom: float | None = Field(default=None, ge=0.0, le=25.0)
+    seed: int | None = Field(default=None, ge=0)
     box_dims_angstrom: tuple[float, float, float] | None = None
 
     @field_validator("box_dims_angstrom")

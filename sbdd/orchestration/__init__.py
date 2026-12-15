@@ -1,4 +1,4 @@
-"""Orchestration layer: contracts, engine registry, NodeRunner, SlurmEngine, worker, and reconcile."""
+"""Orchestration layer: contracts, engine registry, NodeRunner, SlurmEngine, worker, reconcile, import."""
 
 from sbdd.orchestration.contracts import (
     CommandSpec,
@@ -14,6 +14,23 @@ from sbdd.orchestration.contracts import (
     TaskResult,
     TaskSpec,
     TaskStatus,
+)
+from sbdd.orchestration.import_service import (
+    PROJECT_CONFIG_FILENAME,
+    PROJECT_DB_FILENAME,
+    HeterogenExtractorFn,
+    ImportedFastaResult,
+    ImportedFrameSummary,
+    ImportedLibraryResult,
+    ImportedReceptorResult,
+    ProjectInitResult,
+    extract_heterogen_with_schrodinger,
+    get_project_tree_snapshot,
+    import_fasta,
+    import_ligands,
+    import_receptor,
+    init_project,
+    open_store_from_pipeline,
 )
 from sbdd.orchestration.reconcile import (
     DockingDeltaPlan,
@@ -42,12 +59,19 @@ from sbdd.orchestration.slurm import (
 from sbdd.orchestration.worker import execute_registered_task, run_worker_spec_file
 
 __all__ = [
+    "PROJECT_CONFIG_FILENAME",
+    "PROJECT_DB_FILENAME",
     "CommandSpec",
     "DockingDeltaPlan",
     "DockingPoseRecord",
     "DockingPoseSet",
     "EngineAdapter",
     "EngineRegistry",
+    "HeterogenExtractorFn",
+    "ImportedFastaResult",
+    "ImportedFrameSummary",
+    "ImportedLibraryResult",
+    "ImportedReceptorResult",
     "NodeRunner",
     "OutputCollector",
     "PartitionName",
@@ -56,6 +80,7 @@ __all__ = [
     "PreparedReceptor",
     "ProcessResult",
     "ProcessRunner",
+    "ProjectInitResult",
     "ReconcileSummary",
     "ResourceSpec",
     "SlurmEngine",
@@ -71,7 +96,14 @@ __all__ = [
     "compute_docking_delta",
     "compute_missing_md_chunks",
     "execute_registered_task",
+    "extract_heterogen_with_schrodinger",
     "format_slurm_walltime",
+    "get_project_tree_snapshot",
+    "import_fasta",
+    "import_ligands",
+    "import_receptor",
+    "init_project",
+    "open_store_from_pipeline",
     "reconcile_receipts",
     "resolve_binary",
     "resolve_node_scratch_dir",

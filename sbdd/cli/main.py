@@ -7,14 +7,23 @@ from collections.abc import Sequence
 from pathlib import Path
 import sys
 from typing import Final
+from rich.console import Console
 
 from sbdd.cli.doctor import run_doctor
 from sbdd.cli.monitor import run_monitor
+from sbdd.cli.project_cmds import (
+    handle_project_command,
+    register_project_subcommands,
+)
 from sbdd.config import ConfigRepository
+from sbdd.engines import register_docking_adapters, register_prep_adapters
 from sbdd.orchestration import EngineRegistry, run_worker_spec_file
 from sbdd.storage import NfsArtifactStore
 
 DEFAULT_WATCH_PORT: Final[int] = 8088
+_PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
+    {"init", "add", "tree", "status"}
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,6 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="SBDD Pipeline v2 — Modular Slurm + Python HPC Drug Discovery Platform",
     )
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
+
+    register_project_subcommands(subparsers)
 
     p_watch = subparsers.add_parser(
         "watch",
@@ -70,6 +81,8 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.subcommand in _PROJECT_SUBCOMMANDS:
+        return handle_project_command(args, console=Console())
     if args.subcommand == "watch":
         run_monitor(port=args.port)
         return 0
@@ -83,6 +96,8 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
             )
         store = NfsArtifactStore(root_dir=pipeline_cfg.storage.nfs_root)
         registry = EngineRegistry()
+        register_prep_adapters(registry)
+        register_docking_adapters(registry)
         result = run_worker_spec_file(
             spec_path=args.spec_path,
             store=store,

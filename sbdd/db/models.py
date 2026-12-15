@@ -338,6 +338,8 @@ class StructuralPose(Base):
     name: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
     role: Mapped[str] = mapped_column(String(32), default="cofactor", nullable=False)
     res_name: Mapped[str] = mapped_column(String(8), nullable=False)
+    chain_id: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    resnum: Mapped[int | None] = mapped_column(Integer, nullable=True)
     origin: Mapped[str] = mapped_column(String(32), default="crystal", nullable=False)
     artifact_key: Mapped[str] = mapped_column(
         String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
