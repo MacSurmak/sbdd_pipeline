@@ -27,3 +27,7 @@ class StorageError(SbddError):
 
 class ArtifactIntegrityError(StorageError):
     """Raised when a retrieved artifact fails SHA-256 integrity verification."""
+
+
+class DatabaseError(SbddError):
+    """Raised when relational integrity, scratch guards, or DB operations fail."""
