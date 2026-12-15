@@ -12,12 +12,15 @@ ARCHITECTURAL BOUNDARY: CROSS-RUNTIME ISOLATION CONTRACT
 """
 
 import sys
+from typing import Final
+
+_MIN_ARGV_LEN: Final[int] = 4
 from schrodinger import structure
 from schrodinger.structutils import assignbondorders
 
 
 def main() -> None:
-    if len(sys.argv) < 4:
+    if len(sys.argv) < _MIN_ARGV_LEN:
         sys.exit(1)
 
     rec_file = sys.argv[1]

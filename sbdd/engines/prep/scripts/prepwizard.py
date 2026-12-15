@@ -28,11 +28,11 @@ from schrodinger import structure
 from schrodinger.structutils import analyze, assignbondorders, rmsd, transform
 
 SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
-PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent
+PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from workers.schrodinger.common import (
+from sbdd.engines.prep.scripts.common import (
     get_tool,
     reorder_structure_for_update_groups,
     resolve_schrodinger_jobdb_env,
@@ -53,6 +53,9 @@ def cmd_extract_complex(args: argparse.Namespace) -> None:
     st.write(args.out_complex_mae)
 
 
+_MIN_ALIGN_ATOMS: Final[int] = 3
+
+
 def cmd_orient_complex(args: argparse.Namespace) -> None:
     raw_prot = structure.StructureReader.read(args.raw_protein, index=1)
     orient_prot = structure.StructureReader.read(args.oriented_protein, index=1)
@@ -62,7 +65,7 @@ def cmd_orient_complex(args: argparse.Namespace) -> None:
     at_list_orig = analyze.evaluate_asl(raw_prot, calpha_asl)
     at_list_orient = analyze.evaluate_asl(orient_prot, calpha_asl)
 
-    if len(at_list_orig) != len(at_list_orient) or len(at_list_orig) < 3:
+    if len(at_list_orig) != len(at_list_orient) or len(at_list_orig) < _MIN_ALIGN_ATOMS:
         raise ValueError(
             "FATAL: CA atom mismatch between original and PPM-oriented protein!"
         )
