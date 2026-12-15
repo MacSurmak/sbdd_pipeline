@@ -647,7 +647,7 @@ def _import_sdf_library(
     failed = 0
 
     for idx, block_text in blocks:
-        raw_mol = Chem.MolFromMolBlock(block_text, removeHs=False, sanitize=False)
+        raw_mol = Chem.MolFromMolBlock(block_text, removeHs=False, sanitize=True)
         if raw_mol is None or raw_mol.GetNumAtoms() == 0:
             failed += 1
             continue

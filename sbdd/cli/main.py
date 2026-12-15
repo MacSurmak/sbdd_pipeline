@@ -22,7 +22,7 @@ from sbdd.storage import NfsArtifactStore
 
 DEFAULT_WATCH_PORT: Final[int] = 8088
 _PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
-    {"init", "add", "tree", "status"}
+    {"init", "add", "tree", "status", "prep", "reconcile"}
 )
 
 
@@ -96,7 +96,11 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
             )
         store = NfsArtifactStore(root_dir=pipeline_cfg.storage.nfs_root)
         registry = EngineRegistry()
-        register_prep_adapters(registry)
+        register_prep_adapters(
+            registry,
+            schrodinger_bin=pipeline_cfg.tools.schrodinger_bin,
+            immers_bin=pipeline_cfg.tools.immers_bin,
+        )
         register_docking_adapters(registry)
         result = run_worker_spec_file(
             spec_path=args.spec_path,

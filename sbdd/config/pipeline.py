@@ -49,8 +49,10 @@ class ToolRuntimeConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    schrodinger_bin: str = Field(default="/opt/containers/bin/schrodinger", min_length=1)
     schrodinger_sif: Path | None = None
     schrodinger_bind_paths: tuple[Path, ...] = ()
+    immers_bin: str = Field(default="/opt/containers/bin/immers", min_length=1)
     gromacs_bin: str = Field(default="gmx", min_length=1)
     unidock_bin: str = Field(default="unidock", min_length=1)
     amber_home: Path | None = None

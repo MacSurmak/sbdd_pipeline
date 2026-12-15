@@ -1,4 +1,4 @@
-"""Thin CLI subcommand handlers for v2 project init, macromolecular/ligand import, tree, and status."""
+"""Thin CLI subcommand handlers for v2 project lifecycle, import, prep, reconcile, tree, and status."""
 
 from __future__ import annotations
 
@@ -6,7 +6,11 @@ import argparse
 from pathlib import Path
 from rich.console import Console
 
-from sbdd.cli.views import render_project_status, render_project_tree
+from sbdd.cli.views import (
+    render_prep_summary_table,
+    render_project_status,
+    render_project_tree,
+)
 from sbdd.config import ConfigRepository
 from sbdd.orchestration import (
     get_project_tree_snapshot,
@@ -15,13 +19,15 @@ from sbdd.orchestration import (
     import_receptor,
     init_project,
     open_store_from_pipeline,
+    reconcile_prep_manifest,
+    run_prep,
 )
 
 
 def register_project_subcommands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
-    """Attaches v2 project lifecycle and import subcommands to the root parser."""
+    """Attaches v2 project lifecycle, import, prep, and reconcile subcommands."""
     p_init = subparsers.add_parser("init", help="Initialize a new SBDD v2 project")
     p_init.add_argument("directory", type=Path, help="Target project directory")
     p_init.add_argument("--name", default=None, help="Project identifier")
@@ -37,6 +43,12 @@ def register_project_subcommands(
     p_add_rec.add_argument("--project", type=Path, default=Path("."), help="Project directory")
     p_add_rec.add_argument("--target", default=None, help="Target identifier (default: file stem)")
     p_add_rec.add_argument("--frame", default=None, help="ReceptorFrame base name (single-file import)")
+    p_add_rec.add_argument(
+        "--source-type",
+        default="crystal",
+        choices=("crystal", "af3", "colabfold", "md_medoid"),
+        help="Experimental or modeled origin of the structure",
+    )
     p_add_rec.add_argument("--ligand", default=None, help="Native ligand 3-letter residue name")
     p_add_rec.add_argument("--cofactors", nargs="*", default=[], help="Cofactor residue names")
     p_add_rec.add_argument("--ions", nargs="*", default=[], help="Ion residue names")
@@ -55,6 +67,23 @@ def register_project_subcommands(
     p_add_lig.add_argument("--name", default=None, help="Override molecule title (single-record or prefix)")
     p_add_lig.add_argument("--force", action="store_true", help="Overwrite existing raw SDFs in store")
     p_add_lig.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
+
+    p_prep = subparsers.add_parser(
+        "prep", help="Run two-phase receptor (Epik + PrepWizard + Prime) and ligand (LigPrep) preparation"
+    )
+    p_prep.add_argument("--project", type=Path, default=Path("."), help="Project directory")
+    p_prep.add_argument("--target", default=None, help="Prepare only frames for this Target")
+    p_prep.add_argument("--frames", nargs="*", default=None, help="Prepare only named ReceptorFrames")
+    p_prep.add_argument("--local", action="store_true", help="Execute tasks locally via NodeRunner")
+    p_prep.add_argument("--urgent", action="store_true", help="Submit Slurm jobs to urgent partition")
+    p_prep.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
+
+    p_rec = subparsers.add_parser(
+        "reconcile", help="Commit completed Slurm preparation receipts into 3NF SQLite"
+    )
+    p_rec.add_argument("--project", type=Path, default=Path("."), help="Project directory")
+    p_rec.add_argument("--manifest", type=Path, default=None, help="Explicit prep_manifest.json path")
+    p_rec.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
     p_tree = subparsers.add_parser("tree", help="Display 3NF relational lineage tree")
     p_tree.add_argument("--project", type=Path, default=Path("."), help="Project directory")
@@ -83,11 +112,13 @@ def _handle_add_command(args: argparse.Namespace, *, console: Console) -> int:
                 pdb_path=struct_path,
                 target_name=t_name,
                 frame_name=f_name,
+                source_type=args.source_type,
                 ligand_resname=args.ligand,
                 cofactor_resnames=args.cofactors,
                 ion_resnames=args.ions,
                 fasta_path=args.fasta,
                 reference_ligand_path=args.ref_ligand,
+                schrodinger_bin=pipeline_cfg.tools.schrodinger_bin,
             )
             for fr in rec_res.frames:
                 console.print(
@@ -112,10 +143,57 @@ def _handle_add_command(args: argparse.Namespace, *, console: Console) -> int:
     return 0
 
 
+def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    res = run_prep(
+        args.project,
+        pipeline_cfg,
+        store,
+        target=args.target,
+        frames=args.frames,
+        local=args.local,
+        urgent=args.urgent,
+        pipeline_config_path=args.config,
+    )
+    if res.phase == "up_to_date":
+        console.print("[green]No raw frames or substances found to prepare. Up to date.[/green]")
+        return 0
+    if res.mode == "slurm":
+        console.print(
+            f"[cyan]Submitted {len(res.submitted_jobs)} Slurm job(s)[/cyan] "
+            f"(phase={res.phase}, manifest={res.manifest_path}). "
+            "Run `sbdd reconcile` once jobs complete."
+        )
+        return 0
+    console.print(
+        f"[green]Prepared {res.reconciled_branches} receptor branch(es) and "
+        f"{res.reconciled_substances} LigPrep substance(s).[/green]"
+    )
+    render_prep_summary_table(res.summary_rows, console=console)
+    return 0
+
+
+def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> int:
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    rec = reconcile_prep_manifest(args.project, store, manifest_path=args.manifest)
+    console.print(
+        f"[green]Reconciled ({rec.phase})[/green]: "
+        f"epik={rec.reconciled_epik_substances}, "
+        f"branches={rec.reconciled_branches}, "
+        f"ligprep={rec.reconciled_ligprep_substances}, "
+        f"pending={len(rec.pending_tasks)}, "
+        f"failed={len(rec.failed_tasks)}"
+    )
+    render_prep_summary_table(rec.summary_rows, console=console)
+    return 1 if rec.failed_tasks else 0
+
+
 def handle_project_command(
     args: argparse.Namespace, *, console: Console
 ) -> int:
-    """Dispatches v2 project lifecycle and import CLI commands."""
+    """Dispatches v2 project lifecycle, import, prep, and reconcile CLI commands."""
     if args.subcommand == "init":
         res = init_project(
             args.directory,
@@ -126,22 +204,22 @@ def handle_project_command(
             f"[green]Initialized SBDD v2 project[/green] '{res.project_id}' at {res.project_dir}"
         )
         return 0
-
     if args.subcommand == "add":
         return _handle_add_command(args, console=console)
-
+    if args.subcommand == "prep":
+        return _handle_prep_command(args, console=console)
+    if args.subcommand == "reconcile":
+        return _handle_reconcile_command(args, console=console)
     if args.subcommand == "tree":
         snap = get_project_tree_snapshot(args.project)
         render_project_tree(
             snap, project_name=args.project.resolve().name, console=console
         )
         return 0
-
     if args.subcommand == "status":
         snap = get_project_tree_snapshot(args.project)
         render_project_status(
             snap, project_name=args.project.resolve().name, console=console
         )
         return 0
-
     raise RuntimeError(f"Unhandled subcommand: {args.subcommand!r}")

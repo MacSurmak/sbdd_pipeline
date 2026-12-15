@@ -152,6 +152,9 @@ class ReceptorFrame(Base):
     artifact_key: Mapped[str] = mapped_column(
         String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
     )
+    mae_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
@@ -241,6 +244,9 @@ class SubstanceState(Base):
     forcefield: Mapped[str | None] = mapped_column(String(32), nullable=True)
     charge_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
     sdf_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    mae_artifact_key: Mapped[str | None] = mapped_column(
         String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
     )
     mol2_artifact_key: Mapped[str | None] = mapped_column(
@@ -341,8 +347,12 @@ class StructuralPose(Base):
     chain_id: Mapped[str | None] = mapped_column(String(8), nullable=True)
     resnum: Mapped[int | None] = mapped_column(Integer, nullable=True)
     origin: Mapped[str] = mapped_column(String(32), default="crystal", nullable=False)
+    state: Mapped[str] = mapped_column(String(32), default="raw", nullable=False)
     artifact_key: Mapped[str] = mapped_column(
         String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
+    )
+    mae_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
@@ -476,6 +486,10 @@ class MdSystem(Base):
     name: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
     state: Mapped[str] = mapped_column(String(32), default="raw", nullable=False)
     membrane: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    epik_state_penalty: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prime_mmgbsa_dg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prime_lig_strain: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prime_total_dg: Mapped[float | None] = mapped_column(Float, nullable=True)
     gro_artifact_key: Mapped[str | None] = mapped_column(
         String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
     )
