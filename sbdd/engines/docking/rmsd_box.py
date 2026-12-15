@@ -1,41 +1,44 @@
 #!/usr/bin/env python3
 """
-=========================================================================================
-MODULE: workers.docking.rmsd_box
-=========================================================================================
-ARCHITECTURAL ROLE & DRY CONSOLIDATION:
-  Consolidates pocket geometry visualization (`generate_box`) and symmetry-aware
-  In-Situ heavy-atom RMSD evaluation (`calc_rmsd`), delegating all mathematical
-  operations to `core.chem.box` and `core.chem.isomorphism`.
-=========================================================================================
+Pocket geometry visualization (`generate_box`) and symmetry-aware In-Situ
+heavy-atom RMSD evaluation (`calc_rmsd`), delegating all mathematical
+operations to `sbdd.domain.chem.box` and `sbdd.domain.chem.isomorphism`.
 """
 
 import argparse
 import csv
 import math
 from pathlib import Path
+from typing import Final
 from rdkit import Chem
-from core.chem.box import cgo_box_lines, compute_autobox_geometry, parse_box_dims
-from core.chem.isomorphism import compute_symmetry_rmsd
+
+from sbdd.domain.chem.box import cgo_box_lines, compute_autobox_geometry, parse_box_dims
+from sbdd.domain.chem.isomorphism import compute_symmetry_rmsd
+
+_CARBON_Z: Final[int] = 6
+_NITROGEN_Z: Final[int] = 7
+_OXYGEN_Z: Final[int] = 8
+_QUATERNARY_BONDS: Final[int] = 4
+_MAX_LIGAND_HEAVY_ATOMS: Final[int] = 200
 
 
 def _clean_heavy_mol(m: Chem.Mol) -> Chem.Mol:
     for atom in m.GetAtoms():
-        if atom.GetAtomicNum() == 7 and atom.GetFormalCharge() == 0:
-            if len(atom.GetBonds()) == 4 and all(
+        if atom.GetAtomicNum() == _NITROGEN_Z and atom.GetFormalCharge() == 0:
+            if len(atom.GetBonds()) == _QUATERNARY_BONDS and all(
                 b.GetBondType() == Chem.BondType.SINGLE for b in atom.GetBonds()
             ):
                 atom.SetFormalCharge(1)
-        elif atom.GetAtomicNum() == 8 and atom.GetFormalCharge() == 0:
+        elif atom.GetAtomicNum() == _OXYGEN_Z and atom.GetFormalCharge() == 0:
             if (
                 len(atom.GetBonds()) == 1
                 and atom.GetBonds()[0].GetBondType() == Chem.BondType.SINGLE
             ):
                 nbr = atom.GetNeighbors()[0]
-                if nbr.GetAtomicNum() == 6:
+                if nbr.GetAtomicNum() == _CARBON_Z:
                     has_carbonyl = any(
                         b.GetBondType() == Chem.BondType.DOUBLE
-                        and b.GetOtherAtom(nbr).GetAtomicNum() == 8
+                        and b.GetOtherAtom(nbr).GetAtomicNum() == _OXYGEN_Z
                         for b in nbr.GetBonds()
                     )
                     if has_carbonyl:
@@ -69,7 +72,7 @@ def _read_heavy_atoms_mols(path: Path) -> list[Chem.Mol]:
         raise ValueError(f"Unsupported molecule format: {path.suffix}")
 
     return [
-        m for m in raw_mols if 0 < m.GetNumAtoms() <= 200
+        m for m in raw_mols if 0 < m.GetNumAtoms() <= _MAX_LIGAND_HEAVY_ATOMS
     ]
 
 
@@ -104,13 +107,7 @@ def cmd_calc_rmsd(args: argparse.Namespace) -> None:
 
     val = round(best_rmsd, 3)
     engine_col = (
-        "InSitu_RMSD_Glide_A"
-        if args.engine == "glide"
-        else (
-            "InSitu_RMSD_UniDock_A"
-            if args.engine in ("unidock", "gnina")
-            else "InSitu_RMSD_A"
-        )
+        "InSitu_RMSD_UniDock_A" if args.engine == "unidock" else "InSitu_RMSD_A"
     )
 
     final_title = matched_title if matched_title else args.title
@@ -128,7 +125,8 @@ def cmd_calc_rmsd(args: argparse.Namespace) -> None:
     }
 
     fieldnames = ["Receptor", "Title", engine_col, "InSitu_RMSD_A", "RMSD_Heavy"]
-    with open(out_path, "w", newline="", encoding="utf-8") as f:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerow(row)
@@ -162,10 +160,10 @@ from pymol.cgo import *
 from pymol import cmd
 
 outer_cgo = {cgo_box_lines(go_min_x, go_max_x, go_min_y, go_max_y, go_min_z, go_max_z, 0.2, 0.8, 1.0)}
-cmd.load_cgo(outer_cgo, "{args.receptor_name}_glide_outer_box")
+cmd.load_cgo(outer_cgo, "{args.receptor_name}_outer_box")
 
 inner_cgo = {cgo_box_lines(gi_min_x, gi_max_x, gi_min_y, gi_max_y, gi_min_z, gi_max_z, 0.2, 1.0, 0.3)}
-cmd.load_cgo(inner_cgo, "{args.receptor_name}_glide_inner_box")
+cmd.load_cgo(inner_cgo, "{args.receptor_name}_inner_box")
 
 autobox_cgo = {cgo_box_lines(gn_min_x, gn_max_x, gn_min_y, gn_max_y, gn_min_z, gn_max_z, 1.0, 0.6, 0.1)}
 cmd.load_cgo(autobox_cgo, "{args.receptor_name}_autobox")
@@ -175,7 +173,7 @@ cmd.show("spheres", "{args.receptor_name}_docking_center")
 cmd.set("sphere_scale", 0.5, "{args.receptor_name}_docking_center")
 cmd.color("yellow", "{args.receptor_name}_docking_center")
 
-cmd.zoom("{args.receptor_name}_glide_outer_box", buffer=5.0)
+cmd.zoom("{args.receptor_name}_autobox", buffer=5.0)
 python end
 """
 
@@ -197,8 +195,8 @@ def main() -> None:
     p_rmsd.add_argument("--title", default="")
     p_rmsd.add_argument(
         "--engine",
-        default="generic",
-        choices=["glide", "unidock", "gnina", "generic"],
+        default="unidock",
+        choices=["unidock", "generic"],
     )
     p_rmsd.add_argument("--output", required=True)
 
