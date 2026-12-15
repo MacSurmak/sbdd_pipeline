@@ -1,17 +1,18 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "sbdd-pipeline"
 version = "2.0.0"
-description = "Industrial SBDD Nextflow HPC Orchestrator"
+description = "Modular SBDD HPC Platform (Slurm + Python Orchestrator + 3NF SQLAlchemy)"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.14"
 dependencies = [
+    "pydantic>=2.0",
     "pyyaml>=6.0",
     "rich>=13.0",
-    "sqlalchemy>=2.0.0"
+    "sqlalchemy>=2.0.0",
 ]
 
 [project.scripts]
@@ -19,13 +20,12 @@ sbdd = "cli.main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["core*", "workers*", "cli*"]
+include = ["sbdd*", "core*", "workers*", "cli*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests/unit"]
 filterwarnings = [
     "ignore::DeprecationWarning",
-    "ignore::UserWarning"
+    "ignore::UserWarning",
 ]
-
