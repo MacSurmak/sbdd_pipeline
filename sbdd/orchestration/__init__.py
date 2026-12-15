@@ -1,4 +1,4 @@
-"""Orchestration layer: contracts, engine registry, NodeRunner, SlurmEngine, and reconciliation."""
+"""Orchestration layer: contracts, engine registry, NodeRunner, SlurmEngine, worker, and reconcile."""
 
 from sbdd.orchestration.contracts import (
     CommandSpec,
@@ -36,8 +36,10 @@ from sbdd.orchestration.slurm import (
     SlurmEngine,
     SlurmJobSubmission,
     build_sbatch_argv,
+    build_sbatch_script,
     format_slurm_walltime,
 )
+from sbdd.orchestration.worker import execute_registered_task, run_worker_spec_file
 
 __all__ = [
     "CommandSpec",
@@ -65,10 +67,13 @@ __all__ = [
     "TaskSpec",
     "TaskStatus",
     "build_sbatch_argv",
+    "build_sbatch_script",
     "compute_docking_delta",
     "compute_missing_md_chunks",
+    "execute_registered_task",
     "format_slurm_walltime",
     "reconcile_receipts",
     "resolve_binary",
     "resolve_node_scratch_dir",
+    "run_worker_spec_file",
 ]

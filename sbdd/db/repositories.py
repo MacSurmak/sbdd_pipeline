@@ -152,6 +152,31 @@ def query_cached_docking_substance_ids(
     return set(session.scalars(stmt).all())
 
 
+def query_cached_docking_entries(
+    session: Session,
+    *,
+    receptor_frame_id: int,
+    engine: str,
+    param_hash: str,
+) -> list[tuple[int, int | None, str]]:
+    """Returns `(substance_id, substance_state_id, artifact_key)` for cached poses."""
+    stmt = select(
+        DockingPose.substance_id,
+        DockingPose.substance_state_id,
+        DockingPose.artifact_key,
+    ).where(
+        DockingPose.receptor_frame_id == receptor_frame_id,
+        DockingPose.engine == engine,
+        DockingPose.param_hash == param_hash,
+    )
+    rows = session.execute(stmt).all()
+    entries: list[tuple[int, int | None, str]] = []
+    for r in rows:
+        state_raw = r[1]
+        entries.append((int(r[0]), int(state_raw) if state_raw is not None else None, str(r[2])))
+    return entries
+
+
 def query_docking_run_ranking(
     session: Session, docking_run_id: int
 ) -> list[DockingRankingRow]:

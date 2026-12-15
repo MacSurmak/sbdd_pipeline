@@ -1,11 +1,13 @@
-"""Native Slurm submission engine (--requeue, --dependency=afterok, MPS shards, Branch-Isolated)."""
+"""Native Slurm submission engine (stdin batch script, --requeue, --dependency=afterok, MPS shards)."""
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import shlex
 from typing import Final
 
+from sbdd.config.pipeline import SlurmClusterConfig
 from sbdd.domain.errors import OrchestrationError
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, TaskSpec
 from sbdd.orchestration.runner import ProcessRunner
@@ -27,31 +29,43 @@ def format_slurm_walltime(minutes: int) -> str:
     return f"{hours:02d}:{rem_minutes:02d}:00"
 
 
+def build_sbatch_script(worker_argv: Sequence[str]) -> str:
+    """Builds a real Slurm batch script (`#!/usr/bin/env bash`) piped to `sbatch` via stdin."""
+    if not worker_argv:
+        raise OrchestrationError("worker_argv must be non-empty for Slurm submission")
+    escaped_cmd = shlex.join(worker_argv)
+    return f"#!/usr/bin/env bash\nset -euo pipefail\nexec {escaped_cmd}\n"
+
+
 def build_sbatch_argv(
     spec: TaskSpec,
     *,
-    worker_argv: Sequence[str],
     log_dir: Path,
     afterok_job_ids: Sequence[str] = (),
+    cluster_config: SlurmClusterConfig | None = None,
     sbatch_bin: str = "sbatch",
 ) -> tuple[str, ...]:
-    """Builds a shell-free `sbatch --parsable ... --wrap=...` argv from TaskSpec & ResourceSpec."""
-    if not worker_argv:
-        raise OrchestrationError("worker_argv must be non-empty for Slurm submission")
-
+    """Builds shell-free `sbatch --parsable ...` flags (batch script is supplied via stdin)."""
     res: ResourceSpec = spec.command.resources
     resolved_logs = log_dir.expanduser().resolve()
+    partition = (
+        res.partition
+        if res.partition
+        else (cluster_config.partition if cluster_config is not None else "main")
+    )
     args: list[str] = [
         sbatch_bin,
         "--parsable",
         f"--job-name=sbdd_{spec.stage}_{spec.task_id}",
-        f"--partition={res.partition}",
+        f"--partition={partition}",
         f"--cpus-per-task={res.cpus}",
         f"--mem={res.mem_gb}G",
         f"--time={format_slurm_walltime(res.walltime_minutes)}",
         f"--output={resolved_logs / f'{spec.task_id}_%j.out'}",
         f"--error={resolved_logs / f'{spec.task_id}_%j.err'}",
     ]
+    if cluster_config is not None and cluster_config.default_qos:
+        args.append(f"--qos={cluster_config.default_qos}")
     if res.requeue:
         args.append("--requeue")
     if res.gpus > 0:
@@ -65,8 +79,6 @@ def build_sbatch_argv(
                 raise OrchestrationError(f"Invalid Slurm dependency job ID: {dep_id!r}")
         args.append(f"--dependency=afterok:{':'.join(afterok_job_ids)}")
 
-    args.append("--")
-    args.extend(worker_argv)
     return tuple(args)
 
 
@@ -83,18 +95,20 @@ class SlurmJobSubmission:
 class SlurmEngine:
     """
     Pure-Python Slurm orchestrator replacing Nextflow.
-    Supports single jobs, fan-out batches (Branch-Isolated Failure), and native
-    `--dependency=afterok` chains (unbounded dynamic MD chunks without live SSH).
+    Submits real `#!` batch scripts via `sbatch` stdin, honoring `SlurmClusterConfig`
+    (`default_qos`, `max_concurrent_jobs`), `--requeue`, MPS shards, and `--dependency=afterok`.
     """
 
     def __init__(
         self,
         *,
+        cluster_config: SlurmClusterConfig | None = None,
         process_runner: ProcessRunner | None = None,
         sbatch_bin: str = "sbatch",
         squeue_bin: str = "squeue",
         scancel_bin: str = "scancel",
     ) -> None:
+        self._cluster_config = cluster_config
         self._runner = process_runner if process_runner is not None else ProcessRunner()
         self._sbatch_bin = sbatch_bin
         self._squeue_bin = squeue_bin
@@ -108,22 +122,23 @@ class SlurmEngine:
         log_dir: Path,
         afterok_job_ids: Sequence[str] = (),
     ) -> SlurmJobSubmission:
-        """Submits a single TaskSpec via `sbatch --parsable` and returns its SlurmJobSubmission."""
+        """Submits a single TaskSpec by piping a `#!` batch script into `sbatch --parsable`."""
         resolved_logs = log_dir.expanduser().resolve()
         resolved_logs.mkdir(parents=True, exist_ok=True)
+        script_body = build_sbatch_script(worker_argv)
         argv = build_sbatch_argv(
             spec,
-            worker_argv=worker_argv,
             log_dir=resolved_logs,
             afterok_job_ids=afterok_job_ids,
+            cluster_config=self._cluster_config,
             sbatch_bin=self._sbatch_bin,
         )
         proc = self._runner.run(
             CommandSpec(argv=argv, timeout_seconds=DEFAULT_SBATCH_TIMEOUT_S),
             cwd=resolved_logs,
+            stdin_text=script_body,
         )
         raw_out = proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else ""
-        # Slurm `--parsable` may emit `<job_id>;<cluster_name>`
         job_id = raw_out.split(";")[0].strip()
         if not SLURM_JOB_ID_RE.match(job_id):
             raise OrchestrationError(
@@ -144,7 +159,15 @@ class SlurmEngine:
         worker_argv_factory: Callable[[TaskSpec], Sequence[str]],
         log_dir: Path,
     ) -> list[SlurmJobSubmission]:
-        """Submits an independent fan-out batch (each branch isolated from sibling failures)."""
+        """Submits an independent fan-out batch, enforcing `SlurmClusterConfig.max_concurrent_jobs`."""
+        if (
+            self._cluster_config is not None
+            and len(specs) > self._cluster_config.max_concurrent_jobs
+        ):
+            raise OrchestrationError(
+                f"Batch size ({len(specs)}) exceeds cluster max_concurrent_jobs "
+                f"({self._cluster_config.max_concurrent_jobs}); chunk batch before submission"
+            )
         return [
             self.submit_task(
                 spec,
