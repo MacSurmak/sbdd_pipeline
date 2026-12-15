@@ -1,4 +1,4 @@
-"""Orchestration layer: canonical stage contracts, engine registry, and 3-phase NodeRunner."""
+"""Orchestration layer: contracts, engine registry, NodeRunner, SlurmEngine, and reconciliation."""
 
 from sbdd.orchestration.contracts import (
     CommandSpec,
@@ -15,6 +15,14 @@ from sbdd.orchestration.contracts import (
     TaskSpec,
     TaskStatus,
 )
+from sbdd.orchestration.reconcile import (
+    DockingDeltaPlan,
+    PlannedMdChunk,
+    ReconcileSummary,
+    compute_docking_delta,
+    compute_missing_md_chunks,
+    reconcile_receipts,
+)
 from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
 from sbdd.orchestration.runner import (
     NodeRunner,
@@ -24,9 +32,16 @@ from sbdd.orchestration.runner import (
     resolve_binary,
     resolve_node_scratch_dir,
 )
+from sbdd.orchestration.slurm import (
+    SlurmEngine,
+    SlurmJobSubmission,
+    build_sbatch_argv,
+    format_slurm_walltime,
+)
 
 __all__ = [
     "CommandSpec",
+    "DockingDeltaPlan",
     "DockingPoseRecord",
     "DockingPoseSet",
     "EngineAdapter",
@@ -34,17 +49,26 @@ __all__ = [
     "NodeRunner",
     "OutputCollector",
     "PartitionName",
+    "PlannedMdChunk",
     "PreparedLigand",
     "PreparedReceptor",
     "ProcessResult",
     "ProcessRunner",
+    "ReconcileSummary",
     "ResourceSpec",
+    "SlurmEngine",
+    "SlurmJobSubmission",
     "StageName",
     "TaskInputArtifact",
     "TaskOutputArtifact",
     "TaskResult",
     "TaskSpec",
     "TaskStatus",
+    "build_sbatch_argv",
+    "compute_docking_delta",
+    "compute_missing_md_chunks",
+    "format_slurm_walltime",
+    "reconcile_receipts",
     "resolve_binary",
     "resolve_node_scratch_dir",
 ]
