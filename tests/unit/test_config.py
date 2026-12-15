@@ -53,7 +53,7 @@ prep:
   ph: 7.4
 docking:
   engine: unidock
-  exhaustiveness: 128
+  search_mode: balance
   autobox_add_angstrom: 4.0
 md:
   engine: gromacs
@@ -277,11 +277,11 @@ def test_param_hash_order_invariance_and_sensitivity(tmp_path: Path) -> None:
     yaml_a = tmp_path / "a.yaml"
     yaml_b = tmp_path / "b.yaml"
     yaml_a.write_text(
-        "schema_version: 2\nproject_id: p1\ntargets:\n  - target_id: T1\n    receptor_path: /r.pdb\ndocking:\n  engine: unidock\n  exhaustiveness: 128\n  num_modes: 9\n",
+        "schema_version: 2\nproject_id: p1\ntargets:\n  - target_id: T1\n    receptor_path: /r.pdb\ndocking:\n  engine: unidock\n  search_mode: balance\n  num_modes: 9\n",
         encoding="utf-8",
     )
     yaml_b.write_text(
-        "docking:\n  num_modes: 9\n  exhaustiveness: 128\n  engine: unidock\ntargets:\n  - receptor_path: /r.pdb\n    target_id: T1\nproject_id: p1\nschema_version: 2\n",
+        "docking:\n  num_modes: 9\n  search_mode: balance\n  engine: unidock\ntargets:\n  - receptor_path: /r.pdb\n    target_id: T1\nproject_id: p1\nschema_version: 2\n",
         encoding="utf-8",
     )
 

@@ -180,7 +180,7 @@ def test_phase1_cross_layer_workflow_end_to_end(tmp_path: Path) -> None:
         "project_id: gat1_campaign\n"
         "docking:\n"
         "  engine: unidock\n"
-        "  exhaustiveness: 128\n"
+        "  search_mode: balance\n"
         "md:\n"
         "  engine: gromacs\n"
         "  membrane: false\n"

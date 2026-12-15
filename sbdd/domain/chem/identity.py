@@ -159,9 +159,11 @@ def get_mol_identity(source: str | Path | Chem.Mol) -> Tuple[str, str, str, int]
         parent_inchikey = Chem.MolToInchiKey(mol)
         parent_smiles = Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
     else:
+        fragment_chooser = rdMolStandardize.LargestFragmentChooser(preferOrganic=True)
         uncharger = rdMolStandardize.Uncharger()
         heavy_mol = Chem.RemoveHs(mol)
-        parent_mol = uncharger.uncharge(heavy_mol)
+        desalted_mol = fragment_chooser.choose(heavy_mol)
+        parent_mol = uncharger.uncharge(desalted_mol)
         Chem.AssignStereochemistry(
             parent_mol, force=False, cleanIt=True, flagPossibleStereoCenters=True
         )
