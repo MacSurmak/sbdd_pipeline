@@ -1,20 +1,9 @@
 #!/usr/bin/env python3
 """
-=========================================================================================
-MODULE: workers.schrodinger.glide
-=========================================================================================
-ARCHITECTURAL ROLE & DRY CONSOLIDATION:
-  Unified Glide receptor-grid and pose-sampling worker executed inside the Schrödinger
-  Apptainer container (`/opt/containers/bin/schrodinger`).
-  Consolidates 5 formerly fragmented scripts into subcommands:
-    1. `assemble_mae`: Merges apo receptor MAE with structural cofactor/ion MAEs.
-    2. `gridgen`: Computes reference ligand centroid and builds Glide `grid.zip`.
-    3. `glide_dock`: Executes Glide SP/XP/HTVS docking in isolated `$SCHRODINGER_JOBDB`
-       and exports docked ligand poses to `.sdf`.
-    4. `merge_pv`: Merges chunked Pose Viewer (`_pv.maegz`), `.csv`, and `.sdf` outputs
-       while preserving the holo receptor strictly once at index 0.
-    5. `pv_to_sdf`: Extracts ligand poses from a Pose Viewer file into a V2000 `.sdf`.
-=========================================================================================
+ARCHIVED LEGACY WORKER: Unified Schrödinger Glide receptor-grid and pose-sampling
+worker executed inside the Schrödinger Apptainer container.
+Retained strictly for historical reference in `sbdd/engines/archived/` with zero
+imports or runtime references in SBDD v2 core.
 """
 
 import argparse
@@ -23,19 +12,21 @@ import os
 from pathlib import Path
 import sys
 from typing import Final
-from rdkit import Chem, RDLogger
+from rdkit import Chem
 from schrodinger import structure
 
 SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
-PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent
+PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from workers.schrodinger.common import (
+from sbdd.engines.prep.scripts.common import (
     get_tool,
     resolve_schrodinger_jobdb_env,
     run_schrodinger_cmd,
 )
+
+_MIN_RECEPTOR_ATOMS: Final[int] = 500
 
 
 def cmd_assemble_mae(args: argparse.Namespace) -> None:
@@ -55,7 +46,7 @@ def cmd_gridgen(args: argparse.Namespace) -> None:
     cy = sum(a.y for a in st.atom) / st.atom_total
     cz = sum(a.z for a in st.atom) / st.atom_total
 
-    with open("gridgen.in", "w", encoding="utf-8") as f:
+    with Path("gridgen.in").open("w", encoding="utf-8") as f:
         f.write(f"GRIDFILE {args.out_zip}\n")
         f.write(f"RECEP_FILE {args.receptor_mae}\n")
         f.write(f"GRID_CENTER {cx:.4f}, {cy:.4f}, {cz:.4f}\n")
@@ -80,7 +71,7 @@ def cmd_glide_dock(args: argparse.Namespace) -> None:
     epik_val = (
         "yes" if str(args.epik_penalties).lower() in ("true", "yes", "1") else "no"
     )
-    with open("dock.in", "w", encoding="utf-8") as f:
+    with Path("dock.in").open("w", encoding="utf-8") as f:
         f.write(f"GRIDFILE {args.grid_zip}\n")
         f.write(f"LIGANDFILE {args.ligands_mae}\n")
         f.write(f"PRECISION {args.precision}\n")
@@ -112,17 +103,15 @@ def cmd_glide_dock(args: argparse.Namespace) -> None:
                     "b_glide_receptor" in st.property
                     and st.property["b_glide_receptor"] == 1
                 )
-                if i == 0 and (is_rec_prop or st.atom_total > 500):
+                if i == 0 and (is_rec_prop or st.atom_total > _MIN_RECEPTOR_ATOMS):
                     continue
                 writer.append(st)
 
 
-def cmd_merge_pv(args: argparse.Namespace) -> None:
+def _merge_pv_streams(pv_files: list[str], out_pv: str) -> None:
     receptor_written = False
-    pv_files = sorted(args.pv_files)
-
-    with structure.StructureWriter(args.out_pv) as writer:
-        for pv_file in pv_files:
+    with structure.StructureWriter(out_pv) as writer:
+        for pv_file in sorted(pv_files):
             pv_path = Path(pv_file).resolve()
             if not pv_path.exists() or pv_path.stat().st_size == 0:
                 raise FileNotFoundError(
@@ -138,39 +127,48 @@ def cmd_merge_pv(args: argparse.Namespace) -> None:
                         continue
                     writer.append(st)
 
-    if args.out_sdf and args.sdf_files:
-        with open(args.out_sdf, "w", encoding="utf-8") as out_sdf_f:
-            for sdf_file in sorted(args.sdf_files):
-                p = Path(sdf_file)
-                if not p.exists() or p.stat().st_size == 0:
-                    raise FileNotFoundError(
-                        f"FATAL: SDF chunk file is missing or empty: {sdf_file}"
-                    )
-                out_sdf_f.write(p.read_text(encoding="utf-8", errors="ignore"))
 
-    if args.out_csv and args.csv_files:
-        header: list[str] | None = None
-        rows: list[list[str]] = []
-        for csv_file in sorted(args.csv_files):
-            p = Path(csv_file)
+def _merge_sdf_files(sdf_files: list[str], out_sdf: str) -> None:
+    with Path(out_sdf).open("w", encoding="utf-8") as out_sdf_f:
+        for sdf_file in sorted(sdf_files):
+            p = Path(sdf_file)
             if not p.exists() or p.stat().st_size == 0:
                 raise FileNotFoundError(
-                    f"FATAL: CSV chunk file is missing or empty: {csv_file}"
+                    f"FATAL: SDF chunk file is missing or empty: {sdf_file}"
                 )
-            with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                r = csv.reader(f)
-                for r_idx, row in enumerate(r):
-                    if r_idx == 0:
-                        if header is None:
-                            header = row
-                    else:
-                        rows.append(row)
+            out_sdf_f.write(p.read_text(encoding="utf-8", errors="ignore"))
 
-        with open(args.out_csv, "w", encoding="utf-8", newline="") as out_csv_f:
-            w = csv.writer(out_csv_f)
-            if header:
-                w.writerow(header)
-            w.writerows(rows)
+
+def _merge_csv_files(csv_files: list[str], out_csv: str) -> None:
+    header: list[str] | None = None
+    rows: list[list[str]] = []
+    for csv_file in sorted(csv_files):
+        p = Path(csv_file)
+        if not p.exists() or p.stat().st_size == 0:
+            raise FileNotFoundError(
+                f"FATAL: CSV chunk file is missing or empty: {csv_file}"
+            )
+        with p.open("r", encoding="utf-8", errors="ignore") as f:
+            for r_idx, row in enumerate(csv.reader(f)):
+                if r_idx == 0:
+                    if header is None:
+                        header = row
+                else:
+                    rows.append(row)
+
+    with Path(out_csv).open("w", encoding="utf-8", newline="") as out_csv_f:
+        w = csv.writer(out_csv_f)
+        if header:
+            w.writerow(header)
+        w.writerows(rows)
+
+
+def cmd_merge_pv(args: argparse.Namespace) -> None:
+    _merge_pv_streams(args.pv_files, args.out_pv)
+    if args.out_sdf and args.sdf_files:
+        _merge_sdf_files(args.sdf_files, args.out_sdf)
+    if args.out_csv and args.csv_files:
+        _merge_csv_files(args.csv_files, args.out_csv)
 
 
 def cmd_pv_to_sdf(args: argparse.Namespace) -> None:
@@ -183,11 +181,10 @@ def cmd_pv_to_sdf(args: argparse.Namespace) -> None:
                 "b_glide_receptor" in st.property
                 and st.property["b_glide_receptor"] == 1
             )
-            if i == 0 and (is_rec_prop or st.atom_total > 500):
+            if i == 0 and (is_rec_prop or st.atom_total > _MIN_RECEPTOR_ATOMS):
                 continue
             writer.append(st)
 
-    RDLogger.DisableLog("rdApp.*")
     suppl = Chem.SDMolSupplier(args.sdf, removeHs=False, sanitize=False)
     tmp_sdf = f"{args.sdf}.tmp"
     with Chem.SDWriter(tmp_sdf) as w:
@@ -202,7 +199,7 @@ def cmd_pv_to_sdf(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Unified Schrödinger Glide Worker")
+    parser = argparse.ArgumentParser(description="Archived Schrödinger Glide Worker")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     p_asm = subparsers.add_parser("assemble_mae")
