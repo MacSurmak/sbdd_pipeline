@@ -1,0 +1,223 @@
+"""Combat-grade unit tests for v2 CLI (`sbdd watch`, `sbdd doctor`, `sbdd worker`)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import math
+from pathlib import Path
+from unittest.mock import patch
+import pytest
+from rich.console import Console
+
+from sbdd.cli import (
+    MonitorState,
+    collect_doctor_checks,
+    compute_interpolated_step,
+    dispatch,
+    format_eta,
+    format_steps,
+    format_time_ns,
+    run_doctor,
+)
+from sbdd.cli.monitor import TelemetryDict
+from sbdd.domain.errors import OrchestrationError
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, "?"),
+        (math.nan, "?"),
+        (math.inf, "?"),
+        (42, "42"),
+        (1_500, "1.5K"),
+        (250_000, "250K"),
+        (2_500_000, "2.50M"),
+        (1_250_000_000, "1.25G"),
+    ],
+)
+def test_format_steps_boundary_table(raw: int | float | None, expected: str) -> None:
+    assert format_steps(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("ps", "expected"),
+    [
+        (None, ""),
+        (math.nan, ""),
+        (250.0, "250.0 ps"),
+        (15_000.0, "15.0 ns"),
+        (2_500_000.0, "2.50 us"),
+    ],
+)
+def test_format_time_ns_boundary_table(ps: float | None, expected: str) -> None:
+    assert format_time_ns(ps) == expected
+
+
+def test_format_eta_boundaries_and_invalid_values() -> None:
+    fixed_now = datetime(2026, 12, 15, 10, 0, 0)
+    assert format_eta(None, now=fixed_now) == "--:--"
+    assert format_eta(-5.0, now=fixed_now) == "--:--"
+    assert format_eta(45.0, now=fixed_now) == "45s (ETA: 10:00)"
+    assert format_eta(125.0, now=fixed_now) == "2m 05s (ETA: 10:02)"
+    assert format_eta(3_660.0, now=fixed_now) == "1h 01m (ETA: 11:01)"
+    assert format_eta(90_000.0, now=fixed_now) == "1d 01h (ETA: 16.12 11:00)"
+
+
+def test_monitor_state_ingestion_nesting_interpolation_exit_and_eviction() -> None:
+    state = MonitorState()
+    t0 = 1_000.0
+    expected_interp_step = 2000
+
+    md_payload: TelemetryDict = {
+        "task": "RUN_MD_CHUNK_1_GAT1_LIG01 (#1) (rep1)",
+        "tool": "mdrun",
+        "node": "bigcomp",
+        "step": 1000,
+        "total": 10000,
+        "dt_ps": 0.004,
+        "performance": {"instant_ns_day": 86.4},
+        "hardware": {
+            "gpu": {
+                "model": "NVIDIA GeForce RTX 5090",
+                "utilization_gpu_pct": 98,
+                "power_watts": 420.5,
+            }
+        },
+        "eta": "12m 00s",
+    }
+    assert state.ingest_payload(md_payload, now=t0) == []
+    rec = state.tasks["RUN_MD_CHUNK_1_GAT1_LIG01 (#1) (rep1)"]
+    assert rec.display_name == "MD: GAT1_LIG01 (#1)"
+    assert rec.gpu == "RTX 5090 (98%)"
+    assert rec.power == "420.5 W"
+    assert rec.rate_steps_s == pytest.approx(250.0)
+
+    interp_step, step_markup = compute_interpolated_step(rec, now=t0 + 4.0)
+    assert interp_step == expected_interp_step
+    assert "2.0K/10.0K" in step_markup
+    assert "8.0 ps" in step_markup
+
+    sub_payload: TelemetryDict = {
+        "task": "sub_mmpbsa_01",
+        "parent_task": "RUN_MD_CHUNK_1_GAT1_LIG01 (#1) (rep1)",
+        "subtask_label": "PBSA Frame Batch 1",
+        "tool": "mmpbsa",
+        "step": 5,
+        "total": 10,
+        "hardware": {"cpu": {"allocated_cores": 8}, "memory": {"ram_used_mb": 4096.0}},
+    }
+    state.ingest_payload(sub_payload, now=t0 + 1.0)
+    sub_rec = state.tasks["sub_mmpbsa_01"]
+    assert sub_rec.is_subtask is True
+    assert sub_rec.gpu == "CPU (8c)"
+    assert sub_rec.power == " 4.0 GB"
+
+    # Evicting stale parent removes child tree too
+    evicted = state.evict_stale(now=t0 + 25.0, timeout_s=20.0)
+    assert set(evicted) == {"RUN_MD_CHUNK_1_GAT1_LIG01 (#1) (rep1)", "sub_mmpbsa_01"}
+    assert state.tasks == {}
+
+    # Explicit exit event removes task immediately
+    state.ingest_payload(md_payload, now=t0 + 30.0)
+    exited = state.ingest_payload(
+        {"task": "RUN_MD_CHUNK_1_GAT1_LIG01 (#1) (rep1)", "event": "exit"},
+        now=t0 + 31.0,
+    )
+    assert exited == ["RUN_MD_CHUNK_1_GAT1_LIG01 (#1) (rep1)"]
+    assert state.tasks == {}
+
+
+def test_doctor_passes_on_healthy_config_and_fails_on_missing_resources(
+    tmp_path: Path,
+) -> None:
+    store_dir = tmp_path / "sbdd_store"
+    store_dir.mkdir()
+    gmx = tmp_path / "gmx"
+    unidock = tmp_path / "unidock"
+    sif = tmp_path / "schrodinger.sif"
+    for tool_path in (gmx, unidock, sif):
+        tool_path.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    cfg_path = tmp_path / "pipeline.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "schema_version: 2",
+                "cluster_name: lab-cluster",
+                "storage:",
+                "  backend: nfs",
+                f"  nfs_root: {store_dir}",
+                "slurm:",
+                "  partition: main",
+                "  gres_gpu: gpu:1",
+                "  max_concurrent_jobs: 12",
+                "tools:",
+                f"  schrodinger_sif: {sif}",
+                f"  gromacs_bin: {gmx}",
+                f"  unidock_bin: {unidock}",
+                "  conda_env: sbdd_cluster_env",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with (
+        patch("sbdd.cli.doctor.shutil.which", return_value="/usr/bin/slurm_mock"),
+        patch("sbdd.cli.doctor.sys.version_info", (3, 14, 0, "final", 0)),
+    ):
+        checks = collect_doctor_checks(config_path=cfg_path)
+        assert all(item.passed for item in checks)
+        code = run_doctor(config_path=cfg_path, console=Console(record=True))
+        assert code == 0
+
+    # Delete store_dir and unidock to verify fail-fast detection
+    store_dir.rmdir()
+    unidock.unlink()
+    with (
+        patch("sbdd.cli.doctor.shutil.which", return_value="/usr/bin/slurm_mock"),
+        patch("sbdd.cli.doctor.sys.version_info", (3, 14, 0, "final", 0)),
+    ):
+        failed = {
+            item.name: item.passed
+            for item in collect_doctor_checks(config_path=cfg_path)
+        }
+        assert failed["artifact_store"] is False
+        assert failed["tool:unidock_bin"] is False
+        assert run_doctor(config_path=cfg_path, console=Console(record=True)) == 1
+
+    # Missing config file fails fast cleanly
+    assert run_doctor(config_path=tmp_path / "nope.yaml", console=Console(record=True)) == 1
+
+
+def test_cli_dispatch_watch_doctor_and_worker_fail_fast(tmp_path: Path) -> None:
+    with patch("sbdd.cli.main.run_monitor") as mock_watch:
+        assert dispatch(["watch", "--port", "9099"]) == 0
+        mock_watch.assert_called_once_with(port=9099)
+
+    with patch("sbdd.cli.main.run_doctor", return_value=0) as mock_doc:
+        assert dispatch(["doctor"]) == 0
+        mock_doc.assert_called_once_with(config_path=None)
+
+    cfg_path = tmp_path / "pipeline.yaml"
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "schema_version: 2",
+                "cluster_name: lab-cluster",
+                "storage:",
+                "  backend: nfs",
+                f"  nfs_root: {store_dir}",
+                "slurm:",
+                "  partition: main",
+                "tools:",
+                "  gromacs_bin: /opt/containers/bin/gmx",
+                "  unidock_bin: /opt/containers/bin/unidock",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(OrchestrationError, match="not found"):
+        dispatch(["worker", str(tmp_path / "missing_spec.json"), "--config", str(cfg_path)])

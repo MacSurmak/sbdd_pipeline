@@ -1,0 +1,101 @@
+"""Thin v2 CLI entrypoint (`sbdd`) delegating to orchestration and monitoring."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+from pathlib import Path
+import sys
+from typing import Final
+
+from sbdd.cli.doctor import run_doctor
+from sbdd.cli.monitor import run_monitor
+from sbdd.config import ConfigRepository
+from sbdd.orchestration import EngineRegistry, run_worker_spec_file
+from sbdd.storage import NfsArtifactStore
+
+DEFAULT_WATCH_PORT: Final[int] = 8088
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Constructs the v2 CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="sbdd",
+        description="SBDD Pipeline v2 — Modular Slurm + Python HPC Drug Discovery Platform",
+    )
+    subparsers = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_watch = subparsers.add_parser(
+        "watch",
+        help="Monitor real-time task progress via cluster UDP telemetry",
+    )
+    p_watch.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_WATCH_PORT,
+        help="Telemetry relay UDP port (default: 8088)",
+    )
+
+    p_doctor = subparsers.add_parser(
+        "doctor",
+        help="Validate /etc/sbdd/pipeline.yaml, ArtifactStore, Slurm, and container tools",
+    )
+    p_doctor.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Explicit path to pipeline.yaml (defaults to SBDD_PIPELINE_CONFIG or /etc/sbdd/pipeline.yaml)",
+    )
+
+    p_worker = subparsers.add_parser(
+        "worker",
+        help="Execute a serialized TaskSpec JSON inside node-local $SLURM_TMPDIR",
+    )
+    p_worker.add_argument(
+        "spec_path",
+        type=Path,
+        help="Path to the TaskSpec JSON file",
+    )
+    p_worker.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Explicit path to pipeline.yaml",
+    )
+    return parser
+
+
+def dispatch(argv: Sequence[str] | None = None) -> int:
+    """Parses CLI arguments and executes the selected v2 command."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.subcommand == "watch":
+        run_monitor(port=args.port)
+        return 0
+    if args.subcommand == "doctor":
+        return run_doctor(config_path=args.config)
+    if args.subcommand == "worker":
+        pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+        if pipeline_cfg.storage.backend != "nfs" or pipeline_cfg.storage.nfs_root is None:
+            raise RuntimeError(
+                f"Unsupported storage backend for worker CLI: {pipeline_cfg.storage.backend!r}"
+            )
+        store = NfsArtifactStore(root_dir=pipeline_cfg.storage.nfs_root)
+        registry = EngineRegistry()
+        result = run_worker_spec_file(
+            spec_path=args.spec_path,
+            store=store,
+            registry=registry,
+        )
+        return 0 if result.status == "succeeded" else 1
+    raise RuntimeError(f"Unhandled subcommand: {args.subcommand!r}")
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Console script entrypoint for `sbdd`."""
+    sys.exit(dispatch(argv))
+
+
+if __name__ == "__main__":
+    main()
