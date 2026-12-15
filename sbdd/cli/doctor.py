@@ -1,0 +1,129 @@
+"""Cluster readiness self-check (`sbdd doctor`) for v2 runtime verification."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import shutil
+import sys
+from typing import Final
+from rich.console import Console
+from rich.table import Table
+
+from sbdd.config import ConfigRepository, PipelineConfig
+
+_MIN_PYTHON_MINOR: Final[int] = 14
+_SLURM_BINARIES: Final[tuple[str, ...]] = ("sbatch", "squeue", "scancel")
+
+
+@dataclass(frozen=True, slots=True)
+class DoctorCheck:
+    """Result of a single runtime readiness check."""
+
+    name: str
+    passed: bool
+    detail: str
+
+
+def _check_python_version() -> DoctorCheck:
+    major, minor, micro = sys.version_info[:3]
+    ok = (major, minor) >= (3, _MIN_PYTHON_MINOR)
+    return DoctorCheck(
+        name="python_runtime",
+        passed=ok,
+        detail=f"{major}.{minor}.{micro} (requires >=3.{_MIN_PYTHON_MINOR})",
+    )
+
+
+def _check_storage(cfg: PipelineConfig) -> DoctorCheck:
+    if cfg.storage.backend == "nfs":
+        assert cfg.storage.nfs_root is not None
+        root = cfg.storage.nfs_root
+        exists = root.is_dir()
+        detail = f"nfs://{root}" if exists else f"MISSING directory: {root}"
+        return DoctorCheck(name="artifact_store", passed=exists, detail=detail)
+    detail = f"s3://{cfg.storage.s3_bucket} ({cfg.storage.s3_endpoint})"
+    return DoctorCheck(name="artifact_store", passed=True, detail=detail)
+
+
+def _check_binary_or_path(name: str, raw_target: str) -> DoctorCheck:
+    path = Path(raw_target)
+    if path.is_absolute():
+        exists = path.exists()
+        return DoctorCheck(
+            name=name,
+            passed=exists,
+            detail=str(path) if exists else f"MISSING: {path}",
+        )
+    resolved = shutil.which(raw_target)
+    return DoctorCheck(
+        name=name,
+        passed=resolved is not None,
+        detail=resolved if resolved is not None else f"NOT ON PATH: {raw_target}",
+    )
+
+
+def collect_doctor_checks(config_path: Path | None = None) -> list[DoctorCheck]:
+    """Runs all cluster and environment checks without mutating system state."""
+    checks: list[DoctorCheck] = [_check_python_version()]
+    resolved_cfg_path = ConfigRepository.resolve_pipeline_config_path(config_path)
+    if not resolved_cfg_path.is_file():
+        checks.append(
+            DoctorCheck(
+                name="pipeline_config",
+                passed=False,
+                detail=f"MISSING: {resolved_cfg_path}",
+            )
+        )
+        return checks
+
+    cfg = ConfigRepository.load_pipeline_config(path=resolved_cfg_path)
+    checks.append(
+        DoctorCheck(
+            name="pipeline_config",
+            passed=True,
+            detail=(
+                f"cluster={cfg.cluster_name} backend={cfg.storage.backend} "
+                f"partition={cfg.slurm.partition} max_jobs={cfg.slurm.max_concurrent_jobs}"
+            ),
+        )
+    )
+    checks.append(_check_storage(cfg))
+
+    for slurm_bin in _SLURM_BINARIES:
+        checks.append(_check_binary_or_path(name=f"slurm:{slurm_bin}", raw_target=slurm_bin))
+
+    checks.append(
+        _check_binary_or_path(name="tool:gromacs_bin", raw_target=cfg.tools.gromacs_bin)
+    )
+    checks.append(
+        _check_binary_or_path(name="tool:unidock_bin", raw_target=cfg.tools.unidock_bin)
+    )
+    if cfg.tools.schrodinger_sif is not None:
+        checks.append(
+            _check_binary_or_path(
+                name="tool:schrodinger_sif", raw_target=str(cfg.tools.schrodinger_sif)
+            )
+        )
+    return checks
+
+
+def run_doctor(config_path: Path | None = None, console: Console | None = None) -> int:
+    """Prints a Rich readiness table and returns 0 if all checks pass, else 1."""
+    out = console if console is not None else Console()
+    checks = collect_doctor_checks(config_path=config_path)
+
+    table = Table(title="SBDD v2 Runtime Doctor", show_header=True)
+    table.add_column("Check", style="cyan")
+    table.add_column("Status")
+    table.add_column("Detail")
+
+    all_passed = True
+    for item in checks:
+        status = "[bold green]PASS[/bold green]" if item.passed else "[bold red]FAIL[/bold red]"
+        if not item.passed:
+            all_passed = False
+        table.add_row(item.name, status, item.detail)
+
+    out.print(table)
+    return 0 if all_passed else 1
