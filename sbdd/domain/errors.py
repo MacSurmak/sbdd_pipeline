@@ -19,3 +19,11 @@ class GeometryError(DomainValidationError):
 
 class ConfigurationError(SbddError):
     """Raised when pipeline or project configuration is missing, malformed, or invalid."""
+
+
+class StorageError(SbddError):
+    """Raised when artifact storage operations or key invariants fail."""
+
+
+class ArtifactIntegrityError(StorageError):
+    """Raised when a retrieved artifact fails SHA-256 integrity verification."""
