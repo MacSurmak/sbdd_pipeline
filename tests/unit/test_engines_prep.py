@@ -127,13 +127,18 @@ def test_ligprep_and_epik_adapters_command_receipt_collection_and_fail_fast(
 
     out_dir = tmp_path / "prepared_sdfs"
     out_dir.mkdir()
-    (out_dir / "lig1_s1.sdf").write_text("MOL1\n$$$$\n", encoding="utf-8")
+    (out_dir / "lig1_conformers.maegz").write_text("MAEGZ1\n", encoding="utf-8")
+    (out_dir / "lig1_conformers.sdf").write_text("MOL1\n$$$$\n", encoding="utf-8")
     (tmp_path / "batch_prep_receipt.tsv").write_text(
-        "lig1\tprepared_sdfs/lig1_s1.sdf\t0.0\n", encoding="utf-8"
+        "lig1\tprepared_sdfs/lig1_conformers.maegz\tprepared_sdfs/lig1_conformers.sdf\n",
+        encoding="utf-8",
     )
     lp_out, lp_metrics = lp.collect_outputs(tmp_path, "prep/lp01")
-    assert lp_metrics["prepared_states"] == 1
+    expected_lp_files = 2
+    assert lp_metrics["prepared_states"] == expected_lp_files
     assert "receipt" in lp_out
+    assert "state_0000_lig1_conformers_maegz" in lp_out
+    assert "state_0000_lig1_conformers_sdf" in lp_out
 
     ep = EpikStatesAdapter(schrodinger_bin="/opt/containers/bin/schrodinger")
     cmd_ep = ep.build_command(

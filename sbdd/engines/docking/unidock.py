@@ -16,7 +16,7 @@ import tempfile
 from typing import Final
 from rdkit import Chem
 
-from sbdd.domain.chem.box import compute_autobox_geometry
+from sbdd.domain.chem.box import compute_autobox_geometry, parse_box_dims
 from sbdd.domain.chem.isomorphism import (
     extract_unidock_energy_from_mol,
     restore_unidock_pdbqt_poses,
@@ -52,6 +52,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--out_sdf", required=True)
     parser.add_argument("--out_log", required=True)
+    parser.add_argument("--box_dims", default="")
+    parser.add_argument("--unidock_bin", default="unidock")
     return parser.parse_args()
 
 
@@ -187,7 +189,11 @@ def main() -> None:
 
     box_geom = compute_autobox_geometry(ref_path, args.autobox_add)
     cx, cy, cz = box_geom["autobox_center"]
-    sx, sy, sz = box_geom["autobox_size"]
+    sx, sy, sz = (
+        parse_box_dims(args.box_dims)
+        if str(args.box_dims).strip()
+        else box_geom["autobox_size"]
+    )
 
     scratch_root = resolve_node_scratch_dir()
     with tempfile.TemporaryDirectory(
@@ -213,7 +219,7 @@ def main() -> None:
         ligand_index_file.write_text("\n".join(index_paths) + "\n", encoding="utf-8")
 
         unidock_bin = str(
-            resolve_binary("unidock", containers_bin_dir=_DEFAULT_CONTAINERS_BIN_DIR)
+            resolve_binary(str(args.unidock_bin).strip() or "unidock", containers_bin_dir=_DEFAULT_CONTAINERS_BIN_DIR)
         )
         cmd = [
             unidock_bin,

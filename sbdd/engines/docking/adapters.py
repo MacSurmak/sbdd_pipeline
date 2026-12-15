@@ -37,6 +37,7 @@ class UniDockTaskConfig(BaseModel):
     epik_penalties: bool = True
     autobox_add: float = Field(default=4.0, ge=0.0, le=25.0)
     seed: int = Field(default=42, ge=0)
+    box_dims: tuple[float, float, float] | None = None
     out_sdf: str = "docked_poses.sdf"
     out_log: str = "unidock.log"
 
@@ -125,13 +126,21 @@ def build_docking_pose_set(
 class UniDockAdapter(EngineAdapter):
     """Adapter executing GPU-accelerated Uni-Dock via `python -m sbdd.engines.docking.unidock`."""
 
-    def __init__(self, *, python_bin: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        python_bin: str | None = None,
+        unidock_bin: str = "unidock",
+    ) -> None:
         resolved_python = (
             python_bin.strip() if python_bin is not None else sys.executable
         )
         if not resolved_python:
             raise OrchestrationError("python_bin must be a non-empty executable path.")
+        if not unidock_bin.strip():
+            raise OrchestrationError("unidock_bin must be a non-empty executable name or path.")
         self._python_bin = resolved_python
+        self._unidock_bin = unidock_bin.strip()
 
     @property
     def stage(self) -> StageName:
@@ -189,6 +198,16 @@ class UniDockAdapter(EngineAdapter):
             cfg.out_sdf,
             "--out_log",
             cfg.out_log,
+            "--unidock_bin",
+            self._unidock_bin,
+            *(
+                (
+                    "--box_dims",
+                    f"{cfg.box_dims[0]},{cfg.box_dims[1]},{cfg.box_dims[2]}",
+                )
+                if cfg.box_dims is not None
+                else ()
+            ),
         )
         return CommandSpec(
             argv=argv,
@@ -230,6 +249,7 @@ def register_docking_adapters(
     registry: EngineRegistry,
     *,
     python_bin: str | None = None,
+    unidock_bin: str = "unidock",
 ) -> None:
     """Registers the canonical Uni-Dock adapter in an EngineRegistry."""
-    registry.register(UniDockAdapter(python_bin=python_bin))
+    registry.register(UniDockAdapter(python_bin=python_bin, unidock_bin=unidock_bin))

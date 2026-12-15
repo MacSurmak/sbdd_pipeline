@@ -1,4 +1,4 @@
-"""Thin CLI subcommand handlers for v2 project lifecycle, import, prep, reconcile, tree, and status."""
+"""Thin CLI subcommand handlers for v2 project lifecycle, import, prep, dock, redock, reconcile, and tables."""
 
 from __future__ import annotations
 
@@ -7,12 +7,14 @@ from pathlib import Path
 from rich.console import Console
 
 from sbdd.cli.views import (
+    render_docking_table,
     render_prep_summary_table,
     render_project_status,
     render_project_tree,
 )
 from sbdd.config import ConfigRepository
 from sbdd.orchestration import (
+    PREP_MANIFEST_FILENAME,
     get_project_tree_snapshot,
     import_fasta,
     import_ligands,
@@ -22,12 +24,70 @@ from sbdd.orchestration import (
     reconcile_prep_manifest,
     run_prep,
 )
+from sbdd.orchestration.docking_service import (
+    DOCKING_MANIFEST_FILENAME,
+    export_docking_tables,
+    reconcile_docking_manifest,
+    run_dock,
+    run_redock,
+)
+
+
+def _register_docking_subcommands(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    p_dock = subparsers.add_parser(
+        "dock", help="Run GPU Uni-Dock virtual screening with 3NF physical param_hash caching"
+    )
+    p_dock.add_argument("--project", type=Path, default=Path("."), help="Project directory")
+    p_dock.add_argument("--name", default=None, help="DockingRun name")
+    p_dock.add_argument("--target", default=None, help="Dock only into frames of this Target")
+    p_dock.add_argument("--frames", nargs="*", default=None, help="Dock only into named ReceptorFrames")
+    p_dock.add_argument("--library", default=None, help="Dock only ligands from this Library")
+    p_dock.add_argument("--ligands", nargs="*", default=None, help="Dock only named/InChIKey ligands")
+    p_dock.add_argument("--ref-ligand", type=Path, default=None, help="Override pocket reference ligand")
+    p_dock.add_argument("--box-dims", default=None, help="Override box size as 'sx,sy,sz' in Angstroms")
+    p_dock.add_argument("--local", action="store_true", help="Execute Uni-Dock locally via NodeRunner")
+    p_dock.add_argument("--urgent", action="store_true", help="Submit Slurm jobs to urgent partition")
+    p_dock.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
+
+    p_redock = subparsers.add_parser(
+        "redock", help="Run 1-to-1 holo cognate redocking with automorphism-aware in-situ RMSD"
+    )
+    p_redock.add_argument("--project", type=Path, default=Path("."), help="Project directory")
+    p_redock.add_argument("--name", default=None, help="DockingRun name")
+    p_redock.add_argument("--target", default=None, help="Redock only holo frames of this Target")
+    p_redock.add_argument("--frames", nargs="*", default=None, help="Redock only named ReceptorFrames")
+    p_redock.add_argument("--box-dims", default=None, help="Override box size as 'sx,sy,sz' in Angstroms")
+    p_redock.add_argument("--local", action="store_true", help="Execute locally via NodeRunner")
+    p_redock.add_argument("--urgent", action="store_true", help="Submit Slurm jobs to urgent partition")
+    p_redock.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
+
+    p_tables = subparsers.add_parser(
+        "tables", help="Display ranked screening/redocking tables and export CSV/TSV"
+    )
+    p_tables.add_argument("--project", type=Path, default=Path("."), help="Project directory")
+    p_tables.add_argument("--run", default=None, help="Filter by DockingRun name")
+    p_tables.add_argument(
+        "--mode",
+        default=None,
+        choices=("screening", "redocking"),
+        help="Filter by docking run mode",
+    )
+    p_tables.add_argument("--out", type=Path, default=None, help="Optional CSV/TSV export file path")
+    p_tables.add_argument(
+        "--format",
+        dest="fmt",
+        default="csv",
+        choices=("csv", "tsv"),
+        help="Export delimiter format",
+    )
 
 
 def register_project_subcommands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
-    """Attaches v2 project lifecycle, import, prep, and reconcile subcommands."""
+    """Attaches v2 project lifecycle, import, prep, dock, redock, reconcile, and tables subcommands."""
     p_init = subparsers.add_parser("init", help="Initialize a new SBDD v2 project")
     p_init.add_argument("directory", type=Path, help="Target project directory")
     p_init.add_argument("--name", default=None, help="Project identifier")
@@ -78,11 +138,19 @@ def register_project_subcommands(
     p_prep.add_argument("--urgent", action="store_true", help="Submit Slurm jobs to urgent partition")
     p_prep.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
+    _register_docking_subcommands(subparsers)
+
     p_rec = subparsers.add_parser(
-        "reconcile", help="Commit completed Slurm preparation receipts into 3NF SQLite"
+        "reconcile", help="Commit completed Slurm prep or docking receipts into 3NF SQLite"
     )
     p_rec.add_argument("--project", type=Path, default=Path("."), help="Project directory")
-    p_rec.add_argument("--manifest", type=Path, default=None, help="Explicit prep_manifest.json path")
+    p_rec.add_argument(
+        "--stage",
+        default="auto",
+        choices=("auto", "prep", "docking"),
+        help="Stage manifest to reconcile (default: auto-detect)",
+    )
+    p_rec.add_argument("--manifest", type=Path, default=None, help="Explicit manifest JSON path")
     p_rec.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
     p_tree = subparsers.add_parser("tree", help="Display 3NF relational lineage tree")
@@ -174,10 +242,97 @@ def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
     return 0
 
 
+def _handle_dock_or_redock(
+    args: argparse.Namespace, *, is_redock: bool, console: Console
+) -> int:
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    if is_redock:
+        res = run_redock(
+            args.project,
+            pipeline_cfg,
+            store,
+            run_name=args.name,
+            target=args.target,
+            frames=args.frames,
+            box_dims=args.box_dims,
+            local=args.local,
+            urgent=args.urgent,
+            pipeline_config_path=args.config,
+        )
+    else:
+        res = run_dock(
+            args.project,
+            pipeline_cfg,
+            store,
+            run_name=args.name,
+            target=args.target,
+            frames=args.frames,
+            library=args.library,
+            ligands=args.ligands,
+            ref_ligand=args.ref_ligand,
+            box_dims=args.box_dims,
+            local=args.local,
+            urgent=args.urgent,
+            pipeline_config_path=args.config,
+        )
+    if res.execution_mode == "cache_hit":
+        console.print(
+            f"[bold green]100% SQLite param_hash cache hit[/bold green] "
+            f"({res.cache_hits} pair(s), run='{res.run_name}')."
+        )
+        render_docking_table(res.rows, title=f"Docking Run: {res.run_name}", console=console)
+        return 0
+    if res.execution_mode == "slurm":
+        console.print(
+            f"[cyan]Submitted {len(res.submitted_jobs)} Uni-Dock Slurm job(s)[/cyan] "
+            f"(cached={res.cache_hits}, run='{res.run_name}', manifest={res.manifest_path}). "
+            "Run `sbdd reconcile --stage docking` once jobs complete."
+        )
+        return 0
+    console.print(
+        f"[green]Completed {res.mode} run '{res.run_name}'[/green] "
+        f"(docked={res.delta_count}, cached={res.cache_hits})."
+    )
+    render_docking_table(res.rows, title=f"Docking Run: {res.run_name}", console=console)
+    return 0
+
+
 def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> int:
     pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
     store = open_store_from_pipeline(pipeline_cfg)
-    rec = reconcile_prep_manifest(args.project, store, manifest_path=args.manifest)
+    proj_dir = args.project.expanduser().resolve()
+
+    stage = args.stage
+    if stage == "auto":
+        has_dock = (proj_dir / DOCKING_MANIFEST_FILENAME).is_file()
+        has_prep = (proj_dir / PREP_MANIFEST_FILENAME).is_file()
+        if args.manifest is not None:
+            stage = "docking" if "dock" in args.manifest.name.lower() else "prep"
+        elif has_dock and not has_prep:
+            stage = "docking"
+        elif has_prep and not has_dock:
+            stage = "prep"
+        elif has_dock and has_prep:
+            dock_mtime = (proj_dir / DOCKING_MANIFEST_FILENAME).stat().st_mtime
+            prep_mtime = (proj_dir / PREP_MANIFEST_FILENAME).stat().st_mtime
+            stage = "docking" if dock_mtime >= prep_mtime else "prep"
+        else:
+            raise FileNotFoundError(
+                f"FATAL: Neither {PREP_MANIFEST_FILENAME} nor {DOCKING_MANIFEST_FILENAME} found in {proj_dir}."
+            )
+
+    if stage == "docking":
+        d_rec = reconcile_docking_manifest(proj_dir, store, manifest_path=args.manifest)
+        console.print(
+            f"[green]Reconciled docking run '{d_rec.run_name}'[/green]: "
+            f"new={d_rec.reconciled_pairs}, cached={d_rec.cached_pairs}, "
+            f"pending={len(d_rec.pending_tasks)}, failed={len(d_rec.failed_tasks)}"
+        )
+        render_docking_table(d_rec.rows, title=f"Docking Run: {d_rec.run_name}", console=console)
+        return 1 if d_rec.failed_tasks else 0
+
+    rec = reconcile_prep_manifest(proj_dir, store, manifest_path=args.manifest)
     console.print(
         f"[green]Reconciled ({rec.phase})[/green]: "
         f"epik={rec.reconciled_epik_substances}, "
@@ -190,16 +345,28 @@ def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> 
     return 1 if rec.failed_tasks else 0
 
 
+def _handle_tables_command(args: argparse.Namespace, *, console: Console) -> int:
+    rows = export_docking_tables(
+        args.project,
+        run_name=args.run,
+        mode=args.mode,
+        out_path=args.out,
+        fmt=args.fmt,
+    )
+    render_docking_table(rows, console=console)
+    if args.out is not None:
+        console.print(
+            f"[green]Exported {len(rows)} row(s)[/green] to {args.out.expanduser().resolve()}"
+        )
+    return 0
+
+
 def handle_project_command(
     args: argparse.Namespace, *, console: Console
 ) -> int:
-    """Dispatches v2 project lifecycle, import, prep, and reconcile CLI commands."""
+    """Dispatches v2 project lifecycle, import, prep, dock, redock, reconcile, and tables CLI commands."""
     if args.subcommand == "init":
-        res = init_project(
-            args.directory,
-            project_id=args.name,
-            force=args.force,
-        )
+        res = init_project(args.directory, project_id=args.name, force=args.force)
         console.print(
             f"[green]Initialized SBDD v2 project[/green] '{res.project_id}' at {res.project_dir}"
         )
@@ -208,18 +375,20 @@ def handle_project_command(
         return _handle_add_command(args, console=console)
     if args.subcommand == "prep":
         return _handle_prep_command(args, console=console)
+    if args.subcommand in ("dock", "redock"):
+        return _handle_dock_or_redock(
+            args, is_redock=(args.subcommand == "redock"), console=console
+        )
     if args.subcommand == "reconcile":
         return _handle_reconcile_command(args, console=console)
+    if args.subcommand == "tables":
+        return _handle_tables_command(args, console=console)
     if args.subcommand == "tree":
         snap = get_project_tree_snapshot(args.project)
-        render_project_tree(
-            snap, project_name=args.project.resolve().name, console=console
-        )
+        render_project_tree(snap, project_name=args.project.resolve().name, console=console)
         return 0
     if args.subcommand == "status":
         snap = get_project_tree_snapshot(args.project)
-        render_project_status(
-            snap, project_name=args.project.resolve().name, console=console
-        )
+        render_project_status(snap, project_name=args.project.resolve().name, console=console)
         return 0
     raise RuntimeError(f"Unhandled subcommand: {args.subcommand!r}")

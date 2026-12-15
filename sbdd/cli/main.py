@@ -101,7 +101,7 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
             schrodinger_bin=pipeline_cfg.tools.schrodinger_bin,
             immers_bin=pipeline_cfg.tools.immers_bin,
         )
-        register_docking_adapters(registry)
+        register_docking_adapters(registry, unidock_bin=pipeline_cfg.tools.unidock_bin)
         result = run_worker_spec_file(
             spec_path=args.spec_path,
             store=store,
