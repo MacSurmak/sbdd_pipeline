@@ -8,6 +8,7 @@ from rich.table import Table
 from rich.tree import Tree
 
 from sbdd.db import ProjectTreeSnapshot
+from sbdd.orchestration.docking_service import DockingTableRow
 from sbdd.orchestration.prep_service import PrepSummaryRow
 
 
@@ -125,3 +126,51 @@ def render_prep_summary_table(
             f"{r.prime_total_dg:.2f}" if r.prime_total_dg is not None else "-",
         )
     console.print(tbl)
+
+
+_RMSD_EXCELLENT_THRESHOLD: float = 2.0
+_RMSD_ACCEPTABLE_THRESHOLD: float = 3.0
+
+
+def _format_colored_rmsd(val: float | None) -> str:
+    if val is None:
+        return "-"
+    if val < _RMSD_EXCELLENT_THRESHOLD:
+        return f"[green]{val:.3f}[/green]"
+    if val <= _RMSD_ACCEPTABLE_THRESHOLD:
+        return f"[yellow]{val:.3f}[/yellow]"
+    return f"[red]{val:.3f}[/red]"
+
+
+def render_docking_table(
+    rows: Sequence[DockingTableRow],
+    *,
+    title: str = "Docking Results (Uni-Dock)",
+    console: Console | None = None,
+) -> None:
+    """Renders ranked screening or redocking top-1 table sorted by physical Vina energy."""
+    out = console if console is not None else Console()
+    if not rows:
+        out.print("[yellow]No docking results found.[/yellow]")
+        return
+    table = Table(title=title, show_lines=False)
+    table.add_column("Run", style="dim")
+    table.add_column("Target", style="bold cyan")
+    table.add_column("Frame", style="bold")
+    table.add_column("Ligand", style="green")
+    table.add_column("Vina (kcal/mol)", justify="right", style="bold magenta")
+    table.add_column("In-Situ RMSD (A)", justify="right")
+    table.add_column("Modes", justify="right")
+    table.add_column("Hash", style="dim")
+    for r in rows:
+        table.add_row(
+            r.run_name,
+            r.target_name,
+            r.frame_name,
+            r.substance_name,
+            f"{r.best_vina_affinity:.3f}",
+            _format_colored_rmsd(r.insitu_rmsd),
+            str(r.n_modes),
+            r.param_hash[:12],
+        )
+    out.print(table)

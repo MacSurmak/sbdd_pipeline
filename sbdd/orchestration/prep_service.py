@@ -1238,7 +1238,7 @@ def _reconcile_epik_manifest(
                 raise KeyError(
                     f"FATAL: Epik receipt InChIKey mismatch: expected {entry.inchikey!r}, got {r_ikey!r}"
                 )
-            logical_k = f"state_{row_idx:04d}_{Path(r_sdf).stem}"
+            logical_k = f"state_{row_idx:04d}_{Path(r_sdf).stem}_{Path(r_sdf).suffix.lstrip('.').lower()}"
             if logical_k not in out_by_name:
                 raise OrchestrationError(
                     f"Epik task {entry.task_id!r} missing published output {logical_k!r}"
@@ -1543,8 +1543,12 @@ def _reconcile_ligprep_batch(
             sub_row = session.scalar(select(Substance).where(Substance.name == sub_name))
             if sub_row is None:
                 raise KeyError(f"FATAL: Prepared substance '{sub_name}' not found in 3NF DB!")
-            mae_key_name = f"state_{row_idx:04d}_{Path(mae_str).stem}"
-            sdf_key_name = f"state_{row_idx:04d}_{Path(sdf_str).stem}"
+            mae_key_name = (
+                f"state_{row_idx:04d}_{Path(mae_str).stem}_{Path(mae_str).suffix.lstrip('.').lower()}"
+            )
+            sdf_key_name = (
+                f"state_{row_idx:04d}_{Path(sdf_str).stem}_{Path(sdf_str).suffix.lstrip('.').lower()}"
+            )
             if mae_key_name not in out_by_name or sdf_key_name not in out_by_name:
                 raise OrchestrationError(
                     f"LigPrep batch missing published artifacts for '{sub_name}'!"

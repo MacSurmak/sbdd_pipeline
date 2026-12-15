@@ -167,7 +167,13 @@ def _collect_tsv_referenced_files(
                         f"Engine {engine!r} receipt references missing/empty file {token!r}."
                     )
                 count += 1
-                outputs[f"state_{idx:04d}_{candidate.stem}"] = candidate
+                ext_tag = candidate.suffix.lstrip(".").lower()
+                out_key = f"state_{idx:04d}_{candidate.stem}_{ext_tag}"
+                if out_key in outputs:
+                    raise OrchestrationError(
+                        f"Engine {engine!r} receipt produced duplicate output key {out_key!r}."
+                    )
+                outputs[out_key] = candidate
     return outputs, count
 
 

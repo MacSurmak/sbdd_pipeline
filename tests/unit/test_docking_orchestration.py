@@ -1,0 +1,434 @@
+"""Combat-grade unit & end-to-end tests for Commit 3.5 (Uni-Dock screening, redock, cache, reconcile, tables)."""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+import stat
+import sys
+import pytest
+from rdkit import Chem
+from rdkit.Chem import rdDistGeom
+from sqlalchemy import select
+
+from sbdd.config import (
+    DockingConfig,
+    PipelineConfig,
+    SlurmClusterConfig,
+    StorageConfig,
+    ToolRuntimeConfig,
+)
+from sbdd.db import (
+    DockingPose,
+    DockingRun,
+    ReceptorFrame,
+    StructuralPose,
+    init_project_db,
+    register_artifact,
+    session_scope,
+    upsert_substance_state,
+)
+from sbdd.domain.chem import get_microstate_identity, write_v2000_sdf
+from sbdd.engines.docking import register_docking_adapters
+from sbdd.orchestration import (
+    EngineRegistry,
+    SlurmEngine,
+    import_ligands,
+    import_receptor,
+    init_project,
+)
+from sbdd.orchestration.docking_service import (
+    compute_docking_pair_param_hash,
+    export_docking_tables,
+    reconcile_docking_manifest,
+    run_dock,
+    run_redock,
+)
+from sbdd.orchestration.contracts import TaskSpec
+from sbdd.orchestration.worker import execute_registered_task
+from sbdd.storage import NfsArtifactStore
+
+_EPIK_PENALTY_VAL: float = 1.25
+_MOCK_RAW_VINA_1: float = -8.5
+_MOCK_RAW_VINA_2: float = -7.2
+_EXPECTED_TOTAL_VINA_1: float = -7.25
+_EXPECTED_MODE_COUNT: int = 2
+_RMSD_EXACT_TOL: float = 0.05
+
+
+def _write_3d_sdf(
+    path: Path, smiles: str, title: str, *, epik_penalty: float | None = None
+) -> None:
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    params = rdDistGeom.ETKDGv3()
+    params.randomSeed = 42
+    rdDistGeom.EmbedMolecule(mol, params)
+    mol.SetProp("_Name", title)
+    if epik_penalty is not None:
+        mol.SetProp("r_epik_State_Penalty", f"{epik_penalty:.4f}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_v2000_sdf(path, [mol])
+
+
+def _write_holo_pdb(path: Path) -> None:
+    lines = [
+        "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N",
+        "ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 20.00           C",
+        "ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 20.00           C",
+        "ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 20.00           O",
+        "HETATM    5  C1  LIG A 301       5.000   1.000   0.000  1.00 20.00           C",
+        "HETATM    6  NA  NA  A 501       8.000   0.000   0.000  1.00 20.00          NA",
+        "END",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_mock_unidock_binary(path: Path) -> Path:
+    """Writes a mock `unidock` executable that echoes staged ligand PDBQTs with two Vina modes."""
+    script = f"""#!{sys.executable}
+from pathlib import Path
+import sys
+
+argv = sys.argv[1:]
+def _flag(name: str) -> str:
+    return argv[argv.index(name) + 1]
+
+lig_index = Path(_flag("--ligand_index"))
+out_dir = Path(_flag("--dir"))
+out_dir.mkdir(parents=True, exist_ok=True)
+for line in lig_index.read_text(encoding="utf-8").splitlines():
+    src = Path(line.strip())
+    if not src.is_file():
+        continue
+    body = src.read_text(encoding="utf-8").strip()
+    out_file = out_dir / f"{{src.stem}}_out.pdbqt"
+    out_file.write_text(
+        f"MODEL 1\\nREMARK VINA RESULT:   {_MOCK_RAW_VINA_1:.3f}      0.000      0.000\\n{{body}}\\nENDMDL\\n"
+        f"MODEL 2\\nREMARK VINA RESULT:   {_MOCK_RAW_VINA_2:.3f}      1.100      1.500\\n{{body}}\\nENDMDL\\n",
+        encoding="utf-8",
+    )
+print("Mock Uni-Dock completed successfully.")
+"""
+    path.write_text(script, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+def _prepare_ready_holo_project(
+    tmp_path: Path,
+    *,
+    epik_penalty: float = _EPIK_PENALTY_VAL,
+) -> tuple[Path, NfsArtifactStore]:
+    """Creates a project with one prepared holo ReceptorFrame ('rec1') and one prepared ligand ('lig1')."""
+    proj_dir = tmp_path / "proj"
+    store = NfsArtifactStore(root_dir=tmp_path / "store")
+    init_project(proj_dir, project_id="dock_e2e")
+
+    pdb_path = tmp_path / "rec1.pdb"
+    _write_holo_pdb(pdb_path)
+    native_sdf = tmp_path / "native_lig.sdf"
+    _write_3d_sdf(native_sdf, "CC(=O)O", "LIG", epik_penalty=epik_penalty)
+
+    def _fake_extract(_rec: Path, spec_token: str, out_sdf: Path) -> None:
+        if spec_token.endswith(":LIG"):
+            out_sdf.write_bytes(native_sdf.read_bytes())
+        else:
+            _write_3d_sdf(out_sdf, "[Na+]", "NA")
+
+    import_receptor(
+        proj_dir,
+        store,
+        pdb_path=pdb_path,
+        target_name="T1",
+        frame_name="rec1",
+        ligand_resname="LIG",
+        ion_resnames=["NA"],
+        heterogen_extractor=_fake_extract,
+    )
+
+    prep_lig_sdf = tmp_path / "lig1_prep.sdf"
+    _write_3d_sdf(prep_lig_sdf, "CC(=O)O", "LIG", epik_penalty=epik_penalty)
+    prep_ref = store.put_file("substances/prep/lig1_conformers.sdf", prep_lig_sdf)
+    rec_ref = store.put_file("prep/receptors/T1/rec1/receptor.pdb", pdb_path)
+
+    _, factory = init_project_db(proj_dir / "sbdd_state.db", create_if_missing=False)
+    with session_scope(factory) as session:
+        register_artifact(session, prep_ref, kind="ligand_prepared_sdf")
+        register_artifact(session, rec_ref, kind="receptor_prepared_pdb")
+        frame = session.scalar(select(ReceptorFrame).where(ReceptorFrame.name == "rec1"))
+        assert frame is not None
+        frame.state = "ready"
+        frame.artifact_key = rec_ref.key
+
+        lig_pose = session.scalar(select(StructuralPose).where(StructuralPose.role == "ligand"))
+        assert lig_pose is not None
+        sub = lig_pose.substance_state.substance
+        sub.state = "ready"
+        sub.artifact_key = prep_ref.key
+        sub.sdf_sha256 = prep_ref.sha256
+        _, _, _, st_hash, iso_smi, fq = get_microstate_identity(prep_lig_sdf)
+        upsert_substance_state(
+            session,
+            substance_id=sub.id,
+            state_hash=st_hash,
+            isomeric_smiles=iso_smi,
+            formal_charge=fq,
+            state="ready",
+            sdf_artifact_key=prep_ref.key,
+        )
+    return proj_dir, store
+
+
+def test_physical_param_hash_sensitivity() -> None:
+    """Proves every physical docking input (receptor, cofactors, pocket, ligand, config) alters param_hash."""
+    base_cfg = DockingConfig()
+    h_base = compute_docking_pair_param_hash(
+        base_cfg,
+        receptor_sha256="a" * 64,
+        cofactor_fingerprints=("ion:NA:A:501:st1:" + "b" * 64,),
+        ref_ligand_sha256="c" * 64,
+        ligand_sdf_sha256="d" * 64,
+    )
+    variants = [
+        compute_docking_pair_param_hash(
+            base_cfg,
+            receptor_sha256="e" * 64,
+            cofactor_fingerprints=("ion:NA:A:501:st1:" + "b" * 64,),
+            ref_ligand_sha256="c" * 64,
+            ligand_sdf_sha256="d" * 64,
+        ),
+        compute_docking_pair_param_hash(
+            base_cfg,
+            receptor_sha256="a" * 64,
+            cofactor_fingerprints=(),
+            ref_ligand_sha256="c" * 64,
+            ligand_sdf_sha256="d" * 64,
+        ),
+        compute_docking_pair_param_hash(
+            base_cfg,
+            receptor_sha256="a" * 64,
+            cofactor_fingerprints=("ion:NA:A:501:st1:" + "b" * 64,),
+            ref_ligand_sha256="f" * 64,
+            ligand_sdf_sha256="d" * 64,
+        ),
+        compute_docking_pair_param_hash(
+            base_cfg,
+            receptor_sha256="a" * 64,
+            cofactor_fingerprints=("ion:NA:A:501:st1:" + "b" * 64,),
+            ref_ligand_sha256="c" * 64,
+            ligand_sdf_sha256="9" * 64,
+        ),
+        compute_docking_pair_param_hash(
+            base_cfg.model_copy(update={"seed": 99}),
+            receptor_sha256="a" * 64,
+            cofactor_fingerprints=("ion:NA:A:501:st1:" + "b" * 64,),
+            ref_ligand_sha256="c" * 64,
+            ligand_sdf_sha256="d" * 64,
+        ),
+        compute_docking_pair_param_hash(
+            base_cfg.model_copy(update={"box_dims_angstrom": (20.0, 20.0, 20.0)}),
+            receptor_sha256="a" * 64,
+            cofactor_fingerprints=("ion:NA:A:501:st1:" + "b" * 64,),
+            ref_ligand_sha256="c" * 64,
+            ligand_sdf_sha256="d" * 64,
+        ),
+        compute_docking_pair_param_hash(
+            base_cfg.model_copy(update={"epik_penalties": False}),
+            receptor_sha256="a" * 64,
+            cofactor_fingerprints=("ion:NA:A:501:st1:" + "b" * 64,),
+            ref_ligand_sha256="c" * 64,
+            ligand_sdf_sha256="d" * 64,
+        ),
+    ]
+    for vh in variants:
+        assert vh != h_base
+
+
+def test_run_dock_fail_fast_on_raw_receptor_or_raw_ligand(tmp_path: Path) -> None:
+    """Proves `sbdd dock` refuses to dock unprepared raw receptors or raw ligands."""
+    proj_dir = tmp_path / "proj_raw"
+    store = NfsArtifactStore(root_dir=tmp_path / "store_raw")
+    init_project(proj_dir, project_id="raw_guard")
+
+    pdb_path = tmp_path / "rec.pdb"
+    _write_holo_pdb(pdb_path)
+    import_receptor(
+        proj_dir,
+        store,
+        pdb_path=pdb_path,
+        target_name="T1",
+        frame_name="rec",
+        ligand_resname="LIG",
+        heterogen_extractor=lambda _r, _t, out: _write_3d_sdf(out, "CC(=O)O", "LIG"),
+    )
+    smi_path = tmp_path / "raw.smi"
+    smi_path.write_text("CCO ethanol\n", encoding="utf-8")
+    import_ligands(proj_dir, store, input_path=smi_path, library_name="lib_raw")
+
+    pipeline_cfg = PipelineConfig(
+        cluster_name="test",
+        storage=StorageConfig(backend="nfs", nfs_root=tmp_path / "store_raw"),
+        slurm=SlurmClusterConfig(partition="main"),
+    )
+    with pytest.raises(ValueError, match="No prepared ReceptorFrame"):
+        run_dock(proj_dir, pipeline_cfg, store, local=True)
+
+    # Mark receptor ready, leave ligand raw -> must still fail fast!
+    _, factory = init_project_db(proj_dir / "sbdd_state.db", create_if_missing=False)
+    with session_scope(factory) as session:
+        fr = session.scalar(select(ReceptorFrame).where(ReceptorFrame.name == "rec"))
+        assert fr is not None
+        fr.state = "ready"
+    with pytest.raises(ValueError, match="Refusing to dock unprepared"):
+        run_dock(proj_dir, pipeline_cfg, store, library="lib_raw", local=True)
+
+
+def test_run_dock_local_real_unidock_worker_epik_penalty_cache_hit_and_csv_tsv_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end screening with real unidock.py, Epik penalty, 100% cache hit, and CSV/TSV export."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    proj_dir, store = _prepare_ready_holo_project(tmp_path)
+    mock_ud = _write_mock_unidock_binary(tmp_path / "mock_unidock.py")
+
+    pipeline_cfg = PipelineConfig(
+        cluster_name="test",
+        storage=StorageConfig(backend="nfs", nfs_root=tmp_path / "store"),
+        slurm=SlurmClusterConfig(partition="main"),
+        tools=ToolRuntimeConfig(unidock_bin=str(mock_ud)),
+    )
+    registry = EngineRegistry()
+    register_docking_adapters(registry, python_bin=sys.executable, unidock_bin=str(mock_ud))
+
+    res1 = run_dock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="screen_v1",
+        local=True,
+        registry=registry,
+        scratch_root=tmp_path / "scratch",
+    )
+    assert res1.execution_mode == "local"
+    assert res1.delta_count == 1
+    assert res1.cache_hits == 0
+    assert len(res1.rows) == 1
+    assert res1.rows[0].best_vina_affinity == pytest.approx(_EXPECTED_TOTAL_VINA_1, abs=1e-3)
+    assert res1.rows[0].n_modes == _EXPECTED_MODE_COUNT
+    assert store.exists("docking/boxes/rec1_box.py")
+
+    _, factory = init_project_db(proj_dir / "sbdd_state.db", create_if_missing=False)
+    with session_scope(factory) as session:
+        poses = list(session.scalars(select(DockingPose)).all())
+        assert len(poses) == _EXPECTED_MODE_COUNT
+        assert all(p.substance_state_id is not None for p in poses)
+        run_row = session.scalar(select(DockingRun).where(DockingRun.name == "screen_v1"))
+        assert run_row is not None and len(run_row.run_poses) == _EXPECTED_MODE_COUNT
+
+    # Second run with identical parameters -> 100% SQLite param_hash cache hit!
+    res2 = run_dock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="screen_v2",
+        local=True,
+        registry=registry,
+        scratch_root=tmp_path / "scratch",
+    )
+    assert res2.execution_mode == "cache_hit"
+    assert res2.cache_hits == 1
+    assert res2.delta_count == 0
+    assert len(res2.rows) == 1
+
+    # CSV and TSV exports
+    csv_out = tmp_path / "exports" / "hits.csv"
+    tsv_out = tmp_path / "exports" / "hits.tsv"
+    rows_csv = export_docking_tables(proj_dir, run_name="screen_v1", out_path=csv_out, fmt="csv")
+    rows_tsv = export_docking_tables(proj_dir, run_name="screen_v1", out_path=tsv_out, fmt="tsv")
+    assert len(rows_csv) == 1 and len(rows_tsv) == 1
+    parsed_csv = list(csv.DictReader(csv_out.read_text(encoding="utf-8").splitlines()))
+    parsed_tsv = list(csv.DictReader(tsv_out.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
+    assert float(parsed_csv[0]["vina_affinity_kcal_mol"]) == pytest.approx(_EXPECTED_TOTAL_VINA_1, abs=1e-3)
+    assert parsed_tsv[0]["frame"] == "rec1"
+
+
+def test_run_redock_local_insitu_rmsd_and_slurm_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies cognate redocking computes exact in-situ RMSD and Slurm + reconcile works end-to-end."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    proj_dir, store = _prepare_ready_holo_project(tmp_path)
+    mock_ud = _write_mock_unidock_binary(tmp_path / "mock_unidock.py")
+
+    pipeline_cfg = PipelineConfig(
+        cluster_name="test",
+        storage=StorageConfig(backend="nfs", nfs_root=tmp_path / "store"),
+        slurm=SlurmClusterConfig(partition="main"),
+        tools=ToolRuntimeConfig(unidock_bin=str(mock_ud)),
+    )
+    registry = EngineRegistry()
+    register_docking_adapters(registry, python_bin=sys.executable, unidock_bin=str(mock_ud))
+
+    # 1. Local redock computes exact in-situ RMSD (~0.0 A since mock echoes native coordinates)
+    res_local = run_redock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="redock_local",
+        local=True,
+        registry=registry,
+        scratch_root=tmp_path / "scratch",
+    )
+    assert res_local.execution_mode == "local"
+    assert len(res_local.rows) == 1
+    assert res_local.rows[0].insitu_rmsd is not None
+    assert res_local.rows[0].insitu_rmsd < _RMSD_EXACT_TOL
+
+    # 2. Slurm redock with overridden box_dims -> cache miss -> sbatch -> worker -> reconcile
+    sbatch_log = tmp_path / "sbatch.jsonl"
+    fake_sbatch = tmp_path / "fake_sbatch.py"
+    fake_sbatch.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"with open({str(sbatch_log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'argv': sys.argv[1:]}) + '\\n')\n"
+        "print('4201;cluster')\n",
+        encoding="utf-8",
+    )
+    fake_sbatch.chmod(fake_sbatch.stat().st_mode | stat.S_IEXEC)
+    slurm_eng = SlurmEngine(cluster_config=pipeline_cfg.slurm, sbatch_bin=str(fake_sbatch))
+
+    res_slurm = run_redock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="redock_slurm",
+        box_dims="18,18,18",
+        local=False,
+        registry=registry,
+        slurm_engine=slurm_eng,
+    )
+    assert res_slurm.execution_mode == "slurm"
+    assert len(res_slurm.submitted_jobs) == 1
+    spec_files = list((proj_dir / ".sbdd_specs" / "docking").glob("*.json"))
+    assert len(spec_files) == 1
+    spec_obj = TaskSpec.model_validate_json(spec_files[0].read_text(encoding="utf-8"))
+    assert "--box_dims" in spec_obj.command.argv
+    assert "18.0,18.0,18.0" in spec_obj.command.argv
+
+    # Before worker completes -> reconcile reports pending
+    rec_pending = reconcile_docking_manifest(proj_dir, store)
+    assert len(rec_pending.pending_tasks) == 1
+    assert rec_pending.reconciled_pairs == 0
+
+    # Execute worker spec and reconcile -> commits pose with in-situ RMSD
+    execute_registered_task(
+        spec_obj, store=store, registry=registry, scratch_root=tmp_path / "scratch"
+    )
+    rec_done = reconcile_docking_manifest(proj_dir, store)
+    assert rec_done.reconciled_pairs == 1
+    assert not rec_done.pending_tasks
+    assert not rec_done.failed_tasks
+    assert len(rec_done.rows) == 1
+    assert rec_done.rows[0].insitu_rmsd is not None
+    assert rec_done.rows[0].insitu_rmsd < _RMSD_EXACT_TOL

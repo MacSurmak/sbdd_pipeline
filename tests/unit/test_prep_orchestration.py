@@ -26,6 +26,7 @@ from sbdd.db import (
     ReceptorFrame,
     StructuralPose,
     Substance,
+    SubstanceState,
     init_project_db,
     register_artifact,
     session_scope,
@@ -431,6 +432,17 @@ def test_run_prep_local_two_phase_branching_prime_and_ligprep(
 
         aspirin = session.scalar(select(Substance).where(Substance.name == "aspirin"))
         assert aspirin is not None and aspirin.state == "ready"
+        asp_states = list(
+            session.scalars(
+                select(SubstanceState).where(SubstanceState.substance_id == aspirin.id)
+            ).all()
+        )
+        assert asp_states
+        assert asp_states[0].mae_artifact_key is not None
+        assert asp_states[0].mae_artifact_key.endswith(".maegz")
+        assert asp_states[0].sdf_artifact_key is not None
+        assert asp_states[0].sdf_artifact_key.endswith(".sdf")
+        assert asp_states[0].mae_artifact_key != asp_states[0].sdf_artifact_key
         assert any(st.state == "ready" and st.mae_artifact_key is not None for st in aspirin.states)
 
     res2 = run_prep(
