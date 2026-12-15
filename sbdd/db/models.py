@@ -59,6 +59,24 @@ library_substances: Final[Table] = Table(
 )
 
 
+md_system_cofactors: Final[Table] = Table(
+    "md_system_cofactors",
+    Base.metadata,
+    Column(
+        "md_system_id",
+        Integer,
+        ForeignKey("md_systems.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column(
+        "structural_pose_id",
+        Integer,
+        ForeignKey("structural_poses.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+)
+
+
 class ConfigSnapshot(Base):
     """Immutable snapshot of a canonical Pydantic stage configuration keyed by param_hash."""
 
@@ -128,12 +146,20 @@ class ReceptorFrame(Base):
     parent_frame_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("receptor_frames.id", ondelete="SET NULL"), nullable=True
     )
-    artifact_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    source_cluster_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("trajectory_clusters.id", ondelete="SET NULL"), nullable=True
+    )
+    artifact_key: Mapped[str] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
     target: Mapped["Target"] = relationship(back_populates="frames")
+    structural_poses: Mapped[list["StructuralPose"]] = relationship(
+        back_populates="receptor_frame", cascade="all, delete-orphan"
+    )
     docking_poses: Mapped[list["DockingPose"]] = relationship(
         back_populates="receptor_frame", cascade="all, delete-orphan"
     )
@@ -174,7 +200,9 @@ class Substance(Base):
         String(32), default="ligand", nullable=False
     )
     state: Mapped[str] = mapped_column(String(32), default="raw", nullable=False)
-    artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
     sdf_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
@@ -184,6 +212,9 @@ class Substance(Base):
         secondary=library_substances, back_populates="substances"
     )
     states: Mapped[list["SubstanceState"]] = relationship(
+        back_populates="substance", cascade="all, delete-orphan"
+    )
+    epik_runs: Mapped[list["EpikRun"]] = relationship(
         back_populates="substance", cascade="all, delete-orphan"
     )
     docking_poses: Mapped[list["DockingPose"]] = relationship(
@@ -209,16 +240,120 @@ class SubstanceState(Base):
     state: Mapped[str] = mapped_column(String(32), default="raw", nullable=False)
     forcefield: Mapped[str | None] = mapped_column(String(32), nullable=True)
     charge_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    sdf_artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    mol2_artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    frcmod_artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    sdf_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    mol2_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    frcmod_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
     substance: Mapped["Substance"] = relationship(back_populates="states")
+    epik_run_states: Mapped[list["EpikRunState"]] = relationship(
+        back_populates="substance_state", cascade="all, delete-orphan"
+    )
+    structural_poses: Mapped[list["StructuralPose"]] = relationship(
+        back_populates="substance_state", cascade="all, delete-orphan"
+    )
     docking_poses: Mapped[list["DockingPose"]] = relationship(
         back_populates="substance_state", cascade="all, delete-orphan"
+    )
+
+
+class EpikRun(Base):
+    """Deterministic pH protonation enumeration cache for a Substance."""
+
+    __tablename__ = "epik_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "substance_id",
+            "target_ph",
+            "ph_tolerance",
+            "max_states",
+            name="uq_epik_run_params",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    substance_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("substances.id", ondelete="CASCADE"), nullable=False
+    )
+    target_ph: Mapped[float] = mapped_column(Float, nullable=False)
+    ph_tolerance: Mapped[float] = mapped_column(Float, nullable=False)
+    max_states: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+    substance: Mapped["Substance"] = relationship(back_populates="epik_runs")
+    run_states: Mapped[list["EpikRunState"]] = relationship(
+        back_populates="epik_run", cascade="all, delete-orphan"
+    )
+
+
+class EpikRunState(Base):
+    """pH-dependent state penalty and Boltzmann population for a SubstanceState."""
+
+    __tablename__ = "epik_run_states"
+    __table_args__ = (
+        UniqueConstraint("epik_run_id", "substance_state_id", name="uq_epik_run_state"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    epik_run_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("epik_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    substance_state_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("substance_states.id", ondelete="CASCADE"), nullable=False
+    )
+    state_penalty: Mapped[float] = mapped_column(Float, nullable=False)
+    population_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+    epik_run: Mapped["EpikRun"] = relationship(back_populates="run_states")
+    substance_state: Mapped["SubstanceState"] = relationship(
+        back_populates="epik_run_states"
+    )
+
+
+class StructuralPose(Base):
+    """Experimental/crystal/healed 3D pose of a ligand, cofactor, or ion in a ReceptorFrame."""
+
+    __tablename__ = "structural_poses"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    substance_state_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("substance_states.id", ondelete="CASCADE"), nullable=False
+    )
+    receptor_frame_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("receptor_frames.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    role: Mapped[str] = mapped_column(String(32), default="cofactor", nullable=False)
+    res_name: Mapped[str] = mapped_column(String(8), nullable=False)
+    origin: Mapped[str] = mapped_column(String(32), default="crystal", nullable=False)
+    artifact_key: Mapped[str] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+    substance_state: Mapped["SubstanceState"] = relationship(
+        back_populates="structural_poses"
+    )
+    receptor_frame: Mapped["ReceptorFrame"] = relationship(
+        back_populates="structural_poses"
+    )
+    cofactor_systems: Mapped[list["MdSystem"]] = relationship(
+        secondary=md_system_cofactors, back_populates="cofactors"
     )
 
 
@@ -280,7 +415,9 @@ class DockingPose(Base):
     mode_index: Mapped[int] = mapped_column(Integer, nullable=False)
     vina_affinity: Mapped[float] = mapped_column(Float, nullable=False)
     insitu_rmsd: Mapped[float | None] = mapped_column(Float, nullable=True)
-    artifact_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    artifact_key: Mapped[str] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
@@ -316,7 +453,7 @@ class DockingRunPose(Base):
 
 
 class MdSystem(Base):
-    """Thermodynamic MD system (ReceptorFrame + optional ligand microstate + solvent/membrane)."""
+    """Thermodynamic MD system (ReceptorFrame + ligand + structural cofactors/ions + solvent/membrane)."""
 
     __tablename__ = "md_systems"
 
@@ -336,20 +473,34 @@ class MdSystem(Base):
     name: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
     state: Mapped[str] = mapped_column(String(32), default="raw", nullable=False)
     membrane: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    gro_artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    top_artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    ndx_artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    prmtop_artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    gro_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    top_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    ndx_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    prmtop_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
     target: Mapped["Target"] = relationship(back_populates="md_systems")
     receptor_frame: Mapped["ReceptorFrame"] = relationship(back_populates="md_systems")
+    cofactors: Mapped[list["StructuralPose"]] = relationship(
+        secondary=md_system_cofactors, back_populates="cofactor_systems"
+    )
     restraints: Mapped[list["SystemRestraint"]] = relationship(
         back_populates="md_system", cascade="all, delete-orphan"
     )
     chunks: Mapped[list["TrajectoryChunk"]] = relationship(
+        back_populates="md_system", cascade="all, delete-orphan"
+    )
+    clustering_runs: Mapped[list["ClusteringRun"]] = relationship(
         back_populates="md_system", cascade="all, delete-orphan"
     )
     mmpbsa_replicates: Mapped[list["MmpbsaReplicate"]] = relationship(
@@ -403,14 +554,77 @@ class TrajectoryChunk(Base):
     end_ns: Mapped[float] = mapped_column(Float, nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     slurm_job_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    tpr_artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    xtc_artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    cpt_artifact_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    tpr_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    xtc_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    cpt_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
     md_system: Mapped["MdSystem"] = relationship(back_populates="chunks")
+
+
+class ClusteringRun(Base):
+    """Conformational phase-space partitioning of an MdSystem ensemble."""
+
+    __tablename__ = "clustering_runs"
+    __table_args__ = (
+        UniqueConstraint("md_system_id", "name", name="uq_md_system_clustering_name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    md_system_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("md_systems.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    feature_group: Mapped[str] = mapped_column(String(64), nullable=False)
+    align_group: Mapped[str] = mapped_column(String(64), nullable=False)
+    algorithm: Mapped[str] = mapped_column(String(32), nullable=False)
+    dim_reduction: Mapped[str] = mapped_column(String(16), nullable=False)
+    labels_artifact_key: Mapped[str] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
+    )
+    time_map_artifact_key: Mapped[str] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+    md_system: Mapped["MdSystem"] = relationship(back_populates="clustering_runs")
+    clusters: Mapped[list["TrajectoryCluster"]] = relationship(
+        back_populates="clustering_run", cascade="all, delete-orphan"
+    )
+
+
+class TrajectoryCluster(Base):
+    """Conformational macro-basin medoid identified within a ClusteringRun."""
+
+    __tablename__ = "trajectory_clusters"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    clustering_run_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("clustering_runs.id", ondelete="CASCADE"), nullable=False
+    )
+    cluster_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    cluster_rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    population_fraction: Mapped[float] = mapped_column(Float, nullable=False)
+    frame_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    medoid_replicate: Mapped[int] = mapped_column(Integer, nullable=False)
+    medoid_frame: Mapped[int] = mapped_column(Integer, nullable=False)
+    medoid_time_ns: Mapped[float] = mapped_column(Float, nullable=False)
+    compactness_spread: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+    clustering_run: Mapped["ClusteringRun"] = relationship(back_populates="clusters")
 
 
 class MmpbsaReplicate(Base):
@@ -436,7 +650,9 @@ class MmpbsaReplicate(Base):
     )
     delta_g_mean: Mapped[float] = mapped_column(Float, nullable=False)
     delta_g_sem: Mapped[float] = mapped_column(Float, nullable=False)
-    csv_artifact_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    csv_artifact_key: Mapped[str] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
@@ -470,6 +686,7 @@ for _artifact_col in (
     SubstanceState.sdf_artifact_key,
     SubstanceState.mol2_artifact_key,
     SubstanceState.frcmod_artifact_key,
+    StructuralPose.artifact_key,
     DockingPose.artifact_key,
     MdSystem.gro_artifact_key,
     MdSystem.top_artifact_key,
@@ -478,6 +695,8 @@ for _artifact_col in (
     TrajectoryChunk.tpr_artifact_key,
     TrajectoryChunk.xtc_artifact_key,
     TrajectoryChunk.cpt_artifact_key,
+    ClusteringRun.labels_artifact_key,
+    ClusteringRun.time_map_artifact_key,
     MmpbsaReplicate.csv_artifact_key,
 ):
     event.listen(_artifact_col, "set", _validate_non_scratch_key)

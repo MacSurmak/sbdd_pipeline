@@ -1,6 +1,7 @@
 """Comprehensive invariant, security, atomicity, and integrity tests for sbdd.storage."""
 
 import hashlib
+import os
 from pathlib import Path
 from typing import Final
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from sbdd.domain.errors import ArtifactIntegrityError, StorageError
 from sbdd.storage import (
     ArtifactRef,
+    ArtifactStore,
     NfsArtifactStore,
     compute_file_sha256,
     validate_artifact_key,
@@ -69,6 +71,8 @@ def test_nfs_put_get_multi_chunk_roundtrip_and_zero_tmp_leftovers(
     tmp_path: Path,
 ) -> None:
     store = NfsArtifactStore(tmp_path / "store")
+    assert isinstance(store, ArtifactStore)
+
     src = tmp_path / "work" / "chunk_0001.xtc"
     src.parent.mkdir(parents=True)
     src.write_bytes(MULTI_CHUNK_PAYLOAD)
@@ -83,7 +87,7 @@ def test_nfs_put_get_multi_chunk_roundtrip_and_zero_tmp_leftovers(
     assert store.stat("md/GAT1/chunk_0001.xtc") == ref
 
     # Verify zero leftover .tmp.* files in store
-    tmp_leftovers = [p for p in store.root_dir.rglob(".tmp.*")]
+    tmp_leftovers = list(store.root_dir.rglob(".tmp.*"))
     assert tmp_leftovers == []
 
     # Stage-in to simulated $SLURM_TMPDIR/in/ with SHA-256 verification
@@ -102,7 +106,35 @@ def test_nfs_put_get_multi_chunk_roundtrip_and_zero_tmp_leftovers(
 
 
 # ---------------------------------------------------------------------------
-# 3. Idempotent deduplication vs conflict rejection vs explicit overwrite
+# 3. Crash-safety: temp file cleanup on mid-write / mid-copy I/O failure
+# ---------------------------------------------------------------------------
+
+
+def test_nfs_cleans_up_tmp_file_on_write_and_copy_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = NfsArtifactStore(tmp_path / "store")
+    src = tmp_path / "src.sdf"
+    src.write_bytes(b"VALID_SDF_BYTES")
+
+    def _fail_fsync(_fd: int) -> None:
+        raise OSError("simulated disk full during fsync")
+
+    monkeypatch.setattr(os, "fsync", _fail_fsync)
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        store.put_bytes("docking/GAT1/fail_bytes.sdf", b"PAYLOAD")
+    assert not store.exists("docking/GAT1/fail_bytes.sdf")
+    assert list(store.root_dir.rglob(".tmp.*")) == []
+
+    with pytest.raises(OSError, match="simulated disk full"):
+        store.put_file("docking/GAT1/fail_file.sdf", src)
+    assert not store.exists("docking/GAT1/fail_file.sdf")
+    assert list(store.root_dir.rglob(".tmp.*")) == []
+
+
+# ---------------------------------------------------------------------------
+# 4. Idempotent deduplication vs conflict rejection vs explicit overwrite
 # ---------------------------------------------------------------------------
 
 
@@ -113,16 +145,13 @@ def test_nfs_idempotent_dedup_conflict_rejection_and_overwrite(tmp_path: Path) -
     payload_v2 = b"MOL_V2_DIFFERENT_COORDS"
 
     ref1 = store.put_bytes(key, payload_v1)
-    # Putting identical bytes again without overwrite=True is idempotent
     ref1_repeat = store.put_bytes(key, payload_v1)
     assert ref1_repeat == ref1
 
-    # Putting identical file again without overwrite=True is also idempotent
     src_same = tmp_path / "same.sdf"
     src_same.write_bytes(payload_v1)
     assert store.put_file(key, src_same) == ref1
 
-    # Putting different content without overwrite=True MUST fail-fast
     with pytest.raises(StorageError, match="already exists with different content"):
         store.put_bytes(key, payload_v2)
 
@@ -131,14 +160,13 @@ def test_nfs_idempotent_dedup_conflict_rejection_and_overwrite(tmp_path: Path) -
     with pytest.raises(StorageError, match="already exists with different content"):
         store.put_file(key, src_diff)
 
-    # Explicit overwrite=True atomically replaces content
     ref2 = store.put_file(key, src_diff, overwrite=True)
     assert ref2.sha256 == hashlib.sha256(payload_v2).hexdigest()
     assert store.read_bytes(key) == payload_v2
 
 
 # ---------------------------------------------------------------------------
-# 4. Integrity verification (detects silent bitrot / corruption on NFS)
+# 5. Integrity verification (detects silent bitrot / corruption on NFS)
 # ---------------------------------------------------------------------------
 
 
@@ -147,14 +175,12 @@ def test_nfs_detects_bitrot_and_leaves_no_corrupted_dest(tmp_path: Path) -> None
     key = "docking/GAT1/pose.sdf"
     ref = store.put_bytes(key, b"ORIGINAL_VALID_SDF")
 
-    # Simulate silent NFS corruption directly on disk
     stored_path = store.root_dir / key
     stored_path.write_bytes(b"CORRUPTED_BITROT_SDF")
 
     dest = tmp_path / "slurm_tmpdir" / "pose.sdf"
     with pytest.raises(ArtifactIntegrityError, match="SHA-256 mismatch"):
         store.get_file(key, dest, expected_sha256=ref.sha256)
-    # Destination must NOT be created on integrity failure
     assert not dest.exists()
     assert list(dest.parent.glob(".tmp.*")) == []
 
@@ -163,7 +189,7 @@ def test_nfs_detects_bitrot_and_leaves_no_corrupted_dest(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# 5. Listing, prefix filtering, temp exclusion, delete idempotency & fail-fast
+# 6. Listing, prefix filtering, temp exclusion, delete idempotency & fail-fast
 # ---------------------------------------------------------------------------
 
 
@@ -174,7 +200,6 @@ def test_nfs_list_keys_prefix_filtering_and_delete(tmp_path: Path) -> None:
     store.put_bytes("docking/GAT10/c.sdf", b"C")
     store.put_bytes("md/GAT1/traj.xtc", b"T")
 
-    # Plant an orphaned temp file to verify list_keys ignores .tmp.*
     orphan_tmp = store.root_dir / "docking" / "GAT1" / ".tmp.orphan.123"
     orphan_tmp.write_bytes(b"PARTIAL")
 
@@ -184,7 +209,6 @@ def test_nfs_list_keys_prefix_filtering_and_delete(tmp_path: Path) -> None:
         "docking/GAT10/c.sdf",
         "md/GAT1/traj.xtc",
     ]
-    # Prefix 'docking/GAT1' must NOT accidentally match 'docking/GAT10/c.sdf'
     assert store.list_keys(prefix="docking/GAT1") == [
         "docking/GAT1/a.sdf",
         "docking/GAT1/b.sdf",
