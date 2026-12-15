@@ -1,0 +1,214 @@
+"""Native Slurm submission engine (--requeue, --dependency=afterok, MPS shards, Branch-Isolated)."""
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+import re
+from typing import Final
+
+from sbdd.domain.errors import OrchestrationError
+from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, TaskSpec
+from sbdd.orchestration.runner import ProcessRunner
+
+SLURM_JOB_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]+$")
+DEFAULT_SBATCH_TIMEOUT_S: Final[int] = 60
+MINUTES_PER_HOUR: Final[int] = 60
+HOURS_PER_DAY: Final[int] = 24
+
+
+def format_slurm_walltime(minutes: int) -> str:
+    """Formats walltime minutes into Slurm `D-HH:MM:00` or `HH:MM:00` format."""
+    if minutes < 1:
+        raise OrchestrationError(f"Walltime minutes must be >= 1, got {minutes}")
+    total_hours, rem_minutes = divmod(minutes, MINUTES_PER_HOUR)
+    days, hours = divmod(total_hours, HOURS_PER_DAY)
+    if days > 0:
+        return f"{days}-{hours:02d}:{rem_minutes:02d}:00"
+    return f"{hours:02d}:{rem_minutes:02d}:00"
+
+
+def build_sbatch_argv(
+    spec: TaskSpec,
+    *,
+    worker_argv: Sequence[str],
+    log_dir: Path,
+    afterok_job_ids: Sequence[str] = (),
+    sbatch_bin: str = "sbatch",
+) -> tuple[str, ...]:
+    """Builds a shell-free `sbatch --parsable ... --wrap=...` argv from TaskSpec & ResourceSpec."""
+    if not worker_argv:
+        raise OrchestrationError("worker_argv must be non-empty for Slurm submission")
+
+    res: ResourceSpec = spec.command.resources
+    resolved_logs = log_dir.expanduser().resolve()
+    args: list[str] = [
+        sbatch_bin,
+        "--parsable",
+        f"--job-name=sbdd_{spec.stage}_{spec.task_id}",
+        f"--partition={res.partition}",
+        f"--cpus-per-task={res.cpus}",
+        f"--mem={res.mem_gb}G",
+        f"--time={format_slurm_walltime(res.walltime_minutes)}",
+        f"--output={resolved_logs / f'{spec.task_id}_%j.out'}",
+        f"--error={resolved_logs / f'{spec.task_id}_%j.err'}",
+    ]
+    if res.requeue:
+        args.append("--requeue")
+    if res.gpus > 0:
+        args.append(f"--gres=gpu:{res.gpus}")
+    elif res.gpu_shards > 0:
+        args.append(f"--gres=shard:{res.gpu_shards}")
+
+    if afterok_job_ids:
+        for dep_id in afterok_job_ids:
+            if not SLURM_JOB_ID_RE.match(dep_id):
+                raise OrchestrationError(f"Invalid Slurm dependency job ID: {dep_id!r}")
+        args.append(f"--dependency=afterok:{':'.join(afterok_job_ids)}")
+
+    args.append("--")
+    args.extend(worker_argv)
+    return tuple(args)
+
+
+@dataclass(frozen=True, slots=True)
+class SlurmJobSubmission:
+    """Immutable record of a submitted Slurm job and its expected receipt artifact key."""
+
+    task_id: str
+    slurm_job_id: str
+    receipt_key: str
+    dependency_job_ids: tuple[str, ...] = ()
+
+
+class SlurmEngine:
+    """
+    Pure-Python Slurm orchestrator replacing Nextflow.
+    Supports single jobs, fan-out batches (Branch-Isolated Failure), and native
+    `--dependency=afterok` chains (unbounded dynamic MD chunks without live SSH).
+    """
+
+    def __init__(
+        self,
+        *,
+        process_runner: ProcessRunner | None = None,
+        sbatch_bin: str = "sbatch",
+        squeue_bin: str = "squeue",
+        scancel_bin: str = "scancel",
+    ) -> None:
+        self._runner = process_runner if process_runner is not None else ProcessRunner()
+        self._sbatch_bin = sbatch_bin
+        self._squeue_bin = squeue_bin
+        self._scancel_bin = scancel_bin
+
+    def submit_task(
+        self,
+        spec: TaskSpec,
+        *,
+        worker_argv: Sequence[str],
+        log_dir: Path,
+        afterok_job_ids: Sequence[str] = (),
+    ) -> SlurmJobSubmission:
+        """Submits a single TaskSpec via `sbatch --parsable` and returns its SlurmJobSubmission."""
+        resolved_logs = log_dir.expanduser().resolve()
+        resolved_logs.mkdir(parents=True, exist_ok=True)
+        argv = build_sbatch_argv(
+            spec,
+            worker_argv=worker_argv,
+            log_dir=resolved_logs,
+            afterok_job_ids=afterok_job_ids,
+            sbatch_bin=self._sbatch_bin,
+        )
+        proc = self._runner.run(
+            CommandSpec(argv=argv, timeout_seconds=DEFAULT_SBATCH_TIMEOUT_S),
+            cwd=resolved_logs,
+        )
+        raw_out = proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else ""
+        # Slurm `--parsable` may emit `<job_id>;<cluster_name>`
+        job_id = raw_out.split(";")[0].strip()
+        if not SLURM_JOB_ID_RE.match(job_id):
+            raise OrchestrationError(
+                f"Unexpected non-numeric Slurm job ID from sbatch: {proc.stdout!r}"
+            )
+        receipt_key = f"{spec.output_prefix}/{spec.task_id}_result.json"
+        return SlurmJobSubmission(
+            task_id=spec.task_id,
+            slurm_job_id=job_id,
+            receipt_key=receipt_key,
+            dependency_job_ids=tuple(afterok_job_ids),
+        )
+
+    def submit_batch(
+        self,
+        specs: Sequence[TaskSpec],
+        *,
+        worker_argv_factory: Callable[[TaskSpec], Sequence[str]],
+        log_dir: Path,
+    ) -> list[SlurmJobSubmission]:
+        """Submits an independent fan-out batch (each branch isolated from sibling failures)."""
+        return [
+            self.submit_task(
+                spec,
+                worker_argv=worker_argv_factory(spec),
+                log_dir=log_dir,
+            )
+            for spec in specs
+        ]
+
+    def submit_chain(
+        self,
+        specs: Sequence[TaskSpec],
+        *,
+        worker_argv_factory: Callable[[TaskSpec], Sequence[str]],
+        log_dir: Path,
+        initial_afterok_job_ids: Sequence[str] = (),
+    ) -> list[SlurmJobSubmission]:
+        """Submits a sequential `--dependency=afterok` chain (e.g. dynamic MD chunks 1..N)."""
+        submissions: list[SlurmJobSubmission] = []
+        deps: tuple[str, ...] = tuple(initial_afterok_job_ids)
+        for spec in specs:
+            sub = self.submit_task(
+                spec,
+                worker_argv=worker_argv_factory(spec),
+                log_dir=log_dir,
+                afterok_job_ids=deps,
+            )
+            submissions.append(sub)
+            deps = (sub.slurm_job_id,)
+        return submissions
+
+    def query_active_job_ids(self, job_ids: Sequence[str], *, cwd: Path) -> set[str]:
+        """Returns the subset of `job_ids` currently active (PENDING/RUNNING) in `squeue`."""
+        if not job_ids:
+            return set()
+        for jid in job_ids:
+            if not SLURM_JOB_ID_RE.match(jid):
+                raise OrchestrationError(f"Invalid Slurm job ID for squeue query: {jid!r}")
+        argv = (
+            self._squeue_bin,
+            "--noheader",
+            "--format=%i",
+            f"--jobs={','.join(job_ids)}",
+        )
+        proc = self._runner.run(
+            CommandSpec(argv=argv, timeout_seconds=DEFAULT_SBATCH_TIMEOUT_S),
+            cwd=cwd,
+        )
+        active: set[str] = set()
+        for line in proc.stdout.splitlines():
+            token = line.strip()
+            if token and SLURM_JOB_ID_RE.match(token):
+                active.add(token)
+        return active
+
+    def cancel_jobs(self, job_ids: Sequence[str], *, cwd: Path) -> None:
+        """Cancels the specified Slurm job IDs via `scancel`."""
+        if not job_ids:
+            return
+        for jid in job_ids:
+            if not SLURM_JOB_ID_RE.match(jid):
+                raise OrchestrationError(f"Invalid Slurm job ID for scancel: {jid!r}")
+        argv = (self._scancel_bin, *job_ids)
+        self._runner.run(
+            CommandSpec(argv=argv, timeout_seconds=DEFAULT_SBATCH_TIMEOUT_S),
+            cwd=cwd,
+        )
