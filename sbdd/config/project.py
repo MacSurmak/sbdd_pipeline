@@ -11,6 +11,7 @@ MAX_PH: Final[float] = 14.0
 MAX_PH_TOL: Final[float] = 7.0
 MAX_IONIC_STRENGTH: Final[float] = 5.0
 MAX_TIMESTEP_FS: Final[float] = 5.0
+MAX_NON_HMR_TIMESTEP_FS: Final[float] = 2.0
 
 
 def _validate_identifier(value: str, field_label: str) -> str:
@@ -59,7 +60,7 @@ class DockingConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    engine: Literal["unidock", "glide", "gnina"] = "unidock"
+    engine: Literal["unidock"] = "unidock"
     exhaustiveness: int = Field(default=128, ge=1)
     num_modes: int = Field(default=9, ge=1)
     autobox_add_angstrom: float = Field(default=4.0, ge=0.0)
@@ -78,7 +79,7 @@ class DockingOverride(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    engine: Literal["unidock", "glide", "gnina"] | None = None
+    engine: Literal["unidock"] | None = None
     exhaustiveness: int | None = Field(default=None, ge=1)
     num_modes: int | None = Field(default=None, ge=1)
     autobox_add_angstrom: float | None = Field(default=None, ge=0.0)
@@ -117,6 +118,11 @@ class MdConfig(BaseModel):
         if self.chunk_ns > self.production_ns:
             raise ValueError(
                 f"md.chunk_ns ({self.chunk_ns}) cannot exceed md.production_ns ({self.production_ns})"
+            )
+        if self.timestep_fs > MAX_NON_HMR_TIMESTEP_FS and not self.hmr:
+            raise ValueError(
+                f"md.timestep_fs ({self.timestep_fs} fs) > 2.0 fs requires md.hmr=True "
+                "to prevent LINCS/SHAKE numerical instability"
             )
         if self.membrane and (
             self.membrane_lipid is None or not self.membrane_lipid.strip()

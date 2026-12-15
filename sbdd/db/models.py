@@ -385,6 +385,7 @@ class DockingPose(Base):
         UniqueConstraint(
             "receptor_frame_id",
             "substance_id",
+            "substance_state_id",
             "engine",
             "param_hash",
             "mode_index",

@@ -1,4 +1,4 @@
-"""Cache delta planners and Single-Writer SQLite receipt reconciler for SBDD v2."""
+"""Cache delta planners (with physical ArtifactStore verification) and Single-Writer reconciler."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from sbdd.db.models import TrajectoryChunk
 from sbdd.db.repositories import (
     get_next_chunk_index,
-    query_cached_docking_substance_ids,
+    query_cached_docking_entries,
     register_artifact,
 )
 from sbdd.domain.errors import OrchestrationError
@@ -20,7 +20,7 @@ from sbdd.storage.protocol import ArtifactRef, ArtifactStore
 
 @dataclass(frozen=True, slots=True)
 class DockingDeltaPlan:
-    """Exact 3NF cache delta separating cached vs missing substances for a docking stage."""
+    """Exact 3NF + physical-store cache delta separating verified cached vs missing substances."""
 
     receptor_frame_id: int
     engine: str
@@ -31,22 +31,32 @@ class DockingDeltaPlan:
 
 def compute_docking_delta(
     session: Session,
+    store: ArtifactStore,
     *,
     receptor_frame_id: int,
     engine: str,
     param_hash: str,
     requested_substance_ids: Sequence[int],
 ) -> DockingDeltaPlan:
-    """Computes exact docking cache hits vs missing substances strictly by (frame, engine, param_hash)."""
-    cached_set = query_cached_docking_substance_ids(
+    """
+    Computes exact docking cache hits vs missing substances strictly by
+    `(receptor_frame_id, engine, param_hash)` AND verifies that the backing artifact
+    physically exists in `ArtifactStore` (deleted/missing files trigger a cache miss).
+    """
+    entries = query_cached_docking_entries(
         session,
         receptor_frame_id=receptor_frame_id,
         engine=engine,
         param_hash=param_hash,
     )
+    verified_cached: set[int] = {
+        sub_id
+        for (sub_id, _state_id, art_key) in entries
+        if store.exists(art_key)
+    }
     unique_req = sorted(set(requested_substance_ids))
-    cached = tuple(sid for sid in unique_req if sid in cached_set)
-    missing = tuple(sid for sid in unique_req if sid not in cached_set)
+    cached = tuple(sid for sid in unique_req if sid in verified_cached)
+    missing = tuple(sid for sid in unique_req if sid not in verified_cached)
     return DockingDeltaPlan(
         receptor_frame_id=receptor_frame_id,
         engine=engine,
