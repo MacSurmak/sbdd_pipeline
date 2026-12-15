@@ -41,6 +41,17 @@ class PrepConfig(BaseModel):
     ph_tolerance: float = Field(default=0.5, ge=0.0, le=MAX_PH_TOL)
     keep_waters_within_angstrom: float = Field(default=5.0, ge=0.0)
     cap_termini: bool = True
+    minimize_rmsd: float = Field(default=0.3, ge=0.0, le=5.0)
+    epik_max_states: int = Field(default=16, ge=1, le=64)
+    max_state_combinations: int = Field(default=16, ge=1, le=256)
+    min_state_population_pct: float = Field(default=5.0, ge=0.0, le=100.0)
+    ligprep_batch_size: int = Field(default=256, ge=1, le=4096)
+    ligprep_max_states: int = Field(default=8, ge=1, le=64)
+    ligprep_ff_version: int = Field(default=16, ge=14, le=16)
+    prime_job_type: Literal["REAL_MIN", "ENERGY", "MIN"] = "REAL_MIN"
+    membrane_type: str = Field(default="plasma_mammal", min_length=1)
+    membrane_topo: Literal["in", "out"] = "in"
+    membrane_chains: str = Field(default="A", min_length=1)
 
 
 class PrepOverride(BaseModel):
@@ -53,6 +64,17 @@ class PrepOverride(BaseModel):
     ph_tolerance: float | None = Field(default=None, ge=0.0, le=MAX_PH_TOL)
     keep_waters_within_angstrom: float | None = Field(default=None, ge=0.0)
     cap_termini: bool | None = None
+    minimize_rmsd: float | None = Field(default=None, ge=0.0, le=5.0)
+    epik_max_states: int | None = Field(default=None, ge=1, le=64)
+    max_state_combinations: int | None = Field(default=None, ge=1, le=256)
+    min_state_population_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    ligprep_batch_size: int | None = Field(default=None, ge=1, le=4096)
+    ligprep_max_states: int | None = Field(default=None, ge=1, le=64)
+    ligprep_ff_version: int | None = Field(default=None, ge=14, le=16)
+    prime_job_type: Literal["REAL_MIN", "ENERGY", "MIN"] | None = None
+    membrane_type: str | None = Field(default=None, min_length=1)
+    membrane_topo: Literal["in", "out"] | None = None
+    membrane_chains: str | None = Field(default=None, min_length=1)
 
 
 class DockingConfig(BaseModel):

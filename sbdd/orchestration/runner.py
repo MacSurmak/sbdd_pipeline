@@ -216,7 +216,8 @@ class NodeRunner:
                 raise OrchestrationError(
                     f"Collected output '{logical_name}' missing on disk: {resolved_out}"
                 )
-            target_key = f"{spec.output_prefix}/{resolved_out.name}"
+            rel_posix = resolved_out.relative_to(resolved_work).as_posix()
+            target_key = f"{spec.output_prefix}/{rel_posix}"
             ref = self._store.put_file(target_key, resolved_out, overwrite=True)
             published.append(
                 TaskOutputArtifact(

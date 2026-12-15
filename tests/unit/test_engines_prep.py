@@ -99,7 +99,7 @@ def test_register_prep_adapters_and_prepwizard_command_and_outputs(tmp_path: Pat
     expected_pose_files = 2
     assert metrics["extracted_pose_files"] == expected_pose_files
     assert "receptor_mae" in outputs and "receptor_pdb" in outputs
-    assert "pose_001_sdf" in outputs and "pose_002_sdf" in outputs
+    assert "pose_ATP_A_501_sdf" in outputs and "pose_ATP_B_502_sdf" in outputs
 
     # Deleting a manifest-referenced pose fails fast
     (tmp_path / "pose_ATP_B_502.sdf").unlink()

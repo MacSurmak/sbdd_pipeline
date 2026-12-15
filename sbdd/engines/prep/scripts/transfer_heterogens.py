@@ -14,8 +14,8 @@ ARCHITECTURAL ROLE:
 import argparse
 import json
 from pathlib import Path
-from core.chem.formats.sdf import read_first_sdf_mol, write_v2000_sdf
-from core.chem.isomorphism import transfer_coordinates_to_template
+from sbdd.domain.chem.isomorphism import transfer_coordinates_to_template
+from sbdd.domain.chem.sdf import read_first_sdf_mol, write_v2000_sdf
 
 
 def main() -> None:

@@ -17,7 +17,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from core.runtime.executor import resolve_container_binary
+from typing import Final
+from sbdd.orchestration.runner import resolve_binary
+
+
+_MIN_DATAPAR_FIELDS: Final[int] = 6
 
 
 def parse_immers_datapar(datapar_path: Path, out_json: Path, out_txt: Path) -> None:
@@ -29,7 +33,7 @@ def parse_immers_datapar(datapar_path: Path, out_json: Path, out_txt: Path) -> N
 
     with open(datapar_path, "r", encoding="utf-8") as f:
         parts = [p.strip() for p in f.readline().split(";")]
-        if len(parts) < 6:
+        if len(parts) < _MIN_DATAPAR_FIELDS:
             raise ValueError(
                 f"FATAL: Malformed datapar1 record in {datapar_path}: '{parts}'"
             )
@@ -52,6 +56,7 @@ def main() -> None:
     parser.add_argument("--membrane_topo", required=True)
     parser.add_argument("--membrane_chains", required=True)
     parser.add_argument("--out_id", required=True)
+    parser.add_argument("--immers_bin", default="/opt/containers/bin/immers")
     args = parser.parse_args()
 
     res_lib = Path("/usr/local/share/immers/res.lib")
@@ -65,7 +70,7 @@ def main() -> None:
     )
     Path("immers.inp").write_text(inp_text, encoding="utf-8")
 
-    immers_bin = resolve_container_binary("immers", "/opt/containers/bin/immers")
+    immers_bin = str(resolve_binary(args.immers_bin))
     res = subprocess.run(
         [immers_bin],
         input=inp_text,

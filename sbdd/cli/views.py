@@ -1,12 +1,14 @@
-"""Rich terminal views for v2 3NF project tree and status."""
+"""Rich terminal views for v2 3NF project tree, status, and prep summary tables."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from rich.console import Console
 from rich.table import Table
 from rich.tree import Tree
 
 from sbdd.db import ProjectTreeSnapshot
+from sbdd.orchestration.prep_service import PrepSummaryRow
 
 
 def render_project_tree(
@@ -22,7 +24,11 @@ def render_project_tree(
     if not snapshot.targets:
         t_branch.add("[dim](none)[/dim]")
     for t in snapshot.targets:
-        seq_badge = "[green]FASTA[/green]" if t.has_reference_sequence else "[yellow]pending FASTA[/yellow]"
+        seq_badge = (
+            "[green]FASTA[/green]"
+            if t.has_reference_sequence
+            else "[yellow]pending FASTA[/yellow]"
+        )
         t_node = t_branch.add(f"[bold green]{t.name}[/bold green] ({seq_badge})")
         if not t.frames:
             t_node.add("[dim](no frames)[/dim]")
@@ -57,7 +63,9 @@ def render_project_tree(
     if not snapshot.docking_runs:
         r_branch.add("[dim](none)[/dim]")
     for r in snapshot.docking_runs:
-        r_branch.add(f"#{r.run_id} [magenta]{r.name}[/magenta] ({r.mode}, {r.pose_count} poses)")
+        r_branch.add(
+            f"#{r.run_id} [magenta]{r.name}[/magenta] ({r.mode}, {r.pose_count} poses)"
+        )
 
     console.print(root)
 
@@ -83,4 +91,37 @@ def render_project_status(
     tbl.add_row("SubstanceStates", str(snapshot.total_substance_states))
     tbl.add_row("DockingRuns", str(len(snapshot.docking_runs)))
     tbl.add_row("Artifacts (Store Registry)", str(snapshot.total_artifacts))
+    console.print(tbl)
+
+
+def render_prep_summary_table(
+    rows: Sequence[PrepSummaryRow],
+    *,
+    console: Console,
+) -> None:
+    """Renders the prepared receptor branch summary table (Epik penalties + Prime MM-GBSA)."""
+    if not rows:
+        return
+    tbl = Table(title="SBDD v2 Preparation Summary")
+    tbl.add_column("Target", style="bold green")
+    tbl.add_column("System", style="cyan")
+    tbl.add_column("Ligand")
+    tbl.add_column("Cofactors")
+    tbl.add_column("Epik Pen", justify="right")
+    tbl.add_column("Pop %", justify="right")
+    tbl.add_column("Prime dG", justify="right")
+    tbl.add_column("Strain", justify="right")
+    tbl.add_column("Total dG", justify="right", style="bold")
+    for r in rows:
+        tbl.add_row(
+            r.target,
+            r.system,
+            r.ligand_desc,
+            r.cofactors_desc,
+            f"{r.epik_penalty:.2f}" if r.epik_penalty is not None else "-",
+            f"{r.epik_pop_pct:.1f}%" if r.epik_pop_pct is not None else "-",
+            f"{r.prime_dg:.2f}" if r.prime_dg is not None else "-",
+            f"{r.prime_strain:.2f}" if r.prime_strain is not None else "-",
+            f"{r.prime_total_dg:.2f}" if r.prime_total_dg is not None else "-",
+        )
     console.print(tbl)
