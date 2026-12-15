@@ -1,0 +1,9 @@
+{
+  "use_git": true,
+  "remote_url": "",
+  "validation": {
+    "target_python": "py314",
+    "disabled_rules": [],
+    "test_paths": ["tests/"]
+  }
+}

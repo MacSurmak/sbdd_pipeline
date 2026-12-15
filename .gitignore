@@ -36,6 +36,6 @@ punch
 /tmp/pytest-*
 /tmp/sbdd_stub_tests_*
 
-
-# AI DevTool workdir
-.ai/
+# AI DevTool workdir (keep declarative config tracked)
+.ai/*
+!.ai/config.json
