@@ -31,3 +31,24 @@ class ArtifactIntegrityError(StorageError):
 
 class DatabaseError(SbddError):
     """Raised when relational integrity, scratch guards, or DB operations fail."""
+
+
+class OrchestrationError(SbddError):
+    """Raised when task planning, engine registration, or workflow orchestration fails."""
+
+
+class SubprocessExecutionError(OrchestrationError):
+    """Raised when an external compute binary or container fails or times out."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        argv: tuple[str, ...],
+        returncode: int,
+        stderr_tail: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.argv = argv
+        self.returncode = returncode
+        self.stderr_tail = stderr_tail
