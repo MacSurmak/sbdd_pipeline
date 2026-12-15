@@ -14,7 +14,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 from schrodinger import structure
 from schrodinger.structutils import build
 
@@ -90,20 +89,16 @@ def collect_scratch_logs() -> str:
 def get_tool(tool_name: str) -> list[str]:
     """Resolves a Schrödinger executable from `$SCHRODINGER` or `$SCHRODINGER/utilities`."""
     if "SCHRODINGER" not in os.environ:
-        print(
+        raise RuntimeError(
             "FATAL: Environment variable $SCHRODINGER is not defined! "
-            "Process must be executed within the isolated Schrödinger Apptainer runtime.",
-            file=sys.stderr,
+            "Process must be executed within the isolated Schrödinger Apptainer runtime."
         )
-        sys.exit(1)
 
     schrod_dir = Path(os.environ["SCHRODINGER"]).resolve()
     if not schrod_dir.exists():
-        print(
-            f"FATAL: Directory $SCHRODINGER={schrod_dir} does not exist on this node.",
-            file=sys.stderr,
+        raise FileNotFoundError(
+            f"FATAL: Directory $SCHRODINGER={schrod_dir} does not exist on this node."
         )
-        sys.exit(1)
 
     bin_path = schrod_dir / tool_name
     if bin_path.exists() and os.access(bin_path, os.X_OK):
@@ -113,12 +108,10 @@ def get_tool(tool_name: str) -> list[str]:
     if util_path.exists() and os.access(util_path, os.X_OK):
         return [str(util_path)]
 
-    print(
+    raise FileNotFoundError(
         f"FATAL: Schrödinger binary '{tool_name}' was not found at:\n"
-        f"  - {bin_path}\n  - {util_path}",
-        file=sys.stderr,
+        f"  - {bin_path}\n  - {util_path}"
     )
-    sys.exit(1)
 
 
 def distill_schrodinger_errors(job_name: str, raw_stderr: str) -> str:
@@ -165,12 +158,10 @@ def run_schrodinger_cmd(
     )
     if res.returncode != 0:
         distilled = distill_schrodinger_errors(job_name, res.stderr)
-        print(
+        raise RuntimeError(
             f"FATAL: Schrödinger process failed! Exit Code {res.returncode}\n"
             f"Root Cause: {distilled}\n"
             f"--- RAW STDOUT ---\n{res.stdout}\n"
-            f"--- RAW STDERR ---\n{res.stderr}",
-            file=sys.stderr,
+            f"--- RAW STDERR ---\n{res.stderr}"
         )
-        sys.exit(res.returncode)
     return res

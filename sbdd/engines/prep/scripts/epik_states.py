@@ -23,14 +23,14 @@ from rdkit.Chem import rdDistGeom
 from schrodinger import structure
 
 SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
-PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent
+PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.chem.constants import BOLTZMANN_KCAL_MOL_K
-from core.chem.formats.sdf import write_v2000_sdf
-from core.chem.identity import get_microstate_identity
-from workers.schrodinger.common import (
+from sbdd.domain.chem.constants import BOLTZMANN_KCAL_MOL_K
+from sbdd.domain.chem.sdf import write_v2000_sdf
+from sbdd.domain.chem.identity import get_microstate_identity
+from sbdd.engines.prep.scripts.common import (
     get_tool,
     reorder_structure_for_update_groups,
     resolve_schrodinger_jobdb_env,
@@ -63,6 +63,9 @@ def _build_deterministic_3d_mae(smiles: str, res_name: str, out_mae: Path) -> No
     st.write(str(out_mae))
 
 
+_MIN_STATE_PENALTY_KCAL: Final[float] = -1e-4
+
+
 def _extract_state_penalty(st: structure.Structure, res_name: str) -> float:
     """Extracts and validates finite `r_epik_State_Penalty` from an Epik output CT."""
     if (
@@ -73,7 +76,7 @@ def _extract_state_penalty(st: structure.Structure, res_name: str) -> float:
             f"FATAL: Missing 'r_epik_State_Penalty' property in Epik output for '{res_name}'!"
         )
     pen_val = float(st.property["r_epik_State_Penalty"])
-    if not math.isfinite(pen_val) or pen_val < -1e-4:
+    if not math.isfinite(pen_val) or pen_val < _MIN_STATE_PENALTY_KCAL:
         raise ValueError(
             f"FATAL: Unphysical 'r_epik_State_Penalty' ({pen_val}) in Epik output for '{res_name}'!"
         )
