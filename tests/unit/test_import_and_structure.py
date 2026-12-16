@@ -198,7 +198,9 @@ def test_import_receptor_persists_chain_resnum_poses_and_fails_on_duplicate_liga
     tmp_path: Path,
 ) -> None:
     proj = tmp_path / "proj"
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "store")
+    proj.mkdir(exist_ok=True)
     init_project(proj, project_id="GAT1_Holo")
 
     pdb = tmp_path / "gat1_holo.pdb"
@@ -275,7 +277,9 @@ def test_import_ligands_salt_dedup_invalid_smiles_and_enantiomer_title_collision
     tmp_path: Path,
 ) -> None:
     proj = tmp_path / "proj"
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "store")
+    proj.mkdir(exist_ok=True)
     init_project(proj, project_id="LigTest")
 
     smi_path = tmp_path / "salts.smi"
@@ -318,6 +322,7 @@ def test_import_ligands_salt_dedup_invalid_smiles_and_enantiomer_title_collision
 def test_cli_init_add_broken_receptor_fasta_tree_and_status(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pipeline_yaml = _write_pipeline_yaml(tmp_path)
     proj = tmp_path / "cli_proj"
@@ -333,15 +338,15 @@ def test_cli_init_add_broken_receptor_fasta_tree_and_status(
     fasta_file = tmp_path / "targets.fasta"
     fasta_file.write_text(">GAT1\nACDEFGHIK\n>UNKNOWN\nMMMM\n", encoding="utf-8")
 
+    proj.mkdir(exist_ok=True)
     assert dispatch(["init", str(proj), "--name", "GAT1_V2"]) == 0
+    monkeypatch.chdir(proj)
     assert (
         dispatch(
             [
                 "add",
                 "receptor",
                 str(broken_pdb),
-                "--project",
-                str(proj),
                 "--target",
                 "GAT1",
                 "--frame",
@@ -366,13 +371,48 @@ def test_cli_init_add_broken_receptor_fasta_tree_and_status(
     assert fasta_res.updated_targets == ("GAT1",)
     assert fasta_res.skipped_headers == ("UNKNOWN",)
 
-    assert dispatch(["add", "fasta", str(fasta_file), "--project", str(proj)]) == 0
-    assert dispatch(["tree", "--project", str(proj)]) == 0
+    assert dispatch(["add", "fasta", str(fasta_file)]) == 0
+    assert dispatch(["tree"]) == 0
     tree_out = capsys.readouterr().out
     assert "GAT1" in tree_out
     assert "gat1_broken" in tree_out
     assert "broken" in tree_out
 
-    assert dispatch(["status", "--project", str(proj)]) == 0
+    assert dispatch(["status"]) == 0
     status_out = capsys.readouterr().out
     assert "ReceptorFrames" in status_out
+
+
+def test_init_project_fails_fast_on_missing_directory_or_file(tmp_path: Path) -> None:
+    missing_dir = tmp_path / "does_not_exist"
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        init_project(missing_dir, project_id="fail_fast")
+    assert not missing_dir.exists()
+
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        dispatch(["init", str(missing_dir)])
+    assert not missing_dir.exists()
+
+    not_a_dir = tmp_path / "plain_file.txt"
+    not_a_dir.write_text("x", encoding="utf-8")
+    with pytest.raises(NotADirectoryError, match="not a directory"):
+        init_project(not_a_dir)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["tree", "--project", "/tmp"],
+        ["status", "--project", "/tmp"],
+        ["prep", "--project", "/tmp"],
+        ["dock", "--project", "/tmp"],
+        ["redock", "--project", "/tmp"],
+        ["tables", "--project", "/tmp"],
+        ["reconcile", "--project", "/tmp"],
+        ["add", "fasta", "x.fasta", "--project", "/tmp"],
+    ],
+)
+def test_cli_rejects_removed_project_flag(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        dispatch(argv)
+    assert exc_info.value.code != 0

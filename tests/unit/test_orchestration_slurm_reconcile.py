@@ -259,6 +259,7 @@ def test_slurm_engine_pipes_real_shebang_script_and_enforces_max_concurrent(
 def test_physical_docking_delta_multi_protomer_and_dynamic_md_chunks(
     tmp_path: Path,
 ) -> None:
+    (tmp_path / "shared_store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "shared_store")
     p1_ref = store.put_bytes("docking/p1_state_plus1.sdf", b"PROTOMER_PLUS1")
     p2_ref = store.put_bytes("docking/p1_state_neutral.sdf", b"PROTOMER_NEUTRAL")
@@ -423,6 +424,7 @@ def test_physical_docking_delta_multi_protomer_and_dynamic_md_chunks(
 
 
 def test_worker_bridge_end_to_end_with_branch_isolated_reconcile(tmp_path: Path) -> None:
+    (tmp_path / "shared_store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "shared_store")
     scratch_root = tmp_path / "node_scratch"
     lig_ref = store.put_bytes("substances/ab/lig.sdf", b"LIG_3D")

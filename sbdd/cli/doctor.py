@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -39,22 +40,44 @@ def _check_storage(cfg: PipelineConfig) -> DoctorCheck:
     if cfg.storage.backend == "nfs":
         assert cfg.storage.nfs_root is not None
         root = cfg.storage.nfs_root
-        exists = root.is_dir()
-        detail = f"nfs://{root}" if exists else f"MISSING directory: {root}"
-        return DoctorCheck(name="artifact_store", passed=exists, detail=detail)
+        if not root.is_dir():
+            return DoctorCheck(
+                name="artifact_store",
+                passed=False,
+                detail=f"MISSING directory: {root}",
+            )
+        writable = os.access(root, os.R_OK | os.W_OK | os.X_OK)
+        if not writable:
+            return DoctorCheck(
+                name="artifact_store",
+                passed=False,
+                detail=f"NOT WRITABLE by uid={os.getuid()}: {root}",
+            )
+        return DoctorCheck(
+            name="artifact_store",
+            passed=True,
+            detail=f"nfs://{root} (rwx ok)",
+        )
     detail = f"s3://{cfg.storage.s3_bucket} ({cfg.storage.s3_endpoint})"
     return DoctorCheck(name="artifact_store", passed=True, detail=detail)
 
 
-def _check_binary_or_path(name: str, raw_target: str) -> DoctorCheck:
+def _check_binary_or_path(
+    name: str, raw_target: str, *, require_executable: bool = True
+) -> DoctorCheck:
     path = Path(raw_target)
     if path.is_absolute():
-        exists = path.exists()
-        return DoctorCheck(
-            name=name,
-            passed=exists,
-            detail=str(path) if exists else f"MISSING: {path}",
-        )
+        if not path.exists():
+            return DoctorCheck(name=name, passed=False, detail=f"MISSING: {path}")
+        if require_executable and not os.access(path, os.X_OK):
+            return DoctorCheck(
+                name=name, passed=False, detail=f"NOT EXECUTABLE: {path}"
+            )
+        if not require_executable and not os.access(path, os.R_OK):
+            return DoctorCheck(
+                name=name, passed=False, detail=f"NOT READABLE: {path}"
+            )
+        return DoctorCheck(name=name, passed=True, detail=str(path))
     resolved = shutil.which(raw_target)
     return DoctorCheck(
         name=name,
@@ -99,10 +122,17 @@ def collect_doctor_checks(config_path: Path | None = None) -> list[DoctorCheck]:
     checks.append(
         _check_binary_or_path(name="tool:unidock_bin", raw_target=cfg.tools.unidock_bin)
     )
+    checks.append(
+        _check_binary_or_path(
+            name="tool:schrodinger_bin", raw_target=cfg.tools.schrodinger_bin
+        )
+    )
     if cfg.tools.schrodinger_sif is not None:
         checks.append(
             _check_binary_or_path(
-                name="tool:schrodinger_sif", raw_target=str(cfg.tools.schrodinger_sif)
+                name="tool:schrodinger_sif",
+                raw_target=str(cfg.tools.schrodinger_sif),
+                require_executable=False,
             )
         )
     return checks

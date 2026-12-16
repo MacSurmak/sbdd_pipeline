@@ -118,6 +118,7 @@ def test_process_runner_success_nonzero_timeout_and_missing_binary(tmp_path: Pat
 
 
 def test_node_runner_three_phase_happy_path_and_scratch_cleanup(tmp_path: Path) -> None:
+    (tmp_path / "shared_store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "shared_store")
     scratch_root = tmp_path / "node_scratch"
     in_ref = store.put_bytes("substances/ab/lig.sdf", b"MOLECULE_3D_DATA")
@@ -173,6 +174,7 @@ def test_node_runner_three_phase_happy_path_and_scratch_cleanup(tmp_path: Path) 
 def test_node_runner_publishes_failure_receipt_re_raises_and_cleans_scratch(
     tmp_path: Path,
 ) -> None:
+    (tmp_path / "shared_store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "shared_store")
     scratch_root = tmp_path / "node_scratch"
 
@@ -214,6 +216,7 @@ def test_node_runner_publishes_failure_receipt_re_raises_and_cleans_scratch(
 
 
 def test_node_runner_blocks_bitrot_input_and_collector_path_escape(tmp_path: Path) -> None:
+    (tmp_path / "shared_store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "shared_store")
     scratch_root = tmp_path / "node_scratch"
     in_ref = store.put_bytes("receptors/GAT1/7SK2.pdb", b"ORIGINAL_PDB")

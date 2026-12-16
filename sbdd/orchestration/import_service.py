@@ -189,7 +189,15 @@ def init_project(
 ) -> ProjectInitResult:
     """Initializes a v2 project directory (`project.yaml` + 3NF SQLite `sbdd_state.db`)."""
     resolved_dir, cfg_path, db_path = _project_paths(project_dir)
-    resolved_dir.mkdir(parents=True, exist_ok=True)
+    if not resolved_dir.exists():
+        raise FileNotFoundError(
+            f"FATAL: Target project directory does not exist: {resolved_dir}. "
+            "Create it explicitly before running `sbdd init`."
+        )
+    if not resolved_dir.is_dir():
+        raise NotADirectoryError(
+            f"FATAL: Target project path is not a directory: {resolved_dir}."
+        )
     resolved_pid = _sanitize_identifier(
         project_id if project_id is not None else resolved_dir.name,
         fallback="sbdd_project",

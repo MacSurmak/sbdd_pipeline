@@ -128,16 +128,19 @@ def test_monitor_state_ingestion_nesting_interpolation_exit_and_eviction() -> No
     assert state.tasks == {}
 
 
-def test_doctor_passes_on_healthy_config_and_fails_on_missing_resources(
+def test_doctor_passes_on_healthy_config_and_fails_on_missing_or_readonly_resources(
     tmp_path: Path,
 ) -> None:
     store_dir = tmp_path / "sbdd_store"
     store_dir.mkdir()
     gmx = tmp_path / "gmx"
     unidock = tmp_path / "unidock"
+    schrodinger = tmp_path / "schrodinger"
     sif = tmp_path / "schrodinger.sif"
-    for tool_path in (gmx, unidock, sif):
+    for tool_path in (gmx, unidock, schrodinger):
         tool_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        tool_path.chmod(0o755)
+    sif.write_text("sif-placeholder\n", encoding="utf-8")
 
     cfg_path = tmp_path / "pipeline.yaml"
     cfg_path.write_text(
@@ -154,6 +157,7 @@ def test_doctor_passes_on_healthy_config_and_fails_on_missing_resources(
                 "  max_concurrent_jobs: 12",
                 "tools:",
                 f"  schrodinger_sif: {sif}",
+                f"  schrodinger_bin: {schrodinger}",
                 f"  gromacs_bin: {gmx}",
                 f"  unidock_bin: {unidock}",
                 "  conda_env: sbdd_cluster_env",
@@ -167,9 +171,29 @@ def test_doctor_passes_on_healthy_config_and_fails_on_missing_resources(
         patch("sbdd.cli.doctor.sys.version_info", (3, 14, 0, "final", 0)),
     ):
         checks = collect_doctor_checks(config_path=cfg_path)
-        assert all(item.passed for item in checks)
+        assert all(item.passed for item in checks), checks
         code = run_doctor(config_path=cfg_path, console=Console(record=True))
         assert code == 0
+
+    # Read-only artifact store and non-executable binary MUST fail doctor
+    store_dir.chmod(0o555)
+    unidock.chmod(0o644)
+    try:
+        with (
+            patch("sbdd.cli.doctor.shutil.which", return_value="/usr/bin/slurm_mock"),
+            patch("sbdd.cli.doctor.sys.version_info", (3, 14, 0, "final", 0)),
+        ):
+            ro_checks = {
+                item.name: item for item in collect_doctor_checks(config_path=cfg_path)
+            }
+            assert ro_checks["artifact_store"].passed is False
+            assert "NOT WRITABLE" in ro_checks["artifact_store"].detail
+            assert ro_checks["tool:unidock_bin"].passed is False
+            assert "NOT EXECUTABLE" in ro_checks["tool:unidock_bin"].detail
+            assert run_doctor(config_path=cfg_path, console=Console(record=True)) == 1
+    finally:
+        store_dir.chmod(0o755)
+        unidock.chmod(0o755)
 
     # Delete store_dir and unidock to verify fail-fast detection
     store_dir.rmdir()

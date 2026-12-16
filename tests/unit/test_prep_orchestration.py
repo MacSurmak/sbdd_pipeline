@@ -356,7 +356,9 @@ def test_run_prep_local_two_phase_branching_prime_and_ligprep(
     """Full end-to-end Phase 1 Epik + Phase 2 branched PrepWizard/real transfer_heterogens/Prime + LigPrep."""
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
     proj_dir = tmp_path / "proj"
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(root_dir=tmp_path / "store")
+    proj_dir.mkdir(exist_ok=True)
     init_project(proj_dir, project_id="prep_e2e")
 
     pdb_path = tmp_path / "rec.pdb"
@@ -462,7 +464,9 @@ def test_reconcile_fails_fast_on_protonation_drift(
     """Verifies FATAL PROTONATION DRIFT if PrepWizard mutates a heterogen microstate."""
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
     proj_dir = tmp_path / "proj_drift"
+    (tmp_path / "store_drift").mkdir(exist_ok=True)
     store = NfsArtifactStore(root_dir=tmp_path / "store_drift")
+    proj_dir.mkdir(exist_ok=True)
     init_project(proj_dir, project_id="drift_chk")
 
     pdb_path = tmp_path / "rec.pdb"
@@ -503,7 +507,9 @@ def test_run_prep_slurm_membrane_dag_has_ppm_orient_and_apply_membrane_dependenc
 ) -> None:
     """Verifies membrane target submits full 9-step Slurm DAG with exact --dependency=afterok."""
     proj_dir = tmp_path / "proj_mem"
+    (tmp_path / "store_mem").mkdir(exist_ok=True)
     store = NfsArtifactStore(root_dir=tmp_path / "store_mem")
+    proj_dir.mkdir(exist_ok=True)
     init_project(proj_dir, project_id="mem_dag")
 
     cfg_p = proj_dir / "project.yaml"
@@ -599,16 +605,21 @@ def test_run_prep_slurm_membrane_dag_has_ppm_orient_and_apply_membrane_dependenc
     assert "spl_gat1_f1" in rec_pending.pending_tasks
 
 
-def test_commit33_audit_fixes_source_type_and_bad_valence_sdf(tmp_path: Path) -> None:
+def test_commit33_audit_fixes_source_type_and_bad_valence_sdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verifies --source-type CLI flag and resilient SDF bad-valence counting."""
     proj_dir = tmp_path / "proj_fix"
     store_dir = tmp_path / "store_fix"
+    store_dir.mkdir(exist_ok=True)
     pipe_cfg = tmp_path / "pipeline.yaml"
     pipe_cfg.write_text(
         f"schema_version: 2\ncluster_name: test\nstorage:\n  backend: nfs\n  nfs_root: {store_dir}\nslurm:\n  partition: main\n",
         encoding="utf-8",
     )
+    proj_dir.mkdir(exist_ok=True)
     assert dispatch(["init", str(proj_dir)]) == 0
+    monkeypatch.chdir(proj_dir)
     pdb_p = tmp_path / "af3_model.pdb"
     pdb_p.write_text(
         "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C\n"
@@ -621,8 +632,6 @@ def test_commit33_audit_fixes_source_type_and_bad_valence_sdf(tmp_path: Path) ->
                 "add",
                 "receptor",
                 str(pdb_p),
-                "--project",
-                str(proj_dir),
                 "--target",
                 "RYR2",
                 "--source-type",

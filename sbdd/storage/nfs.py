@@ -17,7 +17,13 @@ from sbdd.storage.protocol import (
 
 def _atomic_copy_stream(src: Path, dst: Path) -> tuple[str, int]:
     """Copies `src` to `dst` via sibling temp file + fsync + os.replace, returning (sha256, size)."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    except PermissionError as exc:
+        raise StorageError(
+            f"Permission denied creating NFS ArtifactStore directory {dst.parent} "
+            f"(uid={os.getuid()}): {exc}"
+        ) from exc
     tmp_path = dst.with_name(f".tmp.{dst.name}.{os.getpid()}.{uuid.uuid4().hex}")
     digest = hashlib.sha256()
     total_bytes = 0
@@ -42,7 +48,13 @@ def _atomic_copy_stream(src: Path, dst: Path) -> tuple[str, int]:
 
 def _atomic_write_bytes(payload: bytes, dst: Path) -> tuple[str, int]:
     """Writes raw bytes to `dst` via sibling temp file + fsync + os.replace."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    except PermissionError as exc:
+        raise StorageError(
+            f"Permission denied creating NFS ArtifactStore directory {dst.parent} "
+            f"(uid={os.getuid()}): {exc}"
+        ) from exc
     tmp_path = dst.with_name(f".tmp.{dst.name}.{os.getpid()}.{uuid.uuid4().hex}")
     digest = hashlib.sha256(payload).hexdigest()
     try:
@@ -65,7 +77,17 @@ class NfsArtifactStore(ArtifactStore):
         if not root_dir.is_absolute():
             raise StorageError(f"NfsArtifactStore root_dir must be absolute: {root_dir}")
         self._root = root_dir.resolve()
-        self._root.mkdir(parents=True, exist_ok=True)
+        if not self._root.exists():
+            raise StorageError(
+                f"NFS ArtifactStore root does not exist: {self._root}. "
+                "Verify NFS mount and cluster provisioning."
+            )
+        if not self._root.is_dir():
+            raise StorageError(f"NFS ArtifactStore root is not a directory: {self._root}")
+        if not os.access(self._root, os.R_OK | os.W_OK | os.X_OK):
+            raise StorageError(
+                f"NFS ArtifactStore root is not writable by uid={os.getuid()}: {self._root}"
+            )
 
     @property
     def root_dir(self) -> Path:
