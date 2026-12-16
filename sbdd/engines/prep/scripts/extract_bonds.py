@@ -15,6 +15,7 @@ import sys
 from typing import Final
 
 _MIN_ARGV_LEN: Final[int] = 4
+_MISSING_RESIDUE_RC: Final[int] = 42
 from schrodinger import structure
 from schrodinger.structutils import assignbondorders
 
@@ -56,7 +57,7 @@ def main() -> None:
             )
         )
         print(f"RESIDUE_NOT_FOUND: {avail}", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(_MISSING_RESIDUE_RC)
 
     lig_st = st.extract(lig_atoms)
 
