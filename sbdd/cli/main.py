@@ -17,12 +17,12 @@ from sbdd.cli.project_cmds import (
 )
 from sbdd.config import ConfigRepository
 from sbdd.engines import register_docking_adapters, register_prep_adapters
-from sbdd.orchestration import EngineRegistry, run_worker_spec_file
+from sbdd.orchestration import EngineRegistry, run_worker_spec_file, run_worker_spec_key
 from sbdd.storage import NfsArtifactStore
 
 DEFAULT_WATCH_PORT: Final[int] = 8088
 _PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
-    {"init", "add", "tree", "status", "prep", "reconcile"}
+    {"init", "add", "tree", "status", "prep", "dock", "redock", "tables", "reconcile"}
 )
 
 
@@ -63,9 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execute a serialized TaskSpec JSON inside node-local $SLURM_TMPDIR",
     )
     p_worker.add_argument(
-        "spec_path",
-        type=Path,
-        help="Path to the TaskSpec JSON file",
+        "spec_ref",
+        type=str,
+        help="ArtifactStore spec URI (store://<key>) or local TaskSpec JSON path",
     )
     p_worker.add_argument(
         "--config",
@@ -102,11 +102,18 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
             immers_bin=pipeline_cfg.tools.immers_bin,
         )
         register_docking_adapters(registry, unidock_bin=pipeline_cfg.tools.unidock_bin)
-        result = run_worker_spec_file(
-            spec_path=args.spec_path,
-            store=store,
-            registry=registry,
-        )
+        if args.spec_ref.startswith("store://"):
+            result = run_worker_spec_key(
+                spec_key=args.spec_ref.removeprefix("store://"),
+                store=store,
+                registry=registry,
+            )
+        else:
+            result = run_worker_spec_file(
+                spec_path=Path(args.spec_ref),
+                store=store,
+                registry=registry,
+            )
         return 0 if result.status == "succeeded" else 1
     raise RuntimeError(f"Unhandled subcommand: {args.subcommand!r}")
 

@@ -67,3 +67,31 @@ def run_worker_spec_file(
         scratch_root=scratch_root,
         publish_receipt=publish_receipt,
     )
+
+
+def run_worker_spec_key(
+    spec_key: str,
+    *,
+    registry: EngineRegistry,
+    store: ArtifactStore,
+    scratch_root: Path | None = None,
+    publish_receipt: bool = True,
+) -> TaskResult:
+    """Loads a serialized `TaskSpec` JSON directly from `ArtifactStore` and executes it."""
+    if not store.exists(spec_key):
+        raise OrchestrationError(f"TaskSpec artifact not found in store: {spec_key!r}")
+    raw_bytes = store.read_bytes(spec_key)
+    try:
+        spec = TaskSpec.model_validate_json(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValidationError) as exc:
+        raise OrchestrationError(
+            f"Invalid TaskSpec JSON in store key {spec_key!r}: {exc}"
+        ) from exc
+
+    return execute_registered_task(
+        spec,
+        registry=registry,
+        store=store,
+        scratch_root=scratch_root,
+        publish_receipt=publish_receipt,
+    )

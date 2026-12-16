@@ -6,6 +6,7 @@ import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
 import tempfile
 from typing import Final, Literal, Sequence
 from pydantic import BaseModel, ConfigDict
@@ -162,6 +163,7 @@ class DockingRunResult:
     submitted_jobs: tuple[SlurmJobSubmission, ...]
     manifest_path: Path
     rows: tuple[DockingTableRow, ...]
+    slurm_log_dir: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -890,6 +892,7 @@ def _plan_redock_pairs(
 def _execute_docking_plan(
     *,
     resolved_dir: Path,
+    project_id: str,
     pipeline_cfg: PipelineConfig,
     store: ArtifactStore,
     mode: Literal["screening", "redocking"],
@@ -980,15 +983,26 @@ def _execute_docking_plan(
             rows=rec.rows,
         )
 
-    spec_dir = resolved_dir / ".sbdd_specs" / "docking"
-    log_dir = resolved_dir / ".sbdd_logs" / "docking"
-    spec_dir.mkdir(parents=True, exist_ok=True)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    if pipeline_cfg.storage.nfs_root is None:
+        raise OrchestrationError(
+            "Slurm log directory requires pipeline_cfg.storage.nfs_root to be configured."
+        )
+    log_dir = pipeline_cfg.storage.nfs_root / "_runs" / project_id / "docking" / "logs"
     submissions: list[SlurmJobSubmission] = []
     for spec in specs:
-        spec_file = spec_dir / f"{spec.task_id}.json"
-        spec_file.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
-        worker_argv: list[str] = ["sbdd", "worker", str(spec_file.resolve())]
+        spec_key = f"_runs/{project_id}/docking/{spec.task_id}_spec.json"
+        store.put_bytes(
+            spec_key,
+            spec.model_dump_json(indent=2).encode("utf-8"),
+            overwrite=True,
+        )
+        worker_argv: list[str] = [
+            sys.executable,
+            "-m",
+            "sbdd.cli.main",
+            "worker",
+            f"store://{spec_key}",
+        ]
         if pipeline_config_path is not None:
             worker_argv.extend(["--config", str(pipeline_config_path.resolve())])
         submissions.append(
@@ -1003,6 +1017,7 @@ def _execute_docking_plan(
         submitted_jobs=tuple(submissions),
         manifest_path=manifest_path,
         rows=(),
+        slurm_log_dir=log_dir,
     )
 
 
@@ -1052,6 +1067,7 @@ def run_dock(
         )
     return _execute_docking_plan(
         resolved_dir=resolved_dir,
+        project_id=project_cfg.project_id,
         pipeline_cfg=pipeline_cfg,
         store=store,
         mode="screening",
@@ -1102,6 +1118,7 @@ def run_redock(
         )
     return _execute_docking_plan(
         resolved_dir=resolved_dir,
+        project_id=project_cfg.project_id,
         pipeline_cfg=pipeline_cfg,
         store=store,
         mode="redocking",

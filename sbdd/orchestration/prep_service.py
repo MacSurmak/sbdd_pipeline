@@ -20,6 +20,7 @@ import itertools
 import json
 import math
 from pathlib import Path
+import sys
 import tempfile
 from typing import Final, Literal
 from pydantic import BaseModel, ConfigDict
@@ -254,6 +255,7 @@ class PrepRunResult:
     reconciled_branches: int
     reconciled_substances: int
     summary_rows: tuple[PrepSummaryRow, ...]
+    slurm_log_dir: Path | None = None
 
 
 def filter_states_by_population(
@@ -1142,17 +1144,27 @@ def _submit_slurm_dag(
     dag_items: Sequence[tuple[TaskSpec, tuple[str, ...]]],
     *,
     slurm_engine: SlurmEngine,
-    spec_dir: Path,
+    store: ArtifactStore,
+    project_id: str,
     log_dir: Path,
     pipeline_config_path: Path | None,
 ) -> list[SlurmJobSubmission]:
-    spec_dir.mkdir(parents=True, exist_ok=True)
     job_id_by_task: dict[str, str] = {}
     submissions: list[SlurmJobSubmission] = []
     for spec, parent_ids in dag_items:
-        spec_file = spec_dir / f"{spec.task_id}.json"
-        spec_file.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
-        worker_argv: list[str] = ["sbdd", "worker", str(spec_file.resolve())]
+        spec_key = f"_runs/{project_id}/prep/{spec.task_id}_spec.json"
+        store.put_bytes(
+            spec_key,
+            spec.model_dump_json(indent=2).encode("utf-8"),
+            overwrite=True,
+        )
+        worker_argv: list[str] = [
+            sys.executable,
+            "-m",
+            "sbdd.cli.main",
+            "worker",
+            f"store://{spec_key}",
+        ]
         if pipeline_config_path is not None:
             worker_argv.extend(["--config", str(pipeline_config_path.resolve())])
         dep_jobs = [job_id_by_task[pid] for pid in parent_ids]
@@ -1792,8 +1804,11 @@ def run_prep(
         else SlurmEngine(cluster_config=pipeline_cfg.slurm)
     )
     manifest_path = resolved_dir / PREP_MANIFEST_FILENAME
-    spec_dir = resolved_dir / ".sbdd_specs" / "prep"
-    log_dir = resolved_dir / ".sbdd_logs" / "prep"
+    if pipeline_cfg.storage.nfs_root is None:
+        raise OrchestrationError(
+            "Slurm log directory requires pipeline_cfg.storage.nfs_root to be configured."
+        )
+    log_dir = pipeline_cfg.storage.nfs_root / "_runs" / project_cfg.project_id / "prep" / "logs"
 
     with session_scope(factory) as session:
         raw_frames = _select_raw_frames(session, target=target, frames=frames)
@@ -1848,7 +1863,8 @@ def run_prep(
             subs = _submit_slurm_dag(
                 [(spec, ()) for spec in epik_specs],
                 slurm_engine=active_slurm,
-                spec_dir=spec_dir,
+                store=store,
+                project_id=project_cfg.project_id,
                 log_dir=log_dir,
                 pipeline_config_path=pipeline_config_path,
             )
@@ -1931,7 +1947,8 @@ def run_prep(
         subs = _submit_slurm_dag(
             all_dag_items,
             slurm_engine=active_slurm,
-            spec_dir=spec_dir,
+            store=store,
+            project_id=project_cfg.project_id,
             log_dir=log_dir,
             pipeline_config_path=pipeline_config_path,
         )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
 from rich.console import Console
 
@@ -22,6 +23,8 @@ from sbdd.orchestration import (
     init_project,
     open_store_from_pipeline,
     reconcile_prep_manifest,
+    SlurmEngine,
+    SlurmJobSubmission,
     run_prep,
 )
 from sbdd.orchestration.docking_service import (
@@ -200,34 +203,96 @@ def _handle_add_command(args: argparse.Namespace, *, console: Console) -> int:
     return 0
 
 
+
+
+def _print_slurm_failure_logs(
+    submitted_jobs: Sequence[SlurmJobSubmission],
+    *,
+    failed_or_pending_ids: set[str],
+    log_dir: Path | None,
+    console: Console,
+) -> None:
+    if log_dir is None:
+        return
+    for sub in submitted_jobs:
+        if sub.task_id not in failed_or_pending_ids:
+            continue
+        err_log = log_dir / f"{sub.task_id}_{sub.slurm_job_id}.err"
+        out_log = log_dir / f"{sub.task_id}_{sub.slurm_job_id}.out"
+        console.print(
+            f"[red]Task '{sub.task_id}' (Slurm job {sub.slurm_job_id}) failed/missing receipt.[/red]"
+        )
+        for label, log_path in (("stderr", err_log), ("stdout", out_log)):
+            if log_path.is_file():
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                tail = "\n".join(lines[-25:]) if lines else "(empty)"
+                console.print(f"[yellow]{label} ({log_path}):[/yellow]\n{tail}")
+            else:
+                console.print(f"[yellow]{label} log not found at {log_path}[/yellow]")
+
+
 def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
     pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
     store = open_store_from_pipeline(pipeline_cfg)
-    res = run_prep(
-        Path.cwd().resolve(),
-        pipeline_cfg,
-        store,
-        target=args.target,
-        frames=args.frames,
-        local=args.local,
-        urgent=args.urgent,
-        pipeline_config_path=args.config,
-    )
-    if res.phase == "up_to_date":
-        console.print("[green]No raw frames or substances found to prepare. Up to date.[/green]")
-        return 0
-    if res.mode == "slurm":
-        console.print(
-            f"[cyan]Submitted {len(res.submitted_jobs)} Slurm job(s)[/cyan] "
-            f"(phase={res.phase}, manifest={res.manifest_path}). "
-            "Run `sbdd reconcile` once jobs complete."
+    proj_dir = Path.cwd().resolve()
+    slurm_engine = SlurmEngine(cluster_config=pipeline_cfg.slurm)
+
+    for _phase_iter in range(2):
+        res = run_prep(
+            proj_dir,
+            pipeline_cfg,
+            store,
+            target=args.target,
+            frames=args.frames,
+            local=args.local,
+            urgent=args.urgent,
+            pipeline_config_path=args.config,
         )
+        if res.phase == "up_to_date":
+            if _phase_iter == 0:
+                console.print(
+                    "[green]No raw frames or substances found to prepare. Up to date.[/green]"
+                )
+            return 0
+        if res.mode == "slurm":
+            job_ids = [s.slurm_job_id for s in res.submitted_jobs]
+            console.print(
+                f"[cyan]Submitted {len(job_ids)} Slurm job(s)[/cyan] "
+                f"(phase={res.phase}, jobs={','.join(job_ids)}, logs={res.slurm_log_dir}). "
+                "Waiting for completion..."
+            )
+            slurm_engine.wait_for_jobs(job_ids, cwd=proj_dir)
+            rec = reconcile_prep_manifest(proj_dir, store, manifest_path=res.manifest_path)
+            console.print(
+                f"[green]Reconciled ({rec.phase})[/green]: "
+                f"epik={rec.reconciled_epik_substances}, "
+                f"branches={rec.reconciled_branches}, "
+                f"ligprep={rec.reconciled_ligprep_substances}, "
+                f"pending={len(rec.pending_tasks)}, "
+                f"failed={len(rec.failed_tasks)}"
+            )
+            if rec.summary_rows:
+                render_prep_summary_table(rec.summary_rows, console=console)
+            bad_ids = set(rec.failed_tasks) | set(rec.pending_tasks)
+            if bad_ids:
+                _print_slurm_failure_logs(
+                    res.submitted_jobs,
+                    failed_or_pending_ids=bad_ids,
+                    log_dir=res.slurm_log_dir,
+                    console=console,
+                )
+                return 1
+            if res.phase == "phase1_epik":
+                continue
+            return 0
+        console.print(
+            f"[green]Prepared {res.reconciled_branches} receptor branch(es) and "
+            f"{res.reconciled_substances} LigPrep substance(s).[/green]"
+        )
+        render_prep_summary_table(res.summary_rows, console=console)
+        if res.phase == "phase1_epik":
+            continue
         return 0
-    console.print(
-        f"[green]Prepared {res.reconciled_branches} receptor branch(es) and "
-        f"{res.reconciled_substances} LigPrep substance(s).[/green]"
-    )
-    render_prep_summary_table(res.summary_rows, console=console)
     return 0
 
 
@@ -273,11 +338,30 @@ def _handle_dock_or_redock(
         render_docking_table(res.rows, title=f"Docking Run: {res.run_name}", console=console)
         return 0
     if res.execution_mode == "slurm":
+        proj_dir = Path.cwd().resolve()
+        job_ids = [s.slurm_job_id for s in res.submitted_jobs]
         console.print(
-            f"[cyan]Submitted {len(res.submitted_jobs)} Uni-Dock Slurm job(s)[/cyan] "
-            f"(cached={res.cache_hits}, run='{res.run_name}', manifest={res.manifest_path}). "
-            "Run `sbdd reconcile --stage docking` once jobs complete."
+            f"[cyan]Submitted {len(job_ids)} Uni-Dock Slurm job(s)[/cyan] "
+            f"(cached={res.cache_hits}, run='{res.run_name}', jobs={','.join(job_ids)}, "
+            f"logs={res.slurm_log_dir}). Waiting for completion..."
         )
+        SlurmEngine(cluster_config=pipeline_cfg.slurm).wait_for_jobs(job_ids, cwd=proj_dir)
+        d_rec = reconcile_docking_manifest(proj_dir, store, manifest_path=res.manifest_path)
+        console.print(
+            f"[green]Reconciled docking run '{d_rec.run_name}'[/green]: "
+            f"new={d_rec.reconciled_pairs}, cached={d_rec.cached_pairs}, "
+            f"pending={len(d_rec.pending_tasks)}, failed={len(d_rec.failed_tasks)}"
+        )
+        render_docking_table(d_rec.rows, title=f"Docking Run: {d_rec.run_name}", console=console)
+        bad_ids = set(d_rec.failed_tasks) | set(d_rec.pending_tasks)
+        if bad_ids:
+            _print_slurm_failure_logs(
+                res.submitted_jobs,
+                failed_or_pending_ids=bad_ids,
+                log_dir=res.slurm_log_dir,
+                console=console,
+            )
+            return 1
         return 0
     console.print(
         f"[green]Completed {res.mode} run '{res.run_name}'[/green] "

@@ -45,7 +45,7 @@ from sbdd.orchestration.docking_service import (
     run_redock,
 )
 from sbdd.orchestration.contracts import TaskSpec
-from sbdd.orchestration.worker import execute_registered_task
+from sbdd.orchestration.worker import run_worker_spec_key
 from sbdd.storage import NfsArtifactStore
 
 _EPIK_PENALTY_VAL: float = 1.25
@@ -414,9 +414,14 @@ def test_run_redock_local_insitu_rmsd_and_slurm_reconcile(
     )
     assert res_slurm.execution_mode == "slurm"
     assert len(res_slurm.submitted_jobs) == 1
-    spec_files = list((proj_dir / ".sbdd_specs" / "docking").glob("*.json"))
-    assert len(spec_files) == 1
-    spec_obj = TaskSpec.model_validate_json(spec_files[0].read_text(encoding="utf-8"))
+    assert not (proj_dir / ".sbdd_specs").exists()
+    assert not (proj_dir / ".sbdd_logs").exists()
+    assert res_slurm.slurm_log_dir == (tmp_path / "store" / "_runs" / "dock_e2e" / "docking" / "logs").resolve()
+
+    task_id = res_slurm.submitted_jobs[0].task_id
+    spec_key = f"_runs/dock_e2e/docking/{task_id}_spec.json"
+    assert store.exists(spec_key)
+    spec_obj = TaskSpec.model_validate_json(store.read_bytes(spec_key).decode("utf-8"))
     assert "--box_dims" in spec_obj.command.argv
     assert "18.0,18.0,18.0" in spec_obj.command.argv
 
@@ -425,9 +430,9 @@ def test_run_redock_local_insitu_rmsd_and_slurm_reconcile(
     assert len(rec_pending.pending_tasks) == 1
     assert rec_pending.reconciled_pairs == 0
 
-    # Execute worker spec and reconcile -> commits pose with in-situ RMSD
-    execute_registered_task(
-        spec_obj, store=store, registry=registry, scratch_root=tmp_path / "scratch"
+    # Execute worker spec strictly from ArtifactStore (zero local project_dir access)
+    run_worker_spec_key(
+        spec_key, store=store, registry=registry, scratch_root=tmp_path / "scratch"
     )
     rec_done = reconcile_docking_manifest(proj_dir, store)
     assert rec_done.reconciled_pairs == 1
