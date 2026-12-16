@@ -73,7 +73,7 @@ from sbdd.orchestration.slurm import (
     build_sbatch_script,
     format_slurm_walltime,
 )
-from sbdd.orchestration.worker import execute_registered_task, run_worker_spec_file
+from sbdd.orchestration.worker import execute_registered_task, run_worker_spec_file, run_worker_spec_key
 
 __all__ = [
     "PROJECT_CONFIG_FILENAME",
@@ -140,4 +140,5 @@ __all__ = [
     "resolve_binary",
     "resolve_node_scratch_dir",
     "run_worker_spec_file",
+    "run_worker_spec_key",
 ]

@@ -21,6 +21,7 @@ from sbdd.cli import (
 )
 from sbdd.cli.monitor import TelemetryDict
 from sbdd.domain.errors import OrchestrationError
+from sbdd.orchestration import SlurmEngine
 
 
 @pytest.mark.parametrize(
@@ -245,3 +246,58 @@ def test_cli_dispatch_watch_doctor_and_worker_fail_fast(tmp_path: Path) -> None:
     )
     with pytest.raises(OrchestrationError, match="not found"):
         dispatch(["worker", str(tmp_path / "missing_spec.json"), "--config", str(cfg_path)])
+
+
+def test_cli_routes_dock_redock_tables_and_worker_store_uri(tmp_path: Path) -> None:
+    for subcmd in ("dock", "redock", "tables"):
+        with patch("sbdd.cli.main.handle_project_command", return_value=0) as mock_h:
+            assert dispatch([subcmd]) == 0
+            mock_h.assert_called_once()
+
+    cfg_path = tmp_path / "pipeline.yaml"
+    store_dir = tmp_path / "store_uri"
+    store_dir.mkdir()
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "schema_version: 2",
+                "cluster_name: lab-cluster",
+                "storage:",
+                "  backend: nfs",
+                f"  nfs_root: {store_dir}",
+                "slurm:",
+                "  partition: main",
+                "tools:",
+                "  gromacs_bin: /opt/containers/bin/gmx",
+                "  unidock_bin: /opt/containers/bin/unidock",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(OrchestrationError, match="not found in store"):
+        dispatch(["worker", "store://_runs/demo/prep/missing_spec.json", "--config", str(cfg_path)])
+
+
+def test_slurm_engine_wait_for_jobs_polls_squeue_me_until_clear(tmp_path: Path) -> None:
+    counter_file = tmp_path / "calls.txt"
+    fake_squeue = tmp_path / "fake_squeue.py"
+    fake_squeue.write_text(
+        "#!/usr/bin/env python3\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        f"cf = Path({str(counter_file)!r})\n"
+        "n = int(cf.read_text()) + 1 if cf.exists() else 1\n"
+        "cf.write_text(str(n))\n"
+        "assert '--me' in sys.argv\n"
+        "if n == 1:\n"
+        "    print('9001')\n"
+        "    print('9999')\n"
+        "else:\n"
+        "    print('9999')\n",
+        encoding="utf-8",
+    )
+    fake_squeue.chmod(0o755)
+    eng = SlurmEngine(squeue_bin=str(fake_squeue))
+    eng.wait_for_jobs(["9001"], cwd=tmp_path, poll_interval_s=0.01)
+    expected_polls = 2
+    assert int(counter_file.read_text(encoding="utf-8")) == expected_polls

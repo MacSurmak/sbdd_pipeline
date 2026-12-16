@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 import shlex
+import time
 from typing import Final
 
 from sbdd.config.pipeline import SlurmClusterConfig
@@ -235,3 +236,37 @@ class SlurmEngine:
             CommandSpec(argv=argv, timeout_seconds=DEFAULT_SBATCH_TIMEOUT_S),
             cwd=cwd,
         )
+
+    def wait_for_jobs(
+        self,
+        job_ids: Sequence[str],
+        *,
+        cwd: Path,
+        poll_interval_s: float = 2.0,
+    ) -> None:
+        """Polls `squeue --me` until all specified Slurm job IDs leave the active queue."""
+        target_ids = {jid.strip() for jid in job_ids if jid.strip()}
+        if not target_ids:
+            return
+        for jid in target_ids:
+            if not SLURM_JOB_ID_RE.match(jid):
+                raise OrchestrationError(f"Invalid Slurm job ID for wait: {jid!r}")
+        argv = (
+            self._squeue_bin,
+            "--noheader",
+            "--format=%i",
+            "--me",
+        )
+        while True:
+            proc = self._runner.run(
+                CommandSpec(argv=argv, timeout_seconds=DEFAULT_SBATCH_TIMEOUT_S),
+                cwd=cwd,
+            )
+            active_mine = {
+                line.strip()
+                for line in proc.stdout.splitlines()
+                if line.strip() and SLURM_JOB_ID_RE.match(line.strip())
+            }
+            if not (active_mine & target_ids):
+                return
+            time.sleep(poll_interval_s)
