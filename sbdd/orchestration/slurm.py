@@ -14,6 +14,7 @@ from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, TaskSpec
 from sbdd.orchestration.runner import ProcessRunner
 
 SLURM_JOB_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]+$")
+SLURM_HOSTLIST_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.,\[\]-]+$")
 DEFAULT_SBATCH_TIMEOUT_S: Final[int] = 60
 MINUTES_PER_HOUR: Final[int] = 60
 HOURS_PER_DAY: Final[int] = 24
@@ -38,6 +39,15 @@ def build_sbatch_script(worker_argv: Sequence[str]) -> str:
     return f"#!/usr/bin/env bash\nset -euo pipefail\nexec {escaped_cmd}\n"
 
 
+def _validate_slurm_hostlist(value: str, flag_name: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or not SLURM_HOSTLIST_RE.match(cleaned):
+        raise OrchestrationError(
+            f"Invalid Slurm {flag_name} specification: {value!r}"
+        )
+    return cleaned
+
+
 def build_sbatch_argv(
     spec: TaskSpec,
     *,
@@ -45,6 +55,8 @@ def build_sbatch_argv(
     afterok_job_ids: Sequence[str] = (),
     cluster_config: SlurmClusterConfig | None = None,
     sbatch_bin: str = "sbatch",
+    nodelist: str | None = None,
+    exclude: str | None = None,
 ) -> tuple[str, ...]:
     """Builds shell-free `sbatch --parsable ...` flags (batch script is supplied via stdin)."""
     res: ResourceSpec = spec.command.resources
@@ -73,6 +85,11 @@ def build_sbatch_argv(
         args.append(f"--gres=gpu:{res.gpus}")
     elif res.gpu_shards > 0:
         args.append(f"--gres=shard:{res.gpu_shards}")
+
+    if nodelist is not None:
+        args.append(f"--nodelist={_validate_slurm_hostlist(nodelist, '--nodelist')}")
+    if exclude is not None:
+        args.append(f"--exclude={_validate_slurm_hostlist(exclude, '--exclude')}")
 
     if afterok_job_ids:
         for dep_id in afterok_job_ids:
@@ -108,12 +125,24 @@ class SlurmEngine:
         sbatch_bin: str = "sbatch",
         squeue_bin: str = "squeue",
         scancel_bin: str = "scancel",
+        nodelist: str | None = None,
+        exclude: str | None = None,
     ) -> None:
         self._cluster_config = cluster_config
         self._runner = process_runner if process_runner is not None else ProcessRunner()
         self._sbatch_bin = sbatch_bin
         self._squeue_bin = squeue_bin
         self._scancel_bin = scancel_bin
+        self._nodelist = (
+            _validate_slurm_hostlist(nodelist, "--nodelist")
+            if nodelist is not None
+            else None
+        )
+        self._exclude = (
+            _validate_slurm_hostlist(exclude, "--exclude")
+            if exclude is not None
+            else None
+        )
 
     def submit_task(
         self,
@@ -133,6 +162,8 @@ class SlurmEngine:
             afterok_job_ids=afterok_job_ids,
             cluster_config=self._cluster_config,
             sbatch_bin=self._sbatch_bin,
+            nodelist=self._nodelist,
+            exclude=self._exclude,
         )
         proc = self._runner.run(
             CommandSpec(argv=argv, timeout_seconds=DEFAULT_SBATCH_TIMEOUT_S),

@@ -19,6 +19,8 @@ from sbdd.config import (
     ToolRuntimeConfig,
 )
 from sbdd.db import (
+    DockingRunPose,
+    Substance,
     DockingPose,
     DockingRun,
     ReceptorFrame,
@@ -39,6 +41,7 @@ from sbdd.orchestration import (
     init_project,
 )
 from sbdd.orchestration.docking_service import (
+    query_docking_table_rows,
     compute_docking_pair_param_hash,
     export_docking_tables,
     reconcile_docking_manifest,
@@ -442,3 +445,85 @@ def test_run_redock_local_insitu_rmsd_and_slurm_reconcile(
     assert len(rec_done.rows) == 1
     assert rec_done.rows[0].insitu_rmsd is not None
     assert rec_done.rows[0].insitu_rmsd < _RMSD_EXACT_TOL
+
+
+def test_redocking_selects_min_rmsd_mode_while_screening_selects_min_vina(
+    tmp_path: Path,
+) -> None:
+    """Verifies 100% v1-legacy parity: redocking picks best In-Situ RMSD mode; screening picks best Vina."""
+    proj_dir = tmp_path / "proj_sel"
+    store_dir = tmp_path / "store_sel"
+    proj_dir.mkdir(exist_ok=True)
+    store_dir.mkdir(exist_ok=True)
+    store = NfsArtifactStore(root_dir=store_dir)
+    init_project(proj_dir, project_id="sel_test")
+    pdb_path = tmp_path / "rec.pdb"
+    _write_holo_pdb(pdb_path)
+    import_receptor(
+        proj_dir,
+        store,
+        pdb_path=pdb_path,
+        target_name="T1",
+        frame_name="F1",
+        ligand_resname="LIG",
+        heterogen_extractor=lambda _r, _t, out: _write_3d_sdf(out, "CC(=O)O", "LIG"),
+    )
+    art = store.put_bytes("docking/T1/F1/poses.sdf", b"dummy\n", overwrite=True)
+    _, factory = init_project_db(proj_dir / "sbdd_state.db", create_if_missing=False)
+    with session_scope(factory) as session:
+        register_artifact(session, art, kind="docking_poses_sdf")
+        frame = session.scalar(select(ReceptorFrame))
+        sub = session.scalar(select(Substance))
+        assert frame is not None and sub is not None
+        p1 = DockingPose(
+            receptor_frame_id=frame.id,
+            substance_id=sub.id,
+            engine="unidock",
+            param_hash="a" * 64,
+            mode_index=1,
+            vina_affinity=-9.5,
+            insitu_rmsd=4.20,
+            artifact_key=art.key,
+        )
+        p2 = DockingPose(
+            receptor_frame_id=frame.id,
+            substance_id=sub.id,
+            engine="unidock",
+            param_hash="a" * 64,
+            mode_index=2,
+            vina_affinity=-8.8,
+            insitu_rmsd=2.10,
+            artifact_key=art.key,
+        )
+        p3 = DockingPose(
+            receptor_frame_id=frame.id,
+            substance_id=sub.id,
+            engine="unidock",
+            param_hash="a" * 64,
+            mode_index=3,
+            vina_affinity=-7.8,
+            insitu_rmsd=0.65,
+            artifact_key=art.key,
+        )
+        session.add_all([p1, p2, p3])
+        session.flush()
+        run_rd = DockingRun(name="rd_run", mode="redocking")
+        run_sc = DockingRun(name="sc_run", mode="screening")
+        session.add_all([run_rd, run_sc])
+        session.flush()
+        for pose in (p1, p2, p3):
+            session.add(DockingRunPose(docking_run_id=run_rd.id, docking_pose_id=pose.id))
+            session.add(DockingRunPose(docking_run_id=run_sc.id, docking_pose_id=pose.id))
+        session.flush()
+
+        rd_rows = query_docking_table_rows(session, run_name="rd_run")
+        sc_rows = query_docking_table_rows(session, run_name="sc_run")
+        assert len(rd_rows) == 1
+        expected_best_mode = 3
+        assert rd_rows[0].best_mode_index == expected_best_mode
+        assert rd_rows[0].insitu_rmsd == pytest.approx(0.65)
+        assert rd_rows[0].best_vina_affinity == pytest.approx(-7.8)
+        assert len(sc_rows) == 1
+        assert sc_rows[0].best_mode_index == 1
+        assert sc_rows[0].best_vina_affinity == pytest.approx(-9.5)
+        assert sc_rows[0].insitu_rmsd == pytest.approx(4.20)

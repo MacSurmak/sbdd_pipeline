@@ -51,6 +51,8 @@ def _register_docking_subcommands(
     p_dock.add_argument("--box-dims", default=None, help="Override box size as 'sx,sy,sz' in Angstroms")
     p_dock.add_argument("--local", action="store_true", help="Execute Uni-Dock locally via NodeRunner")
     p_dock.add_argument("--urgent", action="store_true", help="Submit Slurm jobs to urgent partition")
+    p_dock.add_argument("--nodelist", default=None, help="Pin Slurm jobs to specific node(s), e.g. bigcomp,RTX4060")
+    p_dock.add_argument("--exclude", default=None, help="Exclude specific Slurm node(s), e.g. andrey-MS-7C96")
     p_dock.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
     p_redock = subparsers.add_parser(
@@ -62,6 +64,8 @@ def _register_docking_subcommands(
     p_redock.add_argument("--box-dims", default=None, help="Override box size as 'sx,sy,sz' in Angstroms")
     p_redock.add_argument("--local", action="store_true", help="Execute locally via NodeRunner")
     p_redock.add_argument("--urgent", action="store_true", help="Submit Slurm jobs to urgent partition")
+    p_redock.add_argument("--nodelist", default=None, help="Pin Slurm jobs to specific node(s), e.g. bigcomp,RTX4060")
+    p_redock.add_argument("--exclude", default=None, help="Exclude specific Slurm node(s), e.g. andrey-MS-7C96")
     p_redock.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
     p_tables = subparsers.add_parser(
@@ -132,6 +136,8 @@ def register_project_subcommands(
     p_prep.add_argument("--frames", nargs="*", default=None, help="Prepare only named ReceptorFrames")
     p_prep.add_argument("--local", action="store_true", help="Execute tasks locally via NodeRunner")
     p_prep.add_argument("--urgent", action="store_true", help="Submit Slurm jobs to urgent partition")
+    p_prep.add_argument("--nodelist", default=None, help="Pin Slurm jobs to specific node(s), e.g. bigcomp,RTX4060")
+    p_prep.add_argument("--exclude", default=None, help="Exclude specific Slurm node(s), e.g. andrey-MS-7C96")
     p_prep.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
     _register_docking_subcommands(subparsers)
@@ -235,7 +241,11 @@ def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
     pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
     store = open_store_from_pipeline(pipeline_cfg)
     proj_dir = Path.cwd().resolve()
-    slurm_engine = SlurmEngine(cluster_config=pipeline_cfg.slurm)
+    slurm_engine = SlurmEngine(
+        cluster_config=pipeline_cfg.slurm,
+        nodelist=args.nodelist,
+        exclude=args.exclude,
+    )
 
     for _phase_iter in range(2):
         res = run_prep(
@@ -246,6 +256,7 @@ def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
             frames=args.frames,
             local=args.local,
             urgent=args.urgent,
+            slurm_engine=slurm_engine,
             pipeline_config_path=args.config,
         )
         if res.phase == "up_to_date":
@@ -301,6 +312,11 @@ def _handle_dock_or_redock(
 ) -> int:
     pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
     store = open_store_from_pipeline(pipeline_cfg)
+    slurm_engine = SlurmEngine(
+        cluster_config=pipeline_cfg.slurm,
+        nodelist=args.nodelist,
+        exclude=args.exclude,
+    )
     if is_redock:
         res = run_redock(
             Path.cwd().resolve(),
@@ -312,6 +328,7 @@ def _handle_dock_or_redock(
             box_dims=args.box_dims,
             local=args.local,
             urgent=args.urgent,
+            slurm_engine=slurm_engine,
             pipeline_config_path=args.config,
         )
     else:
@@ -328,6 +345,7 @@ def _handle_dock_or_redock(
             box_dims=args.box_dims,
             local=args.local,
             urgent=args.urgent,
+            slurm_engine=slurm_engine,
             pipeline_config_path=args.config,
         )
     if res.execution_mode == "cache_hit":
@@ -345,7 +363,7 @@ def _handle_dock_or_redock(
             f"(cached={res.cache_hits}, run='{res.run_name}', jobs={','.join(job_ids)}, "
             f"logs={res.slurm_log_dir}). Waiting for completion..."
         )
-        SlurmEngine(cluster_config=pipeline_cfg.slurm).wait_for_jobs(job_ids, cwd=proj_dir)
+        slurm_engine.wait_for_jobs(job_ids, cwd=proj_dir)
         d_rec = reconcile_docking_manifest(proj_dir, store, manifest_path=res.manifest_path)
         console.print(
             f"[green]Reconciled docking run '{d_rec.run_name}'[/green]: "

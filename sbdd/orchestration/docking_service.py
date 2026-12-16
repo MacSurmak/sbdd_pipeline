@@ -134,6 +134,7 @@ class DockingTableRow:
     param_hash: str
     best_vina_affinity: float
     insitu_rmsd: float | None
+    best_mode_index: int
     n_modes: int
     artifact_key: str
 
@@ -606,7 +607,17 @@ def query_docking_table_rows(
             grouped.setdefault(key, []).append(pose)
 
         for (fid, sid, eng, p_hash), grp in grouped.items():
-            best = grp[0]
+            if run.mode == "redocking":
+                best = min(
+                    grp,
+                    key=lambda p: (
+                        p.insitu_rmsd if p.insitu_rmsd is not None else float("inf"),
+                        p.vina_affinity,
+                        p.mode_index,
+                    ),
+                )
+            else:
+                best = grp[0]
             frame = session.get(ReceptorFrame, fid)
             sub = session.get(Substance, sid)
             if frame is None or sub is None:
@@ -623,6 +634,7 @@ def query_docking_table_rows(
                     param_hash=p_hash,
                     best_vina_affinity=best.vina_affinity,
                     insitu_rmsd=best.insitu_rmsd,
+                    best_mode_index=best.mode_index,
                     n_modes=len(grp),
                     artifact_key=best.artifact_key,
                 )
@@ -660,6 +672,7 @@ def export_docking_tables(
             "param_hash",
             "vina_affinity_kcal_mol",
             "insitu_rmsd_angstrom",
+            "best_mode_index",
             "n_modes",
             "artifact_key",
         ]
@@ -679,6 +692,7 @@ def export_docking_tables(
                         r.param_hash[:12],
                         f"{r.best_vina_affinity:.4f}",
                         "" if r.insitu_rmsd is None else f"{r.insitu_rmsd:.3f}",
+                        r.best_mode_index,
                         r.n_modes,
                         r.artifact_key,
                     ]
