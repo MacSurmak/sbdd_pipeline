@@ -16,7 +16,8 @@ from sbdd.cli.project_cmds import (
     register_project_subcommands,
 )
 from sbdd.config import ConfigRepository
-from sbdd.engines import register_docking_adapters, register_prep_adapters
+from sbdd.engines.docking import register_docking_adapters
+from sbdd.engines.prep.adapters import register_prep_adapters
 from sbdd.orchestration import EngineRegistry, run_worker_spec_file, run_worker_spec_key
 from sbdd.storage import NfsArtifactStore
 

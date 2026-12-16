@@ -15,11 +15,11 @@ from sbdd.cli.main import dispatch
 from sbdd.config import DockingConfig
 from sbdd.db import MdSystem, ReceptorFrame, StructuralPose, Substance, Target, init_project_db, session_scope
 from sbdd.domain.errors import OrchestrationError
-from sbdd.domain.chem import (
+from sbdd.domain.chem.identity import get_mol_identity
+from sbdd.domain.chem.structure import (
     align_and_clamp_sequence,
     detect_chain_gaps,
     enumerate_heterogen_instances,
-    get_mol_identity,
     sanitize_and_split_models,
 )
 from sbdd.orchestration.import_service import extract_heterogen_with_schrodinger

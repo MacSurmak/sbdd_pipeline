@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import pytest
 
-from sbdd.domain.errors import OrchestrationError
-from sbdd.engines.prep import (
+from sbdd.domain.errors import OrchestrationError, SubprocessExecutionError
+from sbdd.engines.prep.adapters import (
     EpikStatesAdapter,
     EpikStatesTaskConfig,
     LigPrepAdapter,
@@ -18,7 +20,9 @@ from sbdd.engines.prep import (
     register_prep_adapters,
 )
 from sbdd.orchestration import (
+    CommandSpec,
     EngineRegistry,
+    ProcessRunner,
     TaskInputArtifact,
     TaskSpec,
     execute_registered_task,
@@ -209,3 +213,76 @@ def test_prep_adapter_end_to_end_via_worker_bridge_and_node_runner(tmp_path: Pat
     assert result.status == "succeeded"
     assert result.metrics["enumerated_states"] == 1
     assert store.exists("prep/ep_node_run/ep_node_run_result.json")
+
+
+def test_schrodinger_scripts_import_without_host_only_packages() -> None:
+    """Simulates schrodinger.sif where pydantic/meeko/gemmi/sqlalchemy/rich/yaml are absent."""
+    repo_root = Path(__file__).resolve().parents[2]
+    probe = (
+        "import sys, types\n"
+        "for mod in ('pydantic', 'meeko', 'gemmi', 'sqlalchemy', 'rich', 'yaml'):\n"
+        "    sys.modules[mod] = None\n"
+        "sch = types.ModuleType('schrodinger')\n"
+        "sch.structure = types.ModuleType('schrodinger.structure')\n"
+        "sch.structure.Structure = type('Structure', (), {})\n"
+        "sch.structure._Residue = type('_Residue', (), {})\n"
+        "su = types.ModuleType('schrodinger.structutils')\n"
+        "for sub in ('analyze', 'assignbondorders', 'build', 'rmsd', 'transform'):\n"
+        "    m = types.ModuleType(f'schrodinger.structutils.{sub}')\n"
+        "    setattr(su, sub, m)\n"
+        "    sys.modules[f'schrodinger.structutils.{sub}'] = m\n"
+        "sys.modules['schrodinger'] = sch\n"
+        "sys.modules['schrodinger.structure'] = sch.structure\n"
+        "sys.modules['schrodinger.structutils'] = su\n"
+        "import sbdd.domain.chem.constants\n"
+        "import sbdd.domain.chem.sdf\n"
+        "import sbdd.domain.chem.identity\n"
+        "import sbdd.engines.prep.scripts.common\n"
+        "import sbdd.engines.prep.scripts.epik_states\n"
+        "import sbdd.engines.prep.scripts.ligprep\n"
+        "import sbdd.engines.prep.scripts.prepwizard\n"
+        "import sbdd.engines.prep.scripts.prime_mmgbsa\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Container isolation failed:\n{proc.stderr}"
+
+
+def test_process_runner_includes_stderr_and_stdout_tail_in_exception_message(
+    tmp_path: Path,
+) -> None:
+    """Verifies SubprocessExecutionError string contains stderr (or stdout fallback) tail."""
+    runner = ProcessRunner()
+    cmd_err = CommandSpec(
+        argv=(
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('BOOM_STDERR_LINE\n'); sys.exit(1)",
+        ),
+        timeout_seconds=15,
+    )
+    with pytest.raises(SubprocessExecutionError) as exc_err:
+        runner.run(cmd_err, cwd=tmp_path)
+    assert "BOOM_STDERR_LINE" in str(exc_err.value)
+    assert "BOOM_STDERR_LINE" in exc_err.value.stderr_tail
+
+    cmd_out = CommandSpec(
+        argv=(
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.write('BOOM_STDOUT_ONLY\n'); sys.exit(2)",
+        ),
+        timeout_seconds=15,
+    )
+    with pytest.raises(SubprocessExecutionError) as exc_out:
+        runner.run(cmd_out, cwd=tmp_path)
+    assert "BOOM_STDOUT_ONLY" in str(exc_out.value)
+    assert "BOOM_STDOUT_ONLY" in exc_out.value.stderr_tail

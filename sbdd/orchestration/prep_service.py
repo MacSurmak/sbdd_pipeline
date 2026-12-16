@@ -44,7 +44,7 @@ from sbdd.db import (
     session_scope,
     upsert_substance_state,
 )
-from sbdd.domain.chem import get_microstate_identity
+from sbdd.domain.chem.identity import get_microstate_identity
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.prep.adapters import (
     EpikStatesTaskConfig,
@@ -1161,7 +1161,7 @@ def _submit_slurm_dag(
         worker_argv: list[str] = [
             sys.executable,
             "-m",
-            "sbdd.cli.main",
+            "sbdd",
             "worker",
             f"store://{spec_key}",
         ]
@@ -1876,6 +1876,7 @@ def run_prep(
                 reconciled_branches=0,
                 reconciled_substances=0,
                 summary_rows=(),
+                slurm_log_dir=log_dir,
             )
         for spec in epik_specs:
             execute_registered_task(
@@ -1960,6 +1961,7 @@ def run_prep(
             reconciled_branches=0,
             reconciled_substances=0,
             summary_rows=(),
+            slurm_log_dir=log_dir,
         )
 
     for spec, _deps in all_dag_items:
