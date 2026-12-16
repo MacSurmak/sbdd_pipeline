@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 from typing import Final
 import pytest
 from pydantic import ValidationError
@@ -13,6 +14,7 @@ from sqlalchemy import select
 from sbdd.cli.main import dispatch
 from sbdd.config import DockingConfig
 from sbdd.db import MdSystem, ReceptorFrame, StructuralPose, Substance, Target, init_project_db, session_scope
+from sbdd.domain.errors import OrchestrationError
 from sbdd.domain.chem import (
     align_and_clamp_sequence,
     detect_chain_gaps,
@@ -20,6 +22,7 @@ from sbdd.domain.chem import (
     get_mol_identity,
     sanitize_and_split_models,
 )
+from sbdd.orchestration.import_service import extract_heterogen_with_schrodinger
 from sbdd.orchestration import (
     import_fasta,
     import_ligands,
@@ -416,3 +419,35 @@ def test_cli_rejects_removed_project_flag(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exc_info:
         dispatch(argv)
     assert exc_info.value.code != 0
+
+
+def test_extract_heterogen_does_not_misclassify_python_rc2_as_missing_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rec = tmp_path / "rec.pdb"
+    rec.write_text("END\n", encoding="utf-8")
+    out_sdf = tmp_path / "lig.sdf"
+
+    def _fake_rc2(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["schrodinger"],
+            returncode=2,
+            stdout="",
+            stderr="python3: can't open file '/opt/sbdd_pipeline/...': [Errno 2] No such file or directory\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_rc2)
+    with pytest.raises(OrchestrationError, match=r"Schrödinger bond extraction failed \(rc=2\)"):
+        extract_heterogen_with_schrodinger(rec, "A:601:TGI", out_sdf)
+
+    def _fake_missing(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["schrodinger"],
+            returncode=42,
+            stdout="",
+            stderr="RESIDUE_NOT_FOUND: ['A:601:OTHER']\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_missing)
+    with pytest.raises(ValueError, match="Heterogen 'A:601:TGI' not found"):
+        extract_heterogen_with_schrodinger(rec, "A:601:TGI", out_sdf)

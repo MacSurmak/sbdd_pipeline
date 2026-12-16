@@ -56,7 +56,7 @@ _EXTRACT_BONDS_SCRIPT: Final[Path] = (
     Path(__file__).resolve().parent.parent / "engines" / "prep" / "scripts" / "extract_bonds.py"
 )
 _EXTRACT_BONDS_TIMEOUT_S: Final[int] = 600
-_MISSING_RESIDUE_RC: Final[int] = 2
+_MISSING_RESIDUE_RC: Final[int] = 42
 
 HeterogenExtractorFn: TypeAlias = Callable[[Path, str, Path], None]
 
@@ -254,7 +254,7 @@ def extract_heterogen_with_schrodinger(
         timeout=_EXTRACT_BONDS_TIMEOUT_S,
         check=False,
     )
-    if res.returncode == _MISSING_RESIDUE_RC:
+    if res.returncode == _MISSING_RESIDUE_RC and "RESIDUE_NOT_FOUND:" in res.stderr:
         raise ValueError(
             f"FATAL: Heterogen '{spec_token}' not found in {rec_path.name}: {res.stderr.strip()}"
         )
