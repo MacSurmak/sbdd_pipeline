@@ -206,6 +206,7 @@ def test_phase1_cross_layer_workflow_end_to_end(tmp_path: Path) -> None:
     chem_identity = get_microstate_identity(mol)
     inchikey = chem_identity[0]
 
+    (tmp_path / "shared_store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "shared_store")
     rec_ref = store.put_file("receptors/GAT1/7SK2.pdb", rec_pdb)
     lig_ref = store.put_file(f"substances/{inchikey[:2].lower()}/gaba.sdf", lig_sdf)

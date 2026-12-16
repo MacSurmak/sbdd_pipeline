@@ -39,7 +39,6 @@ def _register_docking_subcommands(
     p_dock = subparsers.add_parser(
         "dock", help="Run GPU Uni-Dock virtual screening with 3NF physical param_hash caching"
     )
-    p_dock.add_argument("--project", type=Path, default=Path("."), help="Project directory")
     p_dock.add_argument("--name", default=None, help="DockingRun name")
     p_dock.add_argument("--target", default=None, help="Dock only into frames of this Target")
     p_dock.add_argument("--frames", nargs="*", default=None, help="Dock only into named ReceptorFrames")
@@ -54,7 +53,6 @@ def _register_docking_subcommands(
     p_redock = subparsers.add_parser(
         "redock", help="Run 1-to-1 holo cognate redocking with automorphism-aware in-situ RMSD"
     )
-    p_redock.add_argument("--project", type=Path, default=Path("."), help="Project directory")
     p_redock.add_argument("--name", default=None, help="DockingRun name")
     p_redock.add_argument("--target", default=None, help="Redock only holo frames of this Target")
     p_redock.add_argument("--frames", nargs="*", default=None, help="Redock only named ReceptorFrames")
@@ -66,7 +64,6 @@ def _register_docking_subcommands(
     p_tables = subparsers.add_parser(
         "tables", help="Display ranked screening/redocking tables and export CSV/TSV"
     )
-    p_tables.add_argument("--project", type=Path, default=Path("."), help="Project directory")
     p_tables.add_argument("--run", default=None, help="Filter by DockingRun name")
     p_tables.add_argument(
         "--mode",
@@ -89,7 +86,7 @@ def register_project_subcommands(
 ) -> None:
     """Attaches v2 project lifecycle, import, prep, dock, redock, reconcile, and tables subcommands."""
     p_init = subparsers.add_parser("init", help="Initialize a new SBDD v2 project")
-    p_init.add_argument("directory", type=Path, help="Target project directory")
+    p_init.add_argument("directory", type=Path, help="Existing target project directory")
     p_init.add_argument("--name", default=None, help="Project identifier")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing project.yaml")
 
@@ -100,7 +97,6 @@ def register_project_subcommands(
 
     p_add_rec = add_sub.add_parser("receptor", help="Import receptor PDB/mmCIF structure(s)")
     p_add_rec.add_argument("pdb_paths", nargs="+", type=Path, help="Path(s) to receptor PDB/CIF")
-    p_add_rec.add_argument("--project", type=Path, default=Path("."), help="Project directory")
     p_add_rec.add_argument("--target", default=None, help="Target identifier (default: file stem)")
     p_add_rec.add_argument("--frame", default=None, help="ReceptorFrame base name (single-file import)")
     p_add_rec.add_argument(
@@ -118,11 +114,9 @@ def register_project_subcommands(
 
     p_add_fasta = add_sub.add_parser("fasta", help="Import FASTA reference sequences for Targets")
     p_add_fasta.add_argument("fasta_path", type=Path, help="Path to FASTA file")
-    p_add_fasta.add_argument("--project", type=Path, default=Path("."), help="Project directory")
 
     p_add_lig = add_sub.add_parser("ligand", help="Import an SDF or SMILES ligand library")
     p_add_lig.add_argument("input_path", type=Path, help="Path to .sdf or .smi/.smiles")
-    p_add_lig.add_argument("--project", type=Path, default=Path("."), help="Project directory")
     p_add_lig.add_argument("--library", default=None, help="Screening library name (default: file stem)")
     p_add_lig.add_argument("--name", default=None, help="Override molecule title (single-record or prefix)")
     p_add_lig.add_argument("--force", action="store_true", help="Overwrite existing raw SDFs in store")
@@ -131,7 +125,6 @@ def register_project_subcommands(
     p_prep = subparsers.add_parser(
         "prep", help="Run two-phase receptor (Epik + PrepWizard + Prime) and ligand (LigPrep) preparation"
     )
-    p_prep.add_argument("--project", type=Path, default=Path("."), help="Project directory")
     p_prep.add_argument("--target", default=None, help="Prepare only frames for this Target")
     p_prep.add_argument("--frames", nargs="*", default=None, help="Prepare only named ReceptorFrames")
     p_prep.add_argument("--local", action="store_true", help="Execute tasks locally via NodeRunner")
@@ -143,7 +136,6 @@ def register_project_subcommands(
     p_rec = subparsers.add_parser(
         "reconcile", help="Commit completed Slurm prep or docking receipts into 3NF SQLite"
     )
-    p_rec.add_argument("--project", type=Path, default=Path("."), help="Project directory")
     p_rec.add_argument(
         "--stage",
         default="auto",
@@ -153,16 +145,13 @@ def register_project_subcommands(
     p_rec.add_argument("--manifest", type=Path, default=None, help="Explicit manifest JSON path")
     p_rec.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
-    p_tree = subparsers.add_parser("tree", help="Display 3NF relational lineage tree")
-    p_tree.add_argument("--project", type=Path, default=Path("."), help="Project directory")
-
-    p_status = subparsers.add_parser("status", help="Display project entity counts")
-    p_status.add_argument("--project", type=Path, default=Path("."), help="Project directory")
+    subparsers.add_parser("tree", help="Display 3NF relational lineage tree")
+    subparsers.add_parser("status", help="Display project entity counts")
 
 
 def _handle_add_command(args: argparse.Namespace, *, console: Console) -> int:
     if args.add_kind == "fasta":
-        fasta_res = import_fasta(args.project, fasta_path=args.fasta_path)
+        fasta_res = import_fasta(Path.cwd().resolve(), fasta_path=args.fasta_path)
         console.print(
             f"[green]Updated reference sequences[/green] for {len(fasta_res.updated_targets)} target(s)"
         )
@@ -175,7 +164,7 @@ def _handle_add_command(args: argparse.Namespace, *, console: Console) -> int:
             t_name = args.target if args.target else struct_path.stem
             f_name = args.frame if (len(args.pdb_paths) == 1 and args.frame) else None
             rec_res = import_receptor(
-                args.project,
+                Path.cwd().resolve(),
                 store,
                 pdb_path=struct_path,
                 target_name=t_name,
@@ -196,7 +185,7 @@ def _handle_add_command(args: argparse.Namespace, *, console: Console) -> int:
         return 0
 
     lig_res = import_ligands(
-        args.project,
+        Path.cwd().resolve(),
         store,
         input_path=args.input_path,
         library_name=args.library,
@@ -215,7 +204,7 @@ def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
     pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
     store = open_store_from_pipeline(pipeline_cfg)
     res = run_prep(
-        args.project,
+        Path.cwd().resolve(),
         pipeline_cfg,
         store,
         target=args.target,
@@ -249,7 +238,7 @@ def _handle_dock_or_redock(
     store = open_store_from_pipeline(pipeline_cfg)
     if is_redock:
         res = run_redock(
-            args.project,
+            Path.cwd().resolve(),
             pipeline_cfg,
             store,
             run_name=args.name,
@@ -262,7 +251,7 @@ def _handle_dock_or_redock(
         )
     else:
         res = run_dock(
-            args.project,
+            Path.cwd().resolve(),
             pipeline_cfg,
             store,
             run_name=args.name,
@@ -301,7 +290,7 @@ def _handle_dock_or_redock(
 def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> int:
     pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
     store = open_store_from_pipeline(pipeline_cfg)
-    proj_dir = args.project.expanduser().resolve()
+    proj_dir = Path.cwd().resolve()
 
     stage = args.stage
     if stage == "auto":
@@ -347,7 +336,7 @@ def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> 
 
 def _handle_tables_command(args: argparse.Namespace, *, console: Console) -> int:
     rows = export_docking_tables(
-        args.project,
+        Path.cwd().resolve(),
         run_name=args.run,
         mode=args.mode,
         out_path=args.out,
@@ -384,11 +373,11 @@ def handle_project_command(
     if args.subcommand == "tables":
         return _handle_tables_command(args, console=console)
     if args.subcommand == "tree":
-        snap = get_project_tree_snapshot(args.project)
-        render_project_tree(snap, project_name=args.project.resolve().name, console=console)
+        snap = get_project_tree_snapshot(Path.cwd().resolve())
+        render_project_tree(snap, project_name=Path.cwd().resolve().name, console=console)
         return 0
     if args.subcommand == "status":
-        snap = get_project_tree_snapshot(args.project)
-        render_project_status(snap, project_name=args.project.resolve().name, console=console)
+        snap = get_project_tree_snapshot(Path.cwd().resolve())
+        render_project_status(snap, project_name=Path.cwd().resolve().name, console=console)
         return 0
     raise RuntimeError(f"Unhandled subcommand: {args.subcommand!r}")

@@ -70,6 +70,7 @@ def test_validate_artifact_key_rejects_traversal_and_unsafe_keys(bad_key: str) -
 def test_nfs_put_get_multi_chunk_roundtrip_and_zero_tmp_leftovers(
     tmp_path: Path,
 ) -> None:
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "store")
     assert isinstance(store, ArtifactStore)
 
@@ -113,6 +114,7 @@ def test_nfs_put_get_multi_chunk_roundtrip_and_zero_tmp_leftovers(
 def test_nfs_cleans_up_tmp_file_on_write_and_copy_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "store")
     src = tmp_path / "src.sdf"
     src.write_bytes(b"VALID_SDF_BYTES")
@@ -139,6 +141,7 @@ def test_nfs_cleans_up_tmp_file_on_write_and_copy_failure(
 
 
 def test_nfs_idempotent_dedup_conflict_rejection_and_overwrite(tmp_path: Path) -> None:
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "store")
     key = "substances/ab/lig.sdf"
     payload_v1 = b"MOL_V1_COORDS"
@@ -171,6 +174,7 @@ def test_nfs_idempotent_dedup_conflict_rejection_and_overwrite(tmp_path: Path) -
 
 
 def test_nfs_detects_bitrot_and_leaves_no_corrupted_dest(tmp_path: Path) -> None:
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "store")
     key = "docking/GAT1/pose.sdf"
     ref = store.put_bytes(key, b"ORIGINAL_VALID_SDF")
@@ -194,6 +198,7 @@ def test_nfs_detects_bitrot_and_leaves_no_corrupted_dest(tmp_path: Path) -> None
 
 
 def test_nfs_list_keys_prefix_filtering_and_delete(tmp_path: Path) -> None:
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "store")
     store.put_bytes("docking/GAT1/a.sdf", b"A")
     store.put_bytes("docking/GAT1/b.sdf", b"B")
@@ -223,6 +228,7 @@ def test_nfs_fail_fast_on_relative_root_and_missing_artifacts(tmp_path: Path) ->
     with pytest.raises(StorageError, match="must be absolute"):
         NfsArtifactStore(Path("relative/store"))
 
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "store")
     with pytest.raises(StorageError, match="Source file does not exist"):
         store.put_file("a/b.sdf", tmp_path / "missing.sdf")
@@ -232,3 +238,19 @@ def test_nfs_fail_fast_on_relative_root_and_missing_artifacts(tmp_path: Path) ->
         store.read_bytes("a/missing.sdf")
     with pytest.raises(StorageError, match="Artifact not found"):
         store.stat("a/missing.sdf")
+
+
+def test_nfs_fail_fast_on_missing_or_readonly_root(tmp_path: Path) -> None:
+    missing_root = tmp_path / "missing_nfs_root"
+    with pytest.raises(StorageError, match="does not exist"):
+        NfsArtifactStore(missing_root)
+    assert not missing_root.exists()
+
+    ro_root = tmp_path / "readonly_nfs_root"
+    ro_root.mkdir()
+    ro_root.chmod(0o555)
+    try:
+        with pytest.raises(StorageError, match="not writable"):
+            NfsArtifactStore(ro_root)
+    finally:
+        ro_root.chmod(0o755)

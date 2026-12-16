@@ -150,6 +150,7 @@ def test_ligprep_and_epik_adapters_command_receipt_collection_and_fail_fast(
 
 
 def test_prep_adapter_end_to_end_via_worker_bridge_and_node_runner(tmp_path: Path) -> None:
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(root_dir=tmp_path / "store")
     scratch_root = tmp_path / "slurm_tmp"
     scratch_root.mkdir()

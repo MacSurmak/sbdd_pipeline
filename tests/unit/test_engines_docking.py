@@ -339,6 +339,7 @@ def test_unidock_end_to_end_worker_bridge_with_mock_binary_and_pose_set_dto(
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
 
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(tmp_path / "store")
     rec_pdb = tmp_path / "rec.pdb"
     _write_minimal_receptor_pdb(rec_pdb)

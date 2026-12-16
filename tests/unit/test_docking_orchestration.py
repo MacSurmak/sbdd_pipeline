@@ -121,7 +121,9 @@ def _prepare_ready_holo_project(
 ) -> tuple[Path, NfsArtifactStore]:
     """Creates a project with one prepared holo ReceptorFrame ('rec1') and one prepared ligand ('lig1')."""
     proj_dir = tmp_path / "proj"
+    (tmp_path / "store").mkdir(exist_ok=True)
     store = NfsArtifactStore(root_dir=tmp_path / "store")
+    proj_dir.mkdir(exist_ok=True)
     init_project(proj_dir, project_id="dock_e2e")
 
     pdb_path = tmp_path / "rec1.pdb"
@@ -247,7 +249,9 @@ def test_physical_param_hash_sensitivity() -> None:
 def test_run_dock_fail_fast_on_raw_receptor_or_raw_ligand(tmp_path: Path) -> None:
     """Proves `sbdd dock` refuses to dock unprepared raw receptors or raw ligands."""
     proj_dir = tmp_path / "proj_raw"
+    (tmp_path / "store_raw").mkdir(exist_ok=True)
     store = NfsArtifactStore(root_dir=tmp_path / "store_raw")
+    proj_dir.mkdir(exist_ok=True)
     init_project(proj_dir, project_id="raw_guard")
 
     pdb_path = tmp_path / "rec.pdb"
