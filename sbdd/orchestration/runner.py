@@ -146,9 +146,17 @@ class ProcessRunner:
 
         elapsed = max(0.0, time.monotonic() - t0)
         if proc.returncode != 0:
-            tail = (proc.stderr or "")[-STDERR_TAIL_MAX_CHARS:]
+            stderr_text = proc.stderr if proc.stderr is not None else ""
+            stdout_text = proc.stdout if proc.stdout is not None else ""
+            detail = stderr_text.strip()
+            if not detail:
+                detail = stdout_text.strip()
+            tail = detail[-STDERR_TAIL_MAX_CHARS:]
+            msg = f"Command exited with code {proc.returncode}: {' '.join(command.argv)}"
+            if tail:
+                msg = f"{msg}\n{tail}"
             raise SubprocessExecutionError(
-                f"Command exited with code {proc.returncode}: {' '.join(command.argv)}",
+                msg,
                 argv=command.argv,
                 returncode=proc.returncode,
                 stderr_tail=tail,
@@ -273,11 +281,7 @@ class NodeRunner:
                 self._publish_receipt(spec, result)
             return result
         except SubprocessExecutionError as exc:
-            err_detail = (
-                f"{exc} | stderr: {exc.stderr_tail}"
-                if exc.stderr_tail
-                else str(exc)
-            )
+            err_detail = str(exc)
             if publish_receipt:
                 self._publish_receipt(
                     spec,

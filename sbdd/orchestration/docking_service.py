@@ -999,7 +999,7 @@ def _execute_docking_plan(
         worker_argv: list[str] = [
             sys.executable,
             "-m",
-            "sbdd.cli.main",
+            "sbdd",
             "worker",
             f"store://{spec_key}",
         ]

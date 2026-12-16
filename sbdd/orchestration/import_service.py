@@ -33,17 +33,19 @@ from sbdd.db import (
     upsert_substance_state,
     upsert_substance_with_library,
 )
-from sbdd.domain.chem import (
-    detect_chain_gaps,
-    enumerate_heterogen_instances,
-    format_pdb_resname,
+from sbdd.domain.chem.constants import format_pdb_resname
+from sbdd.domain.chem.identity import (
     format_stereo_tag,
     get_microstate_identity,
     get_mol_identity,
+)
+from sbdd.domain.chem.sdf import write_v2000_sdf
+from sbdd.domain.chem.structure import (
+    detect_chain_gaps,
+    enumerate_heterogen_instances,
     parse_fasta_records,
     resolve_target_sequence,
     sanitize_and_split_models,
-    write_v2000_sdf,
 )
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.prep.adapters import DEFAULT_SCHRODINGER_BIN

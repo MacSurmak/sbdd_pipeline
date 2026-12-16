@@ -31,7 +31,7 @@ from sbdd.db import (
     register_artifact,
     session_scope,
 )
-from sbdd.domain.chem import write_v2000_sdf
+from sbdd.domain.chem.sdf import write_v2000_sdf
 from sbdd.engines.prep.adapters import (
     EpikStatesAdapter,
     EpikStatesTaskConfig,
@@ -97,7 +97,8 @@ import sys
 sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
 from rdkit import Chem
 from rdkit.Chem import rdDistGeom
-from sbdd.domain.chem import get_microstate_identity, write_v2000_sdf
+from sbdd.domain.chem.identity import get_microstate_identity
+from sbdd.domain.chem.sdf import write_v2000_sdf
 
 def _mk_sdf(dest: Path, smiles: str, title: str, penalty: float = 0.0) -> tuple[str, int, str]:
     mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
@@ -586,6 +587,8 @@ def test_run_prep_slurm_membrane_dag_has_ppm_orient_and_apply_membrane_dependenc
     )
     assert res.phase == "phase2_prep"
     assert res.mode == "slurm"
+    assert pipeline_cfg.storage.nfs_root is not None
+    assert res.slurm_log_dir == pipeline_cfg.storage.nfs_root / "_runs" / "mem_dag" / "prep" / "logs"
     assert len(res.submitted_jobs) == _EXPECTED_MEMBRANE_DAG_JOBS
     assert [s.task_id for s in res.submitted_jobs] == [
         "ext_gat1_f1",

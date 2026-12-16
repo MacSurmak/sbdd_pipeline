@@ -25,12 +25,9 @@ from sbdd.db import (
     upsert_config_snapshot,
     upsert_substance_with_library,
 )
-from sbdd.domain.chem import (
-    format_pdb_resname,
-    get_microstate_identity,
-    read_first_sdf_mol,
-    write_v2000_sdf,
-)
+from sbdd.domain.chem.constants import format_pdb_resname
+from sbdd.domain.chem.identity import get_microstate_identity
+from sbdd.domain.chem.sdf import read_first_sdf_mol, write_v2000_sdf
 from sbdd.storage import ArtifactRef, NfsArtifactStore
 
 GABA_SMILES: Final[str] = "NCCCC(=O)O"
