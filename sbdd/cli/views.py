@@ -158,9 +158,9 @@ def render_docking_table(
     table.add_column("Target", style="bold cyan")
     table.add_column("Frame", style="bold")
     table.add_column("Ligand", style="green")
+    table.add_column("Best Mode", justify="center")
     table.add_column("Vina (kcal/mol)", justify="right", style="bold magenta")
     table.add_column("In-Situ RMSD (A)", justify="right")
-    table.add_column("Modes", justify="right")
     table.add_column("Hash", style="dim")
     for r in rows:
         table.add_row(
@@ -168,9 +168,9 @@ def render_docking_table(
             r.target_name,
             r.frame_name,
             r.substance_name,
+            f"#{r.best_mode_index}/{r.n_modes}",
             f"{r.best_vina_affinity:.3f}",
             _format_colored_rmsd(r.insitu_rmsd),
-            str(r.n_modes),
             r.param_hash[:12],
         )
     out.print(table)

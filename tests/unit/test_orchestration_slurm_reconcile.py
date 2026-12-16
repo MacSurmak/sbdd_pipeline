@@ -499,3 +499,31 @@ def test_worker_bridge_end_to_end_with_branch_isolated_reconcile(tmp_path: Path)
             assert len(s.scalars(select(Artifact)).all()) == 1
     finally:
         engine.dispose()
+
+
+def test_slurm_nodelist_and_exclude_flags_and_fail_fast(tmp_path: Path) -> None:
+    """Verifies optional --nodelist/--exclude flags in build_sbatch_argv and fail-fast validation."""
+    spec = TaskSpec(
+        task_id="node_pin_1",
+        stage="docking",
+        engine="unidock",
+        param_hash="b" * 64,
+        inputs=(),
+        command=CommandSpec(argv=("echo", "ok")),
+        output_prefix="docking/node_pin_1",
+    )
+    argv_default = build_sbatch_argv(spec, log_dir=tmp_path)
+    assert not any(a.startswith("--nodelist=") for a in argv_default)
+    assert not any(a.startswith("--exclude=") for a in argv_default)
+
+    argv_pinned = build_sbatch_argv(
+        spec,
+        log_dir=tmp_path,
+        nodelist="bigcomp,RTX4060",
+        exclude="andrey-MS-7C96",
+    )
+    assert "--nodelist=bigcomp,RTX4060" in argv_pinned
+    assert "--exclude=andrey-MS-7C96" in argv_pinned
+
+    with pytest.raises(OrchestrationError, match="Invalid Slurm --nodelist"):
+        build_sbatch_argv(spec, log_dir=tmp_path, nodelist="bigcomp; rm -rf /")
