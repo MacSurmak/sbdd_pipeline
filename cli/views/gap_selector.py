@@ -21,7 +21,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from core.chem.gaps import (
+from sbdd.domain.chem.gaps import (
     LARGE_IDR_GAP_THRESHOLD,
     SHORT_LOOP_PRESET_THRESHOLD,
     StructureGapReport,

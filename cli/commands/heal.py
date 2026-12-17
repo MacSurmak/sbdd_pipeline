@@ -9,7 +9,7 @@ import sys
 from typing import Final
 from rich.console import Console
 from cli.views.gap_selector import select_gaps_interactive
-from core.chem.gaps import detect_structure_gaps
+from sbdd.domain.chem.gaps import detect_structure_gaps
 from core.config import build_nextflow_args, load_project_configs
 from core.db import ReceptorFrame, Target, get_session
 from core.runtime.orchestrator import execute_nextflow

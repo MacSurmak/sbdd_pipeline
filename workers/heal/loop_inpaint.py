@@ -29,7 +29,7 @@ from openmm import CustomExternalForce, LangevinMiddleIntegrator
 from openmm.app import ForceField, HBonds, NoCutoff, PDBFile, Simulation
 from pdbfixer import PDBFixer
 
-from core.chem.gaps import (
+from sbdd.domain.chem.gaps import (
     GapSpec,
     InpaintWindow,
     StructureGapReport,
