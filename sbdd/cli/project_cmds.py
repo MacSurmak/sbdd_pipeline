@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Sequence
 from pathlib import Path
+
 from rich.console import Console
 
 from sbdd.cli.views import (
@@ -12,10 +14,23 @@ from sbdd.cli.views import (
     render_prep_summary_table,
     render_project_status,
     render_project_tree,
+    render_resolved_config_table,
 )
-from sbdd.config import ConfigRepository
+from sbdd.config import (
+    ConfigRepository,
+    ScopeType,
+    list_project_membrane_presets,
+    resolve_effective_config,
+    set_config_override,
+    unset_config_override,
+)
+from sbdd.db import init_project_db, session_scope
 from sbdd.orchestration import (
     PREP_MANIFEST_FILENAME,
+    PROJECT_CONFIG_FILENAME,
+    PROJECT_DB_FILENAME,
+    SlurmEngine,
+    SlurmJobSubmission,
     get_project_tree_snapshot,
     import_fasta,
     import_ligands,
@@ -23,8 +38,6 @@ from sbdd.orchestration import (
     init_project,
     open_store_from_pipeline,
     reconcile_prep_manifest,
-    SlurmEngine,
-    SlurmJobSubmission,
     run_prep,
 )
 from sbdd.orchestration.docking_service import (
@@ -88,6 +101,39 @@ def _register_docking_subcommands(
     )
 
 
+def _register_config_subcommands(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    p_cfg = subparsers.add_parser(
+        "config", help="Inspect or override effective project/target/frame/system configuration"
+    )
+    cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)
+
+    p_cfg_show = cfg_sub.add_parser("show", help="Show effective resolved configuration with sources")
+    p_cfg_show.add_argument("--target", default=None, help="Resolve effective config for a Target")
+    p_cfg_show.add_argument("--frame", default=None, help="Resolve effective config for a ReceptorFrame")
+    p_cfg_show.add_argument("--system", default=None, help="Resolve effective config for an MdSystem")
+    p_cfg_show.add_argument("--all", action="store_true", dest="show_all", help="Include all hidden SOTA defaults")
+
+    p_cfg_set = cfg_sub.add_parser("set", help="Set Pydantic-validated DB override(s) on a Target, Frame, or System")
+    p_cfg_set.add_argument("--target", default=None, help="Target name")
+    p_cfg_set.add_argument("--frame", default=None, help="ReceptorFrame name")
+    p_cfg_set.add_argument("--system", default=None, help="MdSystem name")
+    p_cfg_set.add_argument(
+        "assignments",
+        nargs="+",
+        help="One or more dotted key=value pairs (e.g. conditions.water=opc3)",
+    )
+
+    p_cfg_unset = cfg_sub.add_parser("unset", help="Remove DB override(s) from a Target, Frame, or System")
+    p_cfg_unset.add_argument("--target", default=None, help="Target name")
+    p_cfg_unset.add_argument("--frame", default=None, help="ReceptorFrame name")
+    p_cfg_unset.add_argument("--system", default=None, help="MdSystem name")
+    p_cfg_unset.add_argument("keys", nargs="+", help="One or more dotted keys to unset")
+
+    cfg_sub.add_parser("presets", help="List available membrane presets in ./presets/membranes/")
+
+
 def register_project_subcommands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
@@ -111,6 +157,22 @@ def register_project_subcommands(
         default="crystal",
         choices=("crystal", "af3", "colabfold", "md_medoid"),
         help="Experimental or modeled origin of the structure",
+    )
+    p_add_rec.add_argument(
+        "--membrane",
+        required=True,
+        help="Membrane preset name from ./presets/membranes/ or 'none' for soluble proteins",
+    )
+    p_add_rec.add_argument(
+        "--chains",
+        default=None,
+        help="Transmembrane chain IDs for PPM 3.0 orientation (e.g. A,B,C,D); required when --membrane != none",
+    )
+    p_add_rec.add_argument(
+        "--topo",
+        default=None,
+        choices=("in", "out"),
+        help="N-terminus topology for PPM 3.0 ('in' cytosolic / 'out' extracellular); required when --membrane != none",
     )
     p_add_rec.add_argument("--ligand", default=None, help="Native ligand 3-letter residue name")
     p_add_rec.add_argument("--cofactors", nargs="*", default=[], help="Cofactor residue names")
@@ -154,6 +216,8 @@ def register_project_subcommands(
     p_rec.add_argument("--manifest", type=Path, default=None, help="Explicit manifest JSON path")
     p_rec.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
+    _register_config_subcommands(subparsers)
+
     subparsers.add_parser("tree", help="Display 3NF relational lineage tree")
     subparsers.add_parser("status", help="Display project entity counts")
 
@@ -179,6 +243,9 @@ def _handle_add_command(args: argparse.Namespace, *, console: Console) -> int:
                 target_name=t_name,
                 frame_name=f_name,
                 source_type=args.source_type,
+                membrane_preset=args.membrane,
+                membrane_chains=args.chains,
+                membrane_topo=args.topo,
                 ligand_resname=args.ligand,
                 cofactor_resnames=args.cofactors,
                 ion_resnames=args.ions,
@@ -452,6 +519,100 @@ def _handle_tables_command(args: argparse.Namespace, *, console: Console) -> int
     return 0
 
 
+
+
+def _resolve_cli_config_scope(args: argparse.Namespace) -> tuple[ScopeType, str]:
+    choices: list[tuple[ScopeType, str]] = []
+    if args.target is not None:
+        choices.append(("target", str(args.target)))
+    if args.frame is not None:
+        choices.append(("frame", str(args.frame)))
+    if args.system is not None:
+        choices.append(("system", str(args.system)))
+    if len(choices) != 1:
+        raise ValueError("Specify exactly one of --target, --frame, or --system.")
+    return choices[0]
+
+
+def _parse_key_value_pairs(raw_items: Sequence[str]) -> dict[str, str]:
+    assignments: dict[str, str] = {}
+    for item in raw_items:
+        if "=" not in item:
+            raise ValueError(f"Expected key=value assignment, got {item!r}")
+        key, val = item.split("=", 1)
+        clean_key = key.strip()
+        if not clean_key:
+            raise ValueError(f"Empty key in assignment {item!r}")
+        assignments[clean_key] = val.strip()
+    return assignments
+
+
+def _handle_config_command(args: argparse.Namespace, *, console: Console) -> int:
+    project_dir = Path.cwd().resolve()
+    if args.config_action == "presets":
+        names = list_project_membrane_presets(project_dir)
+        if not names:
+            console.print("[yellow]No membrane presets found in ./presets/membranes/[/yellow]")
+        else:
+            console.print("[bold cyan]Membrane presets (./presets/membranes/):[/bold cyan]")
+            for name in names:
+                console.print(f"  - {name}")
+        return 0
+
+    cfg_path = project_dir / PROJECT_CONFIG_FILENAME
+    db_path = project_dir / PROJECT_DB_FILENAME
+    base_cfg = ConfigRepository.load_project_config(cfg_path)
+    _, factory = init_project_db(db_path, create_if_missing=False)
+
+    if args.config_action == "show":
+        raw_yaml = json.loads(ConfigRepository.load_project_yaml_json(cfg_path))
+        with session_scope(factory) as session:
+            _, entries = resolve_effective_config(
+                base_cfg,
+                raw_yaml_dict=raw_yaml,
+                session=session,
+                target_name=args.target,
+                frame_name=args.frame,
+                system_name=args.system,
+            )
+        scope_label = args.system or args.frame or args.target or base_cfg.project_id
+        render_resolved_config_table(
+            entries,
+            title=f"Effective Configuration: {scope_label}",
+            show_all=bool(args.show_all),
+            console=console,
+        )
+        return 0
+
+    scope_type, scope_name = _resolve_cli_config_scope(args)
+    if args.config_action == "set":
+        assignments = _parse_key_value_pairs(args.assignments)
+        with session_scope(factory) as session:
+            set_config_override(
+                session,
+                base_cfg,
+                scope_type=scope_type,
+                scope_name=scope_name,
+                assignments=assignments,
+            )
+        console.print(
+            f"[green]Saved {len(assignments)} override(s)[/green] on {scope_type} '{scope_name}'"
+        )
+        return 0
+
+    with session_scope(factory) as session:
+        removed = unset_config_override(
+            session,
+            scope_type=scope_type,
+            scope_name=scope_name,
+            keys=args.keys,
+        )
+    console.print(
+        f"[green]Removed {removed} override(s)[/green] from {scope_type} '{scope_name}'"
+    )
+    return 0
+
+
 def handle_project_command(
     args: argparse.Namespace, *, console: Console
 ) -> int:
@@ -472,6 +633,8 @@ def handle_project_command(
         )
     if args.subcommand == "reconcile":
         return _handle_reconcile_command(args, console=console)
+    if args.subcommand == "config":
+        return _handle_config_command(args, console=console)
     if args.subcommand == "tables":
         return _handle_tables_command(args, console=console)
     if args.subcommand == "tree":

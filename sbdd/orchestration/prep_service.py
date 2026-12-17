@@ -13,22 +13,30 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import csv
-from dataclasses import dataclass
 import itertools
 import json
 import math
-from pathlib import Path
 import sys
 import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Final, Literal
+
 from pydantic import BaseModel, ConfigDict
 from rdkit import Chem
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from sbdd.config import ConfigRepository, PipelineConfig, ProjectConfig, compute_param_hash
+from sbdd.config import (
+    ConfigRepository,
+    PipelineConfig,
+    ProjectConfig,
+    compute_param_hash,
+    resolve_effective_config,
+    resolve_frame_membrane,
+)
 from sbdd.config.project import PrepConfig
 from sbdd.db import (
     EpikRun,
@@ -61,7 +69,10 @@ from sbdd.orchestration.contracts import (
     TaskResult,
     TaskSpec,
 )
-from sbdd.orchestration.import_service import PROJECT_CONFIG_FILENAME, PROJECT_DB_FILENAME
+from sbdd.orchestration.import_service import (
+    PROJECT_CONFIG_FILENAME,
+    PROJECT_DB_FILENAME,
+)
 from sbdd.orchestration.registry import EngineRegistry
 from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
 from sbdd.orchestration.worker import execute_registered_task
@@ -214,6 +225,9 @@ class PlannedBranch:
     state_sdf_keys: tuple[str, ...]
     split_receipt_key: str
     prime_receipt_key: str | None
+    membrane_ppm_type: str | None = None
+    membrane_topo: Literal["in", "out"] | None = None
+    membrane_chains: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -489,6 +503,7 @@ def build_epik_task_specs(
     store: ArtifactStore,
     registry: EngineRegistry,
     prep_cfg: PrepConfig,
+    target_ph: float,
     urgent: bool,
 ) -> tuple[list[TaskSpec], list[ManifestEpikTask]]:
     """Builds Phase 1 aqueous Epik `TaskSpec`s and manifest entries for uncached substances."""
@@ -516,7 +531,7 @@ def build_epik_task_specs(
             config=EpikStatesTaskConfig(
                 outdir=".",
                 out_receipt="epik_states_receipt.tsv",
-                target_ph=prep_cfg.ph,
+                target_ph=target_ph,
                 ph_tolerance=prep_cfg.ph_tolerance,
                 max_states=prep_cfg.epik_max_states,
             ),
@@ -553,9 +568,16 @@ def _append_membrane_orient_steps(
     ext_prefix: str,
     current_complex_key: str,
     registry: EngineRegistry,
-    prep_cfg: PrepConfig,
     urgent: bool,
 ) -> tuple[str, str, str]:
+    if (
+        branch.membrane_ppm_type is None
+        or branch.membrane_topo is None
+        or branch.membrane_chains is None
+    ):
+        raise OrchestrationError(
+            f"Membrane branch '{branch.branch_frame_name}' is missing PPM type/topo/chains."
+        )
     ppm_id = f"ppm_{branch.branch_frame_name}"
     ppm_prefix = f"{b_prefix}/02_ppm"
     ppm_spec = _make_task_spec(
@@ -563,9 +585,9 @@ def _append_membrane_orient_steps(
         task_id=ppm_id,
         engine="ppm_immers",
         config=PpmImmersTaskConfig(
-            membrane_type=prep_cfg.membrane_type,
-            membrane_topo=prep_cfg.membrane_topo,
-            membrane_chains=prep_cfg.membrane_chains,
+            membrane_type=branch.membrane_ppm_type,
+            membrane_topo=branch.membrane_topo,
+            membrane_chains=branch.membrane_chains,
             out_id="ppm",
         ),
         inputs=[_make_input("pure_protein_pdb", f"{ext_prefix}/pure_protein.pdb", "pure_protein.pdb")],
@@ -663,6 +685,8 @@ def build_branch_dag_specs(
     *,
     registry: EngineRegistry,
     prep_cfg: PrepConfig,
+    target_ph: float,
+    prime_job_type: Literal["REAL_MIN", "ENERGY", "MIN"],
     urgent: bool,
 ) -> list[tuple[TaskSpec, tuple[str, ...]]]:
     """Constructs the exact multi-step receptor preparation DAG for one branch."""
@@ -699,7 +723,6 @@ def build_branch_dag_specs(
             ext_prefix=ext_prefix,
             current_complex_key=current_complex_key,
             registry=registry,
-            prep_cfg=prep_cfg,
             urgent=urgent,
         )
 
@@ -726,7 +749,7 @@ def build_branch_dag_specs(
         config=PrepWizardTaskConfig(
             subcommand="prepwizard",
             out_mae="prepared.mae",
-            target_ph=prep_cfg.ph,
+            target_ph=target_ph,
             min_rmsd=prep_cfg.minimize_rmsd,
             cap_termini=prep_cfg.cap_termini,
         ),
@@ -794,7 +817,7 @@ def build_branch_dag_specs(
             task_id=prm_id,
             engine="prime_mmgbsa",
             config=PrimeMmgbsaTaskConfig(
-                job_type=prep_cfg.prime_job_type,
+                job_type=prime_job_type,
                 job_id="prime",
                 membrane=branch.membrane,
             ),
@@ -813,6 +836,7 @@ def build_ligprep_batch_specs(
     store: ArtifactStore,
     registry: EngineRegistry,
     prep_cfg: PrepConfig,
+    target_ph: float,
     urgent: bool,
 ) -> tuple[list[TaskSpec], list[ManifestLigPrepBatch]]:
     """Builds interleaved batch LigPrep `TaskSpec`s with exact `{"name", "inchikey"}` JSON contracts."""
@@ -872,7 +896,7 @@ def build_ligprep_batch_specs(
             config=LigPrepTaskConfig(
                 outdir=".",
                 out_receipt="batch_prep_receipt.tsv",
-                target_ph=prep_cfg.ph,
+                target_ph=target_ph,
                 ph_tolerance=prep_cfg.ph_tolerance,
                 ff_version=prep_cfg.ligprep_ff_version,
                 max_states=prep_cfg.ligprep_max_states,
@@ -956,6 +980,9 @@ def _build_one_planned_branch(
     frame: ReceptorFrame,
     sys_obj: MdSystem | None,
     membrane: bool,
+    membrane_ppm_type: str | None,
+    membrane_topo: Literal["in", "out"] | None,
+    membrane_chains: str | None,
     ordered_poses: Sequence[StructuralPose],
     combo: Sequence[EpikStateEntry],
     choices_per_pose: Sequence[Sequence[EpikStateEntry]],
@@ -1077,6 +1104,9 @@ def _build_one_planned_branch(
         parent_frame_id=frame.parent_frame_id,
         source_cluster_id=frame.source_cluster_id,
         membrane=membrane,
+        membrane_ppm_type=membrane_ppm_type,
+        membrane_topo=membrane_topo,
+        membrane_chains=membrane_chains,
         raw_artifact_key=frame.artifact_key,
         is_branched=is_branched,
         has_ligand=has_ligand,
@@ -1094,6 +1124,7 @@ def _plan_receptor_branches(
     session: Session,
     store: ArtifactStore,
     *,
+    project_dir: Path,
     raw_frames: Sequence[ReceptorFrame],
     project_cfg: ProjectConfig,
     states_by_sub_id: dict[int, list[EpikStateEntry]],
@@ -1104,9 +1135,12 @@ def _plan_receptor_branches(
     planned_pose_names: set[str] = set()
 
     for frame in raw_frames:
-        resolved_t = project_cfg.resolve_target(frame.target.name)
-        t_prep = _require_prep_cfg(resolved_t.prep)
-        membrane = bool(resolved_t.md.membrane) if resolved_t.md is not None else False
+        resolved_cfg, _ = resolve_effective_config(
+            project_cfg, session=session, frame_name=frame.name
+        )
+        t_prep = _require_prep_cfg(resolved_cfg.prep)
+        mem_spec = resolve_frame_membrane(project_dir, frame)
+        membrane = mem_spec.is_membrane
         sys_obj = _get_single_raw_system(session, frame)
         ordered_poses = sorted(
             frame.structural_poses,
@@ -1128,6 +1162,9 @@ def _plan_receptor_branches(
                     frame=frame,
                     sys_obj=sys_obj,
                     membrane=membrane,
+                    membrane_ppm_type=mem_spec.preset.ppm_type if mem_spec.preset is not None else None,
+                    membrane_topo=mem_spec.topo,
+                    membrane_chains=mem_spec.chains,
                     ordered_poses=ordered_poses,
                     combo=combo,
                     choices_per_pose=choices_per_pose,
@@ -1838,7 +1875,7 @@ def run_prep(
                 session,
                 store,
                 sub_obj,
-                target_ph=prep_cfg.ph,
+                target_ph=project_cfg.conditions.ph,
                 ph_tol=prep_cfg.ph_tolerance,
                 max_states=prep_cfg.epik_max_states,
             )
@@ -1848,12 +1885,13 @@ def run_prep(
             store=store,
             registry=active_registry,
             prep_cfg=prep_cfg,
+            target_ph=project_cfg.conditions.ph,
             urgent=urgent,
         )
 
     if epik_specs:
         phase1_manifest = Phase1EpikManifest(
-            target_ph=prep_cfg.ph,
+            target_ph=project_cfg.conditions.ph,
             ph_tolerance=prep_cfg.ph_tolerance,
             max_states=prep_cfg.epik_max_states,
             epik_tasks=tuple(epik_manifest_entries),
@@ -1902,7 +1940,7 @@ def run_prep(
                 session,
                 store,
                 sub_obj,
-                target_ph=prep_cfg.ph,
+                target_ph=project_cfg.conditions.ph,
                 ph_tol=prep_cfg.ph_tolerance,
                 max_states=prep_cfg.epik_max_states,
             )
@@ -1914,18 +1952,24 @@ def run_prep(
         branches = _plan_receptor_branches(
             session,
             store,
+            project_dir=resolved_dir,
             raw_frames=raw_frames,
             project_cfg=project_cfg,
             states_by_sub_id=filtered_states,
         )
         all_dag_items: list[tuple[TaskSpec, tuple[str, ...]]] = []
         for br in branches:
-            t_prep = _require_prep_cfg(project_cfg.resolve_target(br.target_name).prep)
+            br_cfg, _ = resolve_effective_config(
+                project_cfg, session=session, target_name=br.target_name
+            )
+            t_prep = _require_prep_cfg(br_cfg.prep)
             all_dag_items.extend(
                 build_branch_dag_specs(
                     br,
                     registry=active_registry,
                     prep_cfg=t_prep,
+                    target_ph=br_cfg.conditions.ph,
+                    prime_job_type=br_cfg.prime_mmgbsa.job_type,
                     urgent=urgent,
                 )
             )
@@ -1934,6 +1978,7 @@ def run_prep(
             store=store,
             registry=active_registry,
             prep_cfg=prep_cfg,
+            target_ph=project_cfg.conditions.ph,
             urgent=urgent,
         )
         all_dag_items.extend((lp_spec, ()) for lp_spec in lp_specs)

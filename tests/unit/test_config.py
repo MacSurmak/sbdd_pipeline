@@ -1,361 +1,420 @@
-"""Comprehensive invariant, override, hashing, and fail-fast tests for sbdd.config."""
+"""Combat-grade unit tests for Config v2, membrane presets, DB overrides, and CLI."""
 
-import json
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
+
 import pytest
+import yaml
 from pydantic import ValidationError
 
+from sbdd.cli.main import dispatch
 from sbdd.config import (
-    DEFAULT_PIPELINE_CONFIG_PATH,
-    PIPELINE_CONFIG_ENV_VAR,
+    GMX_MINIM_FLAGS_DEFAULT,
+    GMX_OPC3_FLAGS_DEFAULT,
+    GMX_OPC_FLAGS_DEFAULT,
+    AnalysisConfig,
+    ConditionsConfig,
     ConfigRepository,
     DockingConfig,
     MdConfig,
-    MmpbsaConfig,
+    MembranePreset,
     PipelineConfig,
     PrepConfig,
     ProjectConfig,
-    SlurmClusterConfig,
-    StorageConfig,
     compute_param_hash,
+    copy_builtin_membrane_presets,
+    list_project_membrane_presets,
+    load_membrane_preset,
+    resolve_effective_config,
+    set_config_override,
+    unset_config_override,
 )
+from sbdd.db import init_project_db, session_scope
 from sbdd.domain.errors import ConfigurationError
+from sbdd.orchestration import import_receptor, init_project
+from sbdd.storage import NfsArtifactStore
 
-SHA256_HEX_LEN: Final[int] = 64
-EXPECTED_GAT1_PRODUCTION_NS: Final[float] = 200.0
-EXPECTED_DEFAULT_PRODUCTION_NS: Final[float] = 100.0
-EXPECTED_TIMESTEP_FS: Final[float] = 4.0
-EXPECTED_MEMBRANE_DIELECTRIC: Final[float] = 7.0
-EXPECTED_MAX_JOBS: Final[int] = 12
-
-VALID_PIPELINE_YAML: Final[str] = """
-schema_version: 2
-cluster_name: cranberry-slurm
-storage:
-  backend: nfs
-  nfs_root: /srv/sbdd_artifacts
-slurm:
-  partition: gpu
-  gres_gpu: gpu:1
-  max_concurrent_jobs: 12
-tools:
-  gromacs_bin: gmx
-  unidock_bin: unidock
-  conda_env: sbdd_env
-"""
-
-VALID_PROJECT_YAML: Final[str] = """
-schema_version: 2
-project_id: gat1_ryr2_campaign
-prep:
-  engine: schrodinger
-  ph: 7.4
-docking:
-  engine: unidock
-  search_mode: balance
-  autobox_add_angstrom: 4.0
-md:
-  engine: gromacs
-  forcefield_ligand: openff-2.2.0
-  timestep_fs: 4.0
-  hmr: true
-  production_ns: 100.0
-  chunk_ns: 25.0
-  replicates: 3
-  membrane: false
-mmpbsa:
-  method: gb
-  igb: 5
-targets:
-  - target_id: GAT1
-    receptor_path: /data/receptors/gat1.pdb
-    reference_ligand_path: /data/ligands/tiagabine.sdf
-    overrides:
-      md:
-        membrane: true
-        membrane_lipid: POPC
-        production_ns: 200.0
-      mmpbsa:
-        membrane_dielectric: 7.0
-  - target_id: RyR2
-    receptor_path: /data/receptors/ryr2.pdb
-"""
+_EXPECTED_DETAIL_NUM_MODES: Final[int] = 16
+_EXPECTED_DETAIL_REFINE_STEP: Final[int] = 5
+_EXPECTED_DOCK_BATCH_SIZE: Final[int] = 500
 
 
-# ---------------------------------------------------------------------------
-# 1. PipelineConfig (infrastructure schema & backend invariants)
-# ---------------------------------------------------------------------------
-
-
-def test_pipeline_config_valid_nfs_and_s3_and_frozen() -> None:
-    nfs_cfg = PipelineConfig(
-        cluster_name="lab-gpu",
-        storage=StorageConfig(backend="nfs", nfs_root=Path("/mnt/nfs/sbdd")),
-        slurm=SlurmClusterConfig(partition="gpu"),
+def _write_minimal_pdb(path: Path) -> None:
+    path.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C\n"
+        "ATOM      2  CA  GLY A   2       3.800   0.000   0.000  1.00 20.00           C\n"
+        "END\n",
+        encoding="utf-8",
     )
-    assert nfs_cfg.storage.backend == "nfs"
-    assert nfs_cfg.slurm.tmpdir_env_var == "SLURM_TMPDIR"
 
-    s3_cfg = PipelineConfig(
-        cluster_name="lab-rustfs",
-        storage=StorageConfig(
-            backend="s3",
-            s3_endpoint="https://s3.home.lab",
-            s3_bucket="sbdd-artifacts",
-        ),
-        slurm=SlurmClusterConfig(partition="gpu"),
+
+def _write_pipeline_yaml(tmp_path: Path) -> Path:
+    store_dir = tmp_path / "store"
+    store_dir.mkdir(exist_ok=True)
+    pipe_file = tmp_path / "pipeline.yaml"
+    pipe_file.write_text(
+        "schema_version: 2\n"
+        "cluster_name: test_cluster\n"
+        "storage:\n"
+        "  backend: nfs\n"
+        f"  nfs_root: {store_dir}\n"
+        "slurm:\n"
+        "  partition: main\n",
+        encoding="utf-8",
     )
-    assert s3_cfg.storage.s3_bucket == "sbdd-artifacts"
-
-    with pytest.raises(ValidationError):
-        setattr(nfs_cfg, "cluster_name", "mutated")
+    return pipe_file
 
 
-def test_pipeline_config_rejects_invalid_storage_and_extra_keys() -> None:
-    with pytest.raises(ValidationError, match="nfs_root is required"):
-        StorageConfig(backend="nfs")
+# 1. PipelineConfig tests
+def test_pipeline_config_loads_and_validates_nfs_and_s3(tmp_path: Path) -> None:
+    pipe_file = _write_pipeline_yaml(tmp_path)
+    cfg = ConfigRepository.load_pipeline_config(pipe_file)
+    assert cfg.cluster_name == "test_cluster"
+    assert cfg.storage.backend == "nfs"
+    assert cfg.slurm.partition == "main"
 
+    s3_cfg = PipelineConfig.model_validate(
+        {
+            "cluster_name": "rustfs_cluster",
+            "storage": {
+                "backend": "s3",
+                "s3_endpoint": "https://s3.internal",
+                "s3_bucket": "sbdd",
+            },
+            "slurm": {"partition": "gpu"},
+        }
+    )
+    assert s3_cfg.storage.s3_bucket == "sbdd"
+
+
+def test_pipeline_config_rejects_relative_nfs_root_and_missing_s3_fields() -> None:
     with pytest.raises(ValidationError, match="absolute path"):
-        StorageConfig(backend="nfs", nfs_root=Path("relative/path"))
-
-    with pytest.raises(ValidationError, match="s3_endpoint is required"):
-        StorageConfig(backend="s3", s3_bucket="sbdd")
-
-    with pytest.raises(ValidationError, match="s3_bucket is required"):
-        StorageConfig(backend="s3", s3_endpoint="https://s3.home.lab")
-
-    with pytest.raises(ValidationError):
         PipelineConfig.model_validate(
             {
-                "schema_version": 1,
-                "cluster_name": "old",
-                "storage": {"backend": "nfs", "nfs_root": "/mnt/nfs"},
-                "slurm": {"partition": "gpu"},
+                "cluster_name": "bad",
+                "storage": {"backend": "nfs", "nfs_root": "relative/path"},
+                "slurm": {"partition": "main"},
             }
         )
-
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="s3_endpoint"):
         PipelineConfig.model_validate(
             {
-                "cluster_name": "lab",
-                "unknown_typo_key": True,
-                "storage": {"backend": "nfs", "nfs_root": "/mnt/nfs"},
-                "slurm": {"partition": "gpu"},
+                "cluster_name": "bad",
+                "storage": {"backend": "s3"},
+                "slurm": {"partition": "main"},
             }
         )
 
 
-# ---------------------------------------------------------------------------
-# 2. ProjectConfig (per-target overrides, eager validation & fail-fast)
-# ---------------------------------------------------------------------------
-
-
-def test_project_config_resolves_membrane_vs_aqueous_targets_independently(
-    tmp_path: Path,
+# 2. Config v2 SOTA defaults, SSOT conditions, and derived physics invariants
+@pytest.mark.parametrize(
+    ("water", "expected_leaprc", "expected_box", "expected_gpu_flags"),
+    [
+        ("opc", "leaprc.water.opc", "OPCBOX", GMX_OPC_FLAGS_DEFAULT),
+        ("opc3", "leaprc.water.opc3", "OPC3BOX", GMX_OPC3_FLAGS_DEFAULT),
+    ],
+)
+def test_conditions_water_derives_leaprc_box_and_safe_gmx_flags(
+    water: Literal["opc", "opc3"],
+    expected_leaprc: str,
+    expected_box: str,
+    expected_gpu_flags: str,
 ) -> None:
-    proj_file = tmp_path / "project.yaml"
-    proj_file.write_text(VALID_PROJECT_YAML, encoding="utf-8")
+    cond = ConditionsConfig(water=water)
+    assert cond.water_leaprc == expected_leaprc
+    assert cond.water_box == expected_box
+    assert cond.default_gmx_gpu_flags == expected_gpu_flags
 
-    cfg = ConfigRepository.load_project_config(proj_file)
-    gat1 = cfg.resolve_target("GAT1")
-    ryr2 = cfg.resolve_target("RyR2")
-
-    assert gat1.md is not None
-    assert gat1.md.membrane is True
-    assert gat1.md.membrane_lipid == "POPC"
-    assert gat1.md.production_ns == EXPECTED_GAT1_PRODUCTION_NS
-    assert gat1.md.timestep_fs == EXPECTED_TIMESTEP_FS
-    assert gat1.mmpbsa is not None
-    assert gat1.mmpbsa.membrane_dielectric == EXPECTED_MEMBRANE_DIELECTRIC
-
-    assert ryr2.md is not None
-    assert ryr2.md.membrane is False
-    assert ryr2.md.membrane_lipid is None
-    assert ryr2.md.production_ns == EXPECTED_DEFAULT_PRODUCTION_NS
-    assert ryr2.mmpbsa is not None
-    assert ryr2.mmpbsa.membrane_dielectric is None
-
-    with pytest.raises(KeyError, match="Unknown target_id"):
-        cfg.resolve_target("NON_EXISTENT")
+    md = MdConfig()
+    minim, eq, prod = md.effective_gmx_flags(cond)
+    assert minim == GMX_MINIM_FLAGS_DEFAULT
+    assert eq == expected_gpu_flags
+    assert prod == expected_gpu_flags
+    if water == "opc":
+        assert "-update gpu" not in prod
+    else:
+        assert "-update gpu" in prod
 
 
-def test_project_config_eagerly_rejects_invalid_merged_overrides() -> None:
-    # Override turns membrane=True without specifying membrane_lipid -> fail at load
-    with pytest.raises(ValidationError, match="membrane_lipid is required"):
-        ProjectConfig.model_validate(
-            {
-                "project_id": "bad_mem",
-                "md": {"membrane": False, "production_ns": 100.0, "chunk_ns": 25.0},
-                "targets": [
-                    {
-                        "target_id": "GAT1",
-                        "receptor_path": "/data/gat1.pdb",
-                        "overrides": {"md": {"membrane": True}},
-                    }
-                ],
-            }
-        )
+@pytest.mark.parametrize(
+    ("search_mode", "explicit_refine", "expected_refine"),
+    [
+        ("detail", None, 5),
+        ("balance", None, 3),
+        ("fast", None, 3),
+        ("detail", 8, 8),
+    ],
+)
+def test_docking_config_sota_defaults_and_refine_step(
+    search_mode: Literal["fast", "balance", "detail"],
+    explicit_refine: int | None,
+    expected_refine: int,
+) -> None:
+    cfg = DockingConfig(search_mode=search_mode, refine_step=explicit_refine)
+    assert cfg.effective_refine_step == expected_refine
 
-    # Override sets chunk_ns > production_ns -> fail at load
-    with pytest.raises(ValidationError, match="cannot exceed"):
-        ProjectConfig.model_validate(
-            {
-                "project_id": "bad_chunk",
-                "md": {"production_ns": 50.0, "chunk_ns": 25.0},
-                "targets": [
-                    {
-                        "target_id": "GAT1",
-                        "receptor_path": "/data/gat1.pdb",
-                        "overrides": {"md": {"chunk_ns": 75.0}},
-                    }
-                ],
-            }
-        )
-
-    # Override references unconfigured stage -> fail at load
-    with pytest.raises(ValidationError, match="stage is not configured"):
-        ProjectConfig.model_validate(
-            {
-                "project_id": "orphan_override",
-                "targets": [
-                    {
-                        "target_id": "GAT1",
-                        "receptor_path": "/data/gat1.pdb",
-                        "overrides": {"md": {"production_ns": 50.0}},
-                    }
-                ],
-            }
-        )
+    default_dock = DockingConfig()
+    assert default_dock.search_mode == "detail"
+    assert default_dock.num_modes == _EXPECTED_DETAIL_NUM_MODES
+    assert default_dock.effective_refine_step == _EXPECTED_DETAIL_REFINE_STEP
+    assert default_dock.batch_size == _EXPECTED_DOCK_BATCH_SIZE
 
 
-@pytest.mark.parametrize("bad_id", ["", "   ", "bad space", "-leading", "GAT1/v2"])
-def test_project_config_rejects_invalid_identifiers(bad_id: str) -> None:
+def test_md_and_analysis_physics_invariants_and_fail_fast() -> None:
+    md = MdConfig()
+    assert md.protein_forcefield == "leaprc.protein.ff19SB"
+    assert md.ligand_forcefield == "openff-2.3.0"
+    assert md.hmr is True
+    assert md.hmr_mode == "spectral"
+    assert md.dt_ps == pytest.approx(0.004)
+    assert md.effective_disp_corr(is_membrane=True) == "no"
+    assert md.effective_disp_corr(is_membrane=False) == "EnerPres"
+
+    analysis = AnalysisConfig()
+    assert analysis.effective_mmpbsa_method(is_membrane=True) == "pb"
+    assert analysis.effective_mmpbsa_method(is_membrane=False) == "gb"
+
+    with pytest.raises(ValidationError, match="without HMR enabled"):
+        MdConfig(hmr=False, dt_ps=0.004)
+    with pytest.raises(ValidationError, match="chunk_size_ns"):
+        MdConfig(total_time_ns=10.0, chunk_size_ns=20.0)
     with pytest.raises(ValidationError):
-        ProjectConfig.model_validate(
-            {
-                "project_id": bad_id,
-                "targets": [{"target_id": "T1", "receptor_path": "/data/t1.pdb"}],
-            }
-        )
+        PrepConfig(ph_tolerance=0.0)
 
 
-def test_project_config_rejects_duplicates_legacy_enabled_and_bad_bounds() -> None:
-    # Duplicate target_id
-    with pytest.raises(ValidationError, match="Duplicate target_id"):
-        ProjectConfig.model_validate(
-            {
-                "project_id": "dup_test",
-                "targets": [
-                    {"target_id": "GAT1", "receptor_path": "/a.pdb"},
-                    {"target_id": "GAT1", "receptor_path": "/b.pdb"},
-                ],
-            }
-        )
+def test_project_config_concise_yaml_has_zero_junk_keys() -> None:
+    cfg = ProjectConfig(project_id="ryanozole_v2")
+    concise = cfg.to_concise_yaml_dict()
+    assert set(concise.keys()) == {
+        "project_id",
+        "conditions",
+        "docking",
+        "prime_mmgbsa",
+        "md",
+        "analysis",
+    }
+    for forbidden in ("schema_version", "mode", "membrane", "targets"):
+        assert forbidden not in concise
+    md_block = concise["md"]
+    assert isinstance(md_block, dict)
+    assert "restraint_forces" not in md_block
+    assert "salt_conc" not in md_block
 
-    # Legacy v1 `enabled: true` flag must be rejected by extra="forbid"
-    with pytest.raises(ValidationError):
-        DockingConfig.model_validate({"engine": "unidock", "enabled": True})
+    # Round-trip validation
+    reloaded = ProjectConfig.model_validate(concise)
+    assert reloaded == cfg
 
-    # Invalid physical bounds
-    with pytest.raises(ValidationError, match="positive"):
-        DockingConfig(box_dims_angstrom=(20.0, 0.0, 20.0))
-    with pytest.raises(ValidationError):
-        PrepConfig(ph=14.5)
-    with pytest.raises(ValidationError):
-        MdConfig(timestep_fs=6.0)
-    with pytest.raises(ValidationError):
-        MmpbsaConfig(start_fraction=1.0)
-
-
-# ---------------------------------------------------------------------------
-# 3. compute_param_hash (determinism, key-order invariance & sensitivity)
-# ---------------------------------------------------------------------------
+    # Rejects legacy junk keys fail-fast
+    for bad_key, bad_val in [
+        ("schema_version", 2),
+        ("mode", "screening"),
+        ("membrane", "er_membrane"),
+        ("targets", []),
+    ]:
+        with pytest.raises(ValidationError):
+            ProjectConfig.model_validate({"project_id": "bad", bad_key: bad_val})
 
 
-def test_param_hash_order_invariance_and_sensitivity(tmp_path: Path) -> None:
+def test_param_hash_is_deterministic_across_yaml_key_order(tmp_path: Path) -> None:
     yaml_a = tmp_path / "a.yaml"
     yaml_b = tmp_path / "b.yaml"
     yaml_a.write_text(
-        "schema_version: 2\nproject_id: p1\ntargets:\n  - target_id: T1\n    receptor_path: /r.pdb\ndocking:\n  engine: unidock\n  search_mode: balance\n  num_modes: 9\n",
+        "project_id: hash_test\nconditions:\n  ph: 7.4\n  water: opc\n",
         encoding="utf-8",
     )
     yaml_b.write_text(
-        "docking:\n  num_modes: 9\n  search_mode: balance\n  engine: unidock\ntargets:\n  - receptor_path: /r.pdb\n    target_id: T1\nproject_id: p1\nschema_version: 2\n",
+        "conditions:\n  water: opc\n  ph: 7.400000\nproject_id: hash_test\n",
         encoding="utf-8",
     )
-
     cfg_a = ConfigRepository.load_project_config(yaml_a)
     cfg_b = ConfigRepository.load_project_config(yaml_b)
-
-    hash_a = compute_param_hash(cfg_a)
-    hash_b = compute_param_hash(cfg_b)
-    assert len(hash_a) == SHA256_HEX_LEN
-    assert hash_a == hash_b
-
-    # Mutating one parameter changes the hash
-    md_310 = MdConfig(temperature_kelvin=310.0)
-    md_300 = MdConfig(temperature_kelvin=300.0)
-    assert compute_param_hash(md_310) != compute_param_hash(md_300)
-
-
-# ---------------------------------------------------------------------------
-# 4. ConfigRepository (env resolution, YAML errors & JSON Schema export)
-# ---------------------------------------------------------------------------
-
-
-def test_repository_env_resolution_and_loading(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv(PIPELINE_CONFIG_ENV_VAR, raising=False)
-    assert (
-        ConfigRepository.resolve_pipeline_config_path() == DEFAULT_PIPELINE_CONFIG_PATH
+    assert compute_param_hash(cfg_a) == compute_param_hash(cfg_b)
+    assert compute_param_hash(ConditionsConfig(water="opc")) != compute_param_hash(
+        ConditionsConfig(water="opc3")
     )
 
-    cfg_path = tmp_path / "pipeline.yaml"
-    cfg_path.write_text(VALID_PIPELINE_YAML, encoding="utf-8")
-    monkeypatch.setenv(PIPELINE_CONFIG_ENV_VAR, str(cfg_path))
-    assert ConfigRepository.resolve_pipeline_config_path() == cfg_path
 
-    explicit = tmp_path / "other.yaml"
-    assert ConfigRepository.resolve_pipeline_config_path(explicit) == explicit
+# 3. Membrane presets in project folder
+def test_init_copies_membrane_presets_and_detects_live_edits(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    init_project(proj, project_id="ryr2_proj")
 
-    loaded = ConfigRepository.load_pipeline_config()
-    assert loaded.cluster_name == "cranberry-slurm"
-    assert loaded.slurm.max_concurrent_jobs == EXPECTED_MAX_JOBS
+    presets = list_project_membrane_presets(proj)
+    assert presets == ["er_membrane", "mom", "plasma_mammalian", "popc_simple"]
+
+    er_preset, sha_before = load_membrane_preset(proj, "er_membrane")
+    assert er_preset.ppm_type == "ERm"
+
+    # Live edit inside project folder immediately takes effect and changes digest
+    er_path = proj / "presets" / "membranes" / "er_membrane.yaml"
+    er_path.write_text(
+        er_path.read_text(encoding="utf-8").replace("54:25:10:5:6", "50:30:10:5:5"),
+        encoding="utf-8",
+    )
+    er_updated, sha_after = load_membrane_preset(proj, "er_membrane")
+    assert er_updated.lipids.upper_leaflet.ratio == "50:30:10:5:5"
+    assert sha_after != sha_before
+
+    # Re-running copy without force preserves user edit
+    copy_builtin_membrane_presets(proj, force=False)
+    er_preserved, sha_preserved = load_membrane_preset(proj, "er_membrane")
+    assert er_preserved.lipids.upper_leaflet.ratio == "50:30:10:5:5"
+    assert sha_preserved == sha_after
 
 
-def test_repository_export_json_schemas(tmp_path: Path) -> None:
-    p_schema, proj_schema = ConfigRepository.export_json_schemas(tmp_path / "schemas")
-    assert p_schema.exists()
-    assert proj_schema.exists()
-
-    p_doc = json.loads(p_schema.read_text(encoding="utf-8"))
-    proj_doc = json.loads(proj_schema.read_text(encoding="utf-8"))
-    assert "cluster_name" in p_doc["properties"]
-    assert "targets" in proj_doc["properties"]
-
-
-def test_repository_fail_fast_configuration_errors(tmp_path: Path) -> None:
+def test_membrane_preset_rejects_bad_ppm_code_and_mismatched_ratios(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match=r"Invalid PPM 3\.0 membrane code"):
+        MembranePreset.model_validate(
+            {
+                "ppm_type": "FAKE_MEM",
+                "lipids": {
+                    "upper_leaflet": {"composition": "POPC", "ratio": "1"},
+                    "lower_leaflet": {"composition": "POPC", "ratio": "1"},
+                },
+            }
+        )
+    with pytest.raises(ValidationError, match="same non-zero number"):
+        MembranePreset.model_validate(
+            {
+                "ppm_type": "PMm",
+                "lipids": {
+                    "upper_leaflet": {"composition": "POPC:POPE", "ratio": "1"},
+                    "lower_leaflet": {"composition": "POPC", "ratio": "1"},
+                },
+            }
+        )
     with pytest.raises(ConfigurationError, match="not found"):
-        ConfigRepository.load_project_config(tmp_path / "missing.yaml")
+        load_membrane_preset(tmp_path, "missing_preset")
 
-    empty_file = tmp_path / "empty.yaml"
-    empty_file.write_text("", encoding="utf-8")
-    with pytest.raises(ConfigurationError, match="empty"):
-        ConfigRepository.load_project_config(empty_file)
 
-    bad_yaml = tmp_path / "bad.yaml"
-    bad_yaml.write_text("project_id: [unclosed", encoding="utf-8")
-    with pytest.raises(ConfigurationError, match="Invalid YAML syntax"):
-        ConfigRepository.load_project_config(bad_yaml)
+# 4. Explicit --membrane on import + DB hierarchical overrides + CLI `sbdd config`
+def test_explicit_membrane_import_db_overrides_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pipe_file = _write_pipeline_yaml(tmp_path)
+    proj = tmp_path / "campaign"
+    proj.mkdir()
+    pdb_file = tmp_path / "ryr2.pdb"
+    _write_minimal_pdb(pdb_file)
 
-    list_root = tmp_path / "list.yaml"
-    list_root.write_text("- item1\n- item2\n", encoding="utf-8")
-    with pytest.raises(ConfigurationError, match="YAML mapping"):
-        ConfigRepository.load_project_config(list_root)
+    assert dispatch(["init", str(proj), "--name", "ryr2_v2"]) == 0
+    monkeypatch.chdir(proj)
 
-    invalid_schema = tmp_path / "invalid_schema.yaml"
-    invalid_schema.write_text("project_id: ok\ntargets: []\n", encoding="utf-8")
-    with pytest.raises(ConfigurationError, match="validation failed"):
-        ConfigRepository.load_project_config(invalid_schema)
+    # Membrane target import with strict --membrane + --chains + --topo
+    assert (
+        dispatch(
+            [
+                "add",
+                "receptor",
+                str(pdb_file),
+                "--target",
+                "RyR2",
+                "--frame",
+                "ryr2_f1",
+                "--membrane",
+                "er_membrane",
+                "--chains",
+                "A,B,C,D",
+                "--topo",
+                "in",
+                "--config",
+                str(pipe_file),
+            ]
+        )
+        == 0
+    )
+
+    # Fail-fast negative cases
+    store = NfsArtifactStore(root_dir=tmp_path / "store")
+    with pytest.raises(ValueError, match="--chains and --topo cannot be specified"):
+        import_receptor(
+            proj,
+            store,
+            pdb_path=pdb_file,
+            target_name="SolubleBad",
+            membrane_preset="none",
+            membrane_chains="A",
+        )
+    with pytest.raises(ValueError, match="--chains is required"):
+        import_receptor(
+            proj,
+            store,
+            pdb_path=pdb_file,
+            target_name="MemBad",
+            membrane_preset="er_membrane",
+            membrane_topo="in",
+        )
+
+    # Verify tree displays membrane preset + chains + topo
+    capsys.readouterr()
+    assert dispatch(["tree"]) == 0
+    tree_out = capsys.readouterr().out
+    assert "membrane: er_membrane | chains: A,B,C,D | topo: in" in tree_out
+
+    # Set hierarchical DB overrides (target -> system) via CLI
+    assert dispatch(["config", "set", "--target", "RyR2", "conditions.ph=7.0"]) == 0
+    assert (
+        dispatch(
+            [
+                "config",
+                "set",
+                "--system",
+                "ryr2_f1",
+                "conditions.water=opc3",
+                "md.total_time_ns=500",
+            ]
+        )
+        == 0
+    )
+
+    # Verify effective resolution cascades target -> frame -> system
+    base_cfg = ConfigRepository.load_project_config(proj / "project.yaml")
+    raw_yaml = yaml.safe_load((proj / "project.yaml").read_text(encoding="utf-8"))
+    _, factory = init_project_db(proj / "sbdd_state.db", create_if_missing=False)
+    with session_scope(factory) as session:
+        eff_cfg, entries = resolve_effective_config(
+            base_cfg,
+            raw_yaml_dict=raw_yaml,
+            session=session,
+            system_name="ryr2_f1",
+        )
+        assert eff_cfg.conditions.ph == pytest.approx(7.0)
+        assert eff_cfg.conditions.water == "opc3"
+        assert eff_cfg.md.total_time_ns == pytest.approx(500.0)
+        entry_map = {e.dotted_key: e for e in entries}
+        assert entry_map["conditions.ph"].source == "db:target:RyR2"
+        assert entry_map["conditions.water"].source == "db:system:ryr2_f1"
+        assert entry_map["conditions.salt_conc"].source == "project.yaml"
+
+        # Invalid override rejected fail-fast before DB write
+        with pytest.raises(ConfigurationError, match="Override validation failed"):
+            set_config_override(
+                session,
+                base_cfg,
+                scope_type="system",
+                scope_name="ryr2_f1",
+                assignments={"conditions.water": "tip3p"},
+            )
+
+        removed = unset_config_override(
+            session,
+            scope_type="system",
+            scope_name="ryr2_f1",
+            keys=["conditions.water"],
+        )
+        assert removed == 1
+
+    # CLI `sbdd config show` and `sbdd config presets`
+    capsys.readouterr()
+    assert dispatch(["config", "show", "--system", "ryr2_f1"]) == 0
+    show_out = capsys.readouterr().out
+    assert "db:target:RyR2" in show_out
+    assert "500.0" in show_out
+
+    capsys.readouterr()
+    assert dispatch(["config", "presets"]) == 0
+    presets_out = capsys.readouterr().out
+    assert "er_membrane" in presets_out

@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import re
 import subprocess
 import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Final, TypeAlias
+
+import yaml
 from rdkit import Chem
 from sqlalchemy.orm import Session
-import yaml
 
-from sbdd.config import ProjectConfig
-from sbdd.config.pipeline import PipelineConfig
+from sbdd.config import (
+    SOLUBLE_MEMBRANE_TOKEN,
+    PipelineConfig,
+    ProjectConfig,
+    copy_builtin_membrane_presets,
+    load_membrane_preset,
+)
 from sbdd.db import (
     ProjectTreeSnapshot,
     StructuralPose,
@@ -131,65 +137,13 @@ def _project_paths(project_dir: Path) -> tuple[Path, Path, Path]:
     return resolved, resolved / PROJECT_CONFIG_FILENAME, resolved / PROJECT_DB_FILENAME
 
 
-def _build_default_project_dict(
-    *,
-    project_id: str,
-    targets: list[dict[str, str]],
-) -> dict[str, int | str | list[dict[str, str]] | dict[str, str | float | int | bool]]:
-    return {
-        "schema_version": 2,
-        "project_id": project_id,
-        "prep": {
-            "engine": "schrodinger",
-            "ph": 7.4,
-            "ph_tolerance": 0.5,
-            "keep_waters_within_angstrom": 5.0,
-            "cap_termini": True,
-        },
-        "docking": {
-            "engine": "unidock",
-            "search_mode": "balance",
-            "scoring": "vina",
-            "refine_step": 5,
-            "num_modes": 9,
-            "energy_range": 3.0,
-            "epik_penalties": True,
-            "autobox_add_angstrom": 4.0,
-            "seed": 42,
-        },
-        "md": {
-            "engine": "gromacs",
-            "forcefield_protein": "amber14sb",
-            "forcefield_ligand": "openff-2.2.0",
-            "water_model": "tip3p",
-            "ionic_strength_molar": 0.15,
-            "temperature_kelvin": 310.0,
-            "pressure_bar": 1.0,
-            "timestep_fs": 4.0,
-            "hmr": True,
-            "production_ns": 100.0,
-            "chunk_ns": 25.0,
-            "replicates": 3,
-            "membrane": False,
-        },
-        "mmpbsa": {
-            "method": "gb",
-            "igb": 5,
-            "saltcon_molar": 0.15,
-            "start_fraction": 0.5,
-            "stride": 10,
-        },
-        "targets": targets,
-    }
-
-
 def init_project(
     project_dir: Path,
     *,
     project_id: str | None = None,
     force: bool = False,
 ) -> ProjectInitResult:
-    """Initializes a v2 project directory (`project.yaml` + 3NF SQLite `sbdd_state.db`)."""
+    """Initializes a v2 project directory (`project.yaml`, `./presets/membranes/`, and 3NF SQLite)."""
     resolved_dir, cfg_path, db_path = _project_paths(project_dir)
     if not resolved_dir.exists():
         raise FileNotFoundError(
@@ -205,9 +159,10 @@ def init_project(
         fallback="sbdd_project",
     )
     init_project_db(db_path, create_if_missing=True)
+    copy_builtin_membrane_presets(resolved_dir, force=force)
 
     if not cfg_path.exists() or force:
-        payload = _build_default_project_dict(project_id=resolved_pid, targets=[])
+        payload = ProjectConfig(project_id=resolved_pid).to_concise_yaml_dict()
         cfg_path.write_text(
             yaml.safe_dump(payload, sort_keys=False), encoding="utf-8"
         )
@@ -270,32 +225,35 @@ def extract_heterogen_with_schrodinger(
         )
 
 
-def _sync_target_in_project_yaml(
-    cfg_path: Path,
+def _validate_membrane_import_args(
+    project_dir: Path,
     *,
-    target_name: str,
-    receptor_path: Path,
-    reference_ligand_path: Path | None,
-) -> None:
-    if not cfg_path.exists():
-        return
-    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        return
-    targets = list(raw.get("targets") or [])
-    if not any(
-        isinstance(t, dict) and t.get("target_id") == target_name for t in targets
-    ):
-        entry: dict[str, str] = {
-            "target_id": target_name,
-            "receptor_path": str(receptor_path),
-        }
-        if reference_ligand_path is not None:
-            entry["reference_ligand_path"] = str(reference_ligand_path)
-        targets.append(entry)
-        raw["targets"] = targets
-        ProjectConfig.model_validate(raw)
-        cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    membrane_preset: str,
+    membrane_chains: str | None,
+    membrane_topo: str | None,
+) -> tuple[str | None, str | None, str | None]:
+    cleaned = membrane_preset.strip()
+    if not cleaned:
+        raise ValueError(
+            "FATAL: --membrane is required (use '--membrane none' for soluble proteins "
+            "or '--membrane <preset>' from ./presets/membranes/)."
+        )
+    if cleaned == SOLUBLE_MEMBRANE_TOKEN:
+        if membrane_chains is not None or membrane_topo is not None:
+            raise ValueError(
+                "FATAL: --chains and --topo cannot be specified when --membrane is 'none'."
+            )
+        return None, None, None
+    load_membrane_preset(project_dir, cleaned)
+    if membrane_chains is None or not membrane_chains.strip():
+        raise ValueError(
+            f"FATAL: --chains is required when --membrane is {cleaned!r} (e.g. --chains A,B,C,D)."
+        )
+    if membrane_topo not in ("in", "out"):
+        raise ValueError(
+            f"FATAL: --topo must be 'in' or 'out' when --membrane is {cleaned!r}, got {membrane_topo!r}."
+        )
+    return cleaned, membrane_chains.strip(), membrane_topo
 
 
 def _extract_and_register_heterogen_group(
@@ -398,6 +356,9 @@ def import_receptor(
     ligand_resname: str | None = None,
     cofactor_resnames: Sequence[str] = (),
     ion_resnames: Sequence[str] = (),
+    membrane_preset: str = SOLUBLE_MEMBRANE_TOKEN,
+    membrane_chains: str | None = None,
+    membrane_topo: str | None = None,
     fasta_path: Path | None = None,
     reference_ligand_path: Path | None = None,
     schrodinger_bin: str = DEFAULT_SCHRODINGER_BIN,
@@ -409,7 +370,13 @@ def import_receptor(
     detection (`broken` vs `raw`), FASTA clamping, CCD bond extraction of declared
     ligand/cofactors/ions into `StructuralPose(chain_id, resnum)`, and raw `MdSystem`.
     """
-    _, cfg_path, db_path = _project_paths(project_dir)
+    resolved_dir, _, db_path = _project_paths(project_dir)
+    mem_preset, mem_chains, mem_topo = _validate_membrane_import_args(
+        resolved_dir,
+        membrane_preset=membrane_preset,
+        membrane_chains=membrane_chains,
+        membrane_topo=membrane_topo,
+    )
     src_struct = pdb_path.expanduser().resolve()
     if not src_struct.is_file() or src_struct.stat().st_size == 0:
         raise FileNotFoundError(f"Receptor file not found or empty: {src_struct}")
@@ -452,6 +419,9 @@ def import_receptor(
                 name=target_name,
                 reference_sequence=ref_seq,
                 description=f"Target {target_name}",
+                membrane_preset=mem_preset,
+                membrane_chains=mem_chains,
+                membrane_topo=mem_topo,
             )
             has_ref_seq = bool(target.reference_sequence)
 
@@ -469,6 +439,9 @@ def import_receptor(
                     source_type=source_type,
                     state=initial_state,
                     artifact_key=art_ref.key,
+                    membrane_preset=mem_preset,
+                    membrane_chains=mem_chains,
+                    membrane_topo=mem_topo,
                 )
 
                 main_lig_pose: StructuralPose | None = None
@@ -544,17 +517,7 @@ def import_receptor(
                     )
                 )
 
-    ref_lig_resolved = (
-        reference_ligand_path.expanduser().resolve()
-        if reference_ligand_path is not None
-        else None
-    )
-    _sync_target_in_project_yaml(
-        cfg_path,
-        target_name=target_name,
-        receptor_path=src_struct,
-        reference_ligand_path=ref_lig_resolved,
-    )
+    _ = reference_ligand_path
     return ImportedReceptorResult(
         target_name=target_name,
         has_reference_sequence=has_ref_seq,

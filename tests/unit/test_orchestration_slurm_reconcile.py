@@ -1,12 +1,13 @@
 """Combat-grade tests for SlurmEngine (stdin #! script), physical cache delta, worker bridge & invariants."""
 
 import hashlib
-from pathlib import Path
 import stat
 import sys
+from pathlib import Path
 from typing import Final
-from pydantic import BaseModel, ValidationError
+
 import pytest
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 
 from sbdd.config import DockingConfig, MdConfig, SlurmClusterConfig, compute_param_hash
@@ -114,11 +115,11 @@ class _EchoDockAdapter(EngineAdapter):
 
 def test_scientific_invariants_4fs_requires_hmr_no_legacy_engines_and_float_hash() -> None:
     # 4.0 fs without HMR MUST fail-fast (LINCS/SHAKE blow-up guard)
-    with pytest.raises(ValidationError, match="requires md.hmr=True"):
-        MdConfig(timestep_fs=4.0, hmr=False)
+    with pytest.raises(ValidationError, match="without HMR enabled"):
+        MdConfig(dt_ps=0.004, hmr=False)
 
     # 2.0 fs without HMR is physically valid
-    valid_2fs = MdConfig(timestep_fs=2.0, hmr=False)
+    valid_2fs = MdConfig(dt_ps=0.002, hmr=False)
     assert valid_2fs.hmr is False
 
     # Legacy glide/gnina MUST be rejected in core DockingConfig
@@ -126,8 +127,8 @@ def test_scientific_invariants_4fs_requires_hmr_no_legacy_engines_and_float_hash
         DockingConfig.model_validate({"engine": "glide"})
 
     # Float-noise invariance in compute_param_hash (6-decimal normalization)
-    cfg_a = DockingConfig(autobox_add_angstrom=4.0)
-    cfg_b = DockingConfig(autobox_add_angstrom=4.0000000001)
+    cfg_a = DockingConfig(autobox_add=4.0)
+    cfg_b = DockingConfig(autobox_add=4.0000000001)
     assert compute_param_hash(cfg_a) == compute_param_hash(cfg_b)
 
 

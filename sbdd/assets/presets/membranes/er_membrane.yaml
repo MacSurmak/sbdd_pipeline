@@ -1,0 +1,14 @@
+ppm_type: ERm
+lipids:
+  upper_leaflet:
+    composition: POPC:POPE:POPI:POPS:CHL1
+    ratio: "54:25:10:5:6"
+  lower_leaflet:
+    composition: POPC:POPE:POPI:POPS:CHL1
+    ratio: "54:25:10:5:6"
+padding:
+  lipid_padding: 10.0
+  box_padding: 15.0
+packing:
+  nloop: 30
+  nloop_all: 100

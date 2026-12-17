@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import stat
 import sys
+from pathlib import Path
 from typing import Final
+
 import pytest
 from rdkit import Chem
 from rdkit.Chem import rdDistGeom
@@ -513,12 +514,6 @@ def test_run_prep_slurm_membrane_dag_has_ppm_orient_and_apply_membrane_dependenc
     proj_dir.mkdir(exist_ok=True)
     init_project(proj_dir, project_id="mem_dag")
 
-    cfg_p = proj_dir / "project.yaml"
-    cfg_p.write_text(
-        cfg_p.read_text(encoding="utf-8").replace("membrane: false", "membrane: true\n  membrane_lipid: POPC"),
-        encoding="utf-8",
-    )
-
     pdb_path = tmp_path / "gat1.pdb"
     _write_holo_pdb(pdb_path)
     import_receptor(
@@ -527,6 +522,9 @@ def test_run_prep_slurm_membrane_dag_has_ppm_orient_and_apply_membrane_dependenc
         pdb_path=pdb_path,
         target_name="GAT1",
         frame_name="gat1_f1",
+        membrane_preset="plasma_mammalian",
+        membrane_chains="A",
+        membrane_topo="in",
         ligand_resname="LIG",
         heterogen_extractor=lambda _r, _t, out: _write_3d_sdf(out, "CC(=O)O", "LIG"),
     )
@@ -544,7 +542,7 @@ def test_run_prep_slurm_membrane_dag_has_ppm_orient_and_apply_membrane_dependenc
         st.state = "ready"
         st.sdf_artifact_key = st_ref.key
         register_artifact(session, st_ref, kind="epik_state_sdf")
-        er = EpikRun(substance_id=sub.id, target_ph=7.4, ph_tolerance=0.5, max_states=16)
+        er = EpikRun(substance_id=sub.id, target_ph=7.4, ph_tolerance=1.0, max_states=16)
         session.add(er)
         session.flush()
         session.add(
@@ -639,6 +637,8 @@ def test_commit33_audit_fixes_source_type_and_bad_valence_sdf(
                 "RYR2",
                 "--source-type",
                 "af3",
+                "--membrane",
+                "none",
                 "--config",
                 str(pipe_cfg),
             ]
