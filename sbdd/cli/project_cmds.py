@@ -14,6 +14,7 @@ from sbdd.cli.views import (
     render_prep_summary_table,
     render_project_status,
     render_project_tree,
+    render_substance_lineage,
     render_resolved_config_table,
 )
 from sbdd.config import (
@@ -32,6 +33,7 @@ from sbdd.orchestration import (
     SlurmEngine,
     SlurmJobSubmission,
     get_project_tree_snapshot,
+    get_substance_lineage,
     import_fasta,
     import_ligands,
     import_receptor,
@@ -220,7 +222,17 @@ def register_project_subcommands(
 
     _register_config_subcommands(subparsers)
 
-    subparsers.add_parser("tree", help="Display 3NF relational lineage tree")
+    p_tree = subparsers.add_parser("tree", help="Display 3NF relational lineage tree")
+    p_tree.add_argument(
+        "--library",
+        default=None,
+        help="Expand and inspect all substances in a specific screening Library",
+    )
+    p_tree.add_argument(
+        "--substance",
+        default=None,
+        help="Inspect full 3NF lineage and docking cache for a Substance name or InChIKey",
+    )
     subparsers.add_parser("status", help="Display project entity counts")
 
 
@@ -642,8 +654,23 @@ def handle_project_command(
     if args.subcommand == "tables":
         return _handle_tables_command(args, console=console)
     if args.subcommand == "tree":
-        snap = get_project_tree_snapshot(Path.cwd().resolve())
-        render_project_tree(snap, project_name=Path.cwd().resolve().name, console=console)
+        proj_dir = Path.cwd().resolve()
+        if args.substance:
+            lineage = get_substance_lineage(proj_dir, args.substance)
+            if lineage is None:
+                console.print(
+                    f"[bold red]Substance '{args.substance}' not found in database.[/bold red]"
+                )
+                return 1
+            render_substance_lineage(lineage, console=console)
+            return 0
+        snap = get_project_tree_snapshot(proj_dir, library=args.library)
+        render_project_tree(
+            snap,
+            project_name=proj_dir.name,
+            console=console,
+            library_filter=args.library,
+        )
         return 0
     if args.subcommand == "status":
         snap = get_project_tree_snapshot(Path.cwd().resolve())

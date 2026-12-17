@@ -13,6 +13,7 @@ from sbdd.db.models import (
     DockingPose,
     DockingRun,
     DockingRunPose,
+    EpikRunState,
     Library,
     MdSystem,
     ReceptorFrame,
@@ -21,6 +22,7 @@ from sbdd.db.models import (
     SubstanceState,
     Target,
     TrajectoryChunk,
+    library_substances,
 )
 from sbdd.domain.errors import DatabaseError
 from sbdd.storage.protocol import ArtifactRef
@@ -52,6 +54,139 @@ class PoseTreeSummary:
     formal_charge: int
 
 
+AUTO_EXPAND_LIBRARY_MAX_SUBSTANCES: int = 5
+
+
+@dataclass(frozen=True, slots=True)
+class TrajectoryReplicateSummary:
+    """Aggregated MD trajectory replicate status inside an MdSystem."""
+
+    replicate: int
+    chunk_count: int
+    total_ns: float
+    latest_status: str
+
+
+@dataclass(frozen=True, slots=True)
+class MmpbsaReplicateSummary:
+    """Per-replicate MM-PBSA free energy record inside an MdSystem."""
+
+    replicate: int
+    delta_g_mean: float
+    delta_g_sem: float
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterBasinSummary:
+    """Conformational macro-basin summary inside a ClusteringRun."""
+
+    cluster_rank: int
+    population_fraction: float
+    frame_count: int
+    medoid_replicate: int
+    medoid_time_ns: float
+
+
+@dataclass(frozen=True, slots=True)
+class ClusteringRunSummary:
+    """Conformational clustering run attached to an MdSystem."""
+
+    name: str
+    algorithm: str
+    feature_group: str
+    align_group: str
+    clusters: tuple[ClusterBasinSummary, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MdSystemTreeSummary:
+    """Read-only summary of a physical MdSystem with Prime MM-GBSA and MD/analysis children."""
+
+    system_id: int
+    name: str
+    state: str
+    frame_name: str
+    ligand_desc: str | None
+    cofactor_names: tuple[str, ...]
+    membrane: bool
+    epik_state_penalty: float | None = None
+    prime_mmgbsa_dg: float | None = None
+    prime_lig_strain: float | None = None
+    prime_total_dg: float | None = None
+    trajectories: tuple[TrajectoryReplicateSummary, ...] = ()
+    mmpbsa_replicates: tuple[MmpbsaReplicateSummary, ...] = ()
+    clustering_runs: tuple[ClusteringRunSummary, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SubstanceStateTreeSummary:
+    """Read-only summary of a SubstanceState microstate (charge, Epik, topology, poses)."""
+
+    state_hash: str
+    state: str
+    formal_charge: int
+    isomeric_smiles: str
+    forcefield: str | None = None
+    charge_method: str | None = None
+    has_topology: bool = False
+    epik_target_ph: float | None = None
+    epik_penalty: float | None = None
+    epik_pop_pct: float | None = None
+    pose_labels: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SubstanceTreeSummary:
+    """Read-only summary of a Substance and its 3D microstates."""
+
+    substance_id: int
+    name: str
+    inchikey: str
+    smiles: str
+    substance_type: str
+    state: str
+    states: tuple[SubstanceStateTreeSummary, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryDockingEvalSummary:
+    """Per-run docking evaluation coverage for a screening Library."""
+
+    run_name: str
+    substance_count: int
+    mode_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class DockingRunFrameStat:
+    """Per-frame docking breakdown inside a DockingRun."""
+
+    frame_name: str
+    substance_count: int
+    mode_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class SubstanceDockingCacheSummary:
+    """Cached 3NF DockingPose summary grouped by (frame, engine, param_hash)."""
+
+    frame_name: str
+    engine: str
+    param_hash_short: str
+    mode_count: int
+    best_vina_affinity: float
+    best_insitu_rmsd: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class SubstanceLineageSnapshot:
+    """Targeted lineage snapshot for `sbdd tree --substance <name|inchikey>`."""
+
+    substance: SubstanceTreeSummary
+    library_names: tuple[str, ...]
+    docking_entries: tuple[SubstanceDockingCacheSummary, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class FrameTreeSummary:
     """Read-only summary of a ReceptorFrame and its structural heterogen poses."""
@@ -62,6 +197,7 @@ class FrameTreeSummary:
     state: str
     artifact_key: str
     structural_poses: tuple[PoseTreeSummary, ...]
+    parent_frame_id: int | None = None
     membrane_preset: str | None = None
     membrane_chains: str | None = None
     membrane_topo: str | None = None
@@ -69,12 +205,13 @@ class FrameTreeSummary:
 
 @dataclass(frozen=True, slots=True)
 class TargetTreeSummary:
-    """Read-only summary of a Target and its ReceptorFrames."""
+    """Read-only summary of a Target, its ReceptorFrames, and its Physical Systems."""
 
     target_id: int
     name: str
     has_reference_sequence: bool
     frames: tuple[FrameTreeSummary, ...]
+    md_systems: tuple[MdSystemTreeSummary, ...] = ()
     membrane_preset: str | None = None
     membrane_chains: str | None = None
     membrane_topo: str | None = None
@@ -82,21 +219,28 @@ class TargetTreeSummary:
 
 @dataclass(frozen=True, slots=True)
 class LibraryTreeSummary:
-    """Read-only summary of a screening Library."""
+    """Read-only summary of a screening Library with evaluation stats and optional expansion."""
 
     library_id: int
     name: str
     substance_count: int
+    ready_count: int = 0
+    raw_count: int = 0
+    docking_evals: tuple[LibraryDockingEvalSummary, ...] = ()
+    substances: tuple[SubstanceTreeSummary, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class DockingRunSummary:
-    """Read-only summary of a DockingRun."""
+    """Read-only summary of a DockingRun with per-frame breakdown."""
 
     run_id: int
     name: str
     mode: str
     pose_count: int
+    frame_count: int = 0
+    substance_count: int = 0
+    frame_stats: tuple[DockingRunFrameStat, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +254,7 @@ class ProjectTreeSnapshot:
     total_substance_states: int
     total_md_systems: int
     total_artifacts: int
+    structural_substances: tuple[SubstanceTreeSummary, ...] = ()
 
 
 def upsert_config_snapshot(
@@ -587,8 +732,205 @@ def create_docking_run(
     return run
 
 
-def query_project_tree_snapshot(session: Session) -> ProjectTreeSnapshot:
-    """Builds a complete read-only 3NF snapshot of targets, frames, poses, libraries, and runs."""
+def _build_substance_summary(
+    session: Session, sub: Substance
+) -> SubstanceTreeSummary:
+    state_summaries: list[SubstanceStateTreeSummary] = []
+    for st in sorted(sub.states, key=lambda item: item.state_hash):
+        latest_ers = session.scalar(
+            select(EpikRunState)
+            .where(EpikRunState.substance_state_id == st.id)
+            .order_by(EpikRunState.id.desc())
+            .limit(1)
+        )
+        pose_labels = tuple(
+            f"{p.name} ({p.origin}, state={p.state}) in {p.receptor_frame.name}"
+            for p in sorted(st.structural_poses, key=lambda item: item.name)
+        )
+        state_summaries.append(
+            SubstanceStateTreeSummary(
+                state_hash=st.state_hash,
+                state=st.state,
+                formal_charge=st.formal_charge,
+                isomeric_smiles=st.isomeric_smiles,
+                forcefield=st.forcefield,
+                charge_method=st.charge_method,
+                has_topology=bool(st.mol2_artifact_key and st.frcmod_artifact_key),
+                epik_target_ph=(
+                    float(latest_ers.epik_run.target_ph)
+                    if latest_ers is not None
+                    else None
+                ),
+                epik_penalty=(
+                    float(latest_ers.state_penalty) if latest_ers is not None else None
+                ),
+                epik_pop_pct=(
+                    float(latest_ers.population_pct) if latest_ers is not None else None
+                ),
+                pose_labels=pose_labels,
+            )
+        )
+    return SubstanceTreeSummary(
+        substance_id=sub.id,
+        name=sub.name,
+        inchikey=sub.inchikey,
+        smiles=sub.smiles,
+        substance_type=sub.substance_type,
+        state=sub.state,
+        states=tuple(state_summaries),
+    )
+
+
+def _build_md_system_summary(
+    session: Session, sys_obj: MdSystem
+) -> MdSystemTreeSummary:
+    ligand_desc: str | None = None
+    if sys_obj.ligand_state_id is not None:
+        lig_state = session.get(SubstanceState, sys_obj.ligand_state_id)
+        if lig_state is not None:
+            q_str = (
+                f"q={lig_state.formal_charge:+d}"
+                if lig_state.formal_charge != 0
+                else "neutral"
+            )
+            ligand_desc = f"{lig_state.substance.name} ({lig_state.state_hash[:8]}, {q_str})"
+
+    cofactor_names = tuple(
+        sorted(c.name for c in sys_obj.cofactors)
+    )
+
+    chunks_by_rep: dict[int, list[TrajectoryChunk]] = {}
+    for ch in sys_obj.chunks:
+        chunks_by_rep.setdefault(ch.replicate, []).append(ch)
+    traj_summaries: list[TrajectoryReplicateSummary] = []
+    for rep in sorted(chunks_by_rep):
+        rep_chunks = sorted(chunks_by_rep[rep], key=lambda item: item.chunk_index)
+        total_ns = max((c.end_ns for c in rep_chunks), default=0.0)
+        traj_summaries.append(
+            TrajectoryReplicateSummary(
+                replicate=rep,
+                chunk_count=len(rep_chunks),
+                total_ns=float(total_ns),
+                latest_status=rep_chunks[-1].status,
+            )
+        )
+
+    mmpbsa_summaries = tuple(
+        MmpbsaReplicateSummary(
+            replicate=m.replicate,
+            delta_g_mean=float(m.delta_g_mean),
+            delta_g_sem=float(m.delta_g_sem),
+        )
+        for m in sorted(sys_obj.mmpbsa_replicates, key=lambda item: item.replicate)
+    )
+
+    clustering_summaries = tuple(
+        ClusteringRunSummary(
+            name=cr.name,
+            algorithm=cr.algorithm,
+            feature_group=cr.feature_group,
+            align_group=cr.align_group,
+            clusters=tuple(
+                ClusterBasinSummary(
+                    cluster_rank=cl.cluster_rank,
+                    population_fraction=float(cl.population_fraction),
+                    frame_count=cl.frame_count,
+                    medoid_replicate=cl.medoid_replicate,
+                    medoid_time_ns=float(cl.medoid_time_ns),
+                )
+                for cl in sorted(cr.clusters, key=lambda item: item.cluster_rank)
+            ),
+        )
+        for cr in sorted(sys_obj.clustering_runs, key=lambda item: item.created_at)
+    )
+
+    return MdSystemTreeSummary(
+        system_id=sys_obj.id,
+        name=sys_obj.name,
+        state=sys_obj.state,
+        frame_name=sys_obj.receptor_frame.name,
+        ligand_desc=ligand_desc,
+        cofactor_names=cofactor_names,
+        membrane=bool(sys_obj.membrane),
+        epik_state_penalty=sys_obj.epik_state_penalty,
+        prime_mmgbsa_dg=sys_obj.prime_mmgbsa_dg,
+        prime_lig_strain=sys_obj.prime_lig_strain,
+        prime_total_dg=sys_obj.prime_total_dg,
+        trajectories=tuple(traj_summaries),
+        mmpbsa_replicates=mmpbsa_summaries,
+        clustering_runs=clustering_summaries,
+    )
+
+
+def _build_docking_run_summaries(session: Session) -> tuple[DockingRunSummary, ...]:
+    run_rows = session.scalars(select(DockingRun).order_by(DockingRun.id.asc())).all()
+    summaries: list[DockingRunSummary] = []
+    for run in run_rows:
+        frame_subs: dict[str, set[int]] = {}
+        frame_modes: dict[str, int] = {}
+        all_subs: set[int] = set()
+        for link in run.run_poses:
+            dp = link.docking_pose
+            f_name = dp.receptor_frame.name
+            frame_subs.setdefault(f_name, set()).add(dp.substance_id)
+            frame_modes[f_name] = frame_modes.get(f_name, 0) + 1
+            all_subs.add(dp.substance_id)
+        f_stats = tuple(
+            DockingRunFrameStat(
+                frame_name=f_name,
+                substance_count=len(frame_subs[f_name]),
+                mode_count=frame_modes[f_name],
+            )
+            for f_name in sorted(frame_subs)
+        )
+        summaries.append(
+            DockingRunSummary(
+                run_id=run.id,
+                name=run.name,
+                mode=run.mode,
+                pose_count=len(run.run_poses),
+                frame_count=len(frame_subs),
+                substance_count=len(all_subs),
+                frame_stats=f_stats,
+            )
+        )
+    return tuple(summaries)
+
+
+def _query_library_docking_evals(
+    session: Session, library_id: int
+) -> tuple[LibraryDockingEvalSummary, ...]:
+    stmt = (
+        select(
+            DockingRun.name,
+            func.count(func.distinct(DockingPose.substance_id)),
+            func.count(DockingPose.id),
+        )
+        .join(DockingRunPose, DockingRunPose.docking_run_id == DockingRun.id)
+        .join(DockingPose, DockingPose.id == DockingRunPose.docking_pose_id)
+        .join(
+            library_substances,
+            library_substances.c.substance_id == DockingPose.substance_id,
+        )
+        .where(library_substances.c.library_id == library_id)
+        .group_by(DockingRun.id, DockingRun.name)
+        .order_by(DockingRun.id.asc())
+    )
+    rows = session.execute(stmt).all()
+    return tuple(
+        LibraryDockingEvalSummary(
+            run_name=str(r[0]),
+            substance_count=int(r[1]),
+            mode_count=int(r[2]),
+        )
+        for r in rows
+    )
+
+
+def query_project_tree_snapshot(
+    session: Session, *, library_filter: str | None = None
+) -> ProjectTreeSnapshot:
+    """Builds a complete read-only 3NF snapshot of targets, systems, libraries, and runs."""
     target_rows = session.scalars(select(Target).order_by(Target.name.asc())).all()
     targets: list[TargetTreeSummary] = []
     for t in target_rows:
@@ -614,43 +956,76 @@ def query_project_tree_snapshot(session: Session) -> ProjectTreeSnapshot:
                     state=f.state,
                     artifact_key=f.artifact_key,
                     structural_poses=poses,
+                    parent_frame_id=f.parent_frame_id,
                     membrane_preset=f.membrane_preset,
                     membrane_chains=f.membrane_chains,
                     membrane_topo=f.membrane_topo,
                 )
             )
+        md_systems = tuple(
+            _build_md_system_summary(session, s)
+            for s in sorted(t.md_systems, key=lambda item: item.name)
+        )
         targets.append(
             TargetTreeSummary(
                 target_id=t.id,
                 name=t.name,
                 has_reference_sequence=bool(t.reference_sequence),
                 frames=tuple(frames),
+                md_systems=md_systems,
                 membrane_preset=t.membrane_preset,
                 membrane_chains=t.membrane_chains,
                 membrane_topo=t.membrane_topo,
             )
         )
 
-    lib_rows = session.scalars(select(Library).order_by(Library.name.asc())).all()
-    libraries = tuple(
-        LibraryTreeSummary(
-            library_id=lib.id,
-            name=lib.name,
-            substance_count=len(lib.substances),
+    clean_lib_filter = library_filter.strip() if library_filter else None
+    lib_stmt = select(Library).order_by(Library.name.asc())
+    if clean_lib_filter:
+        lib_stmt = lib_stmt.where(Library.name == clean_lib_filter)
+    lib_rows = session.scalars(lib_stmt).all()
+
+    libraries: list[LibraryTreeSummary] = []
+    for lib in lib_rows:
+        subs_sorted = sorted(lib.substances, key=lambda item: item.name)
+        total_cnt = len(subs_sorted)
+        ready_cnt = sum(1 for s in subs_sorted if s.state == "ready")
+        raw_cnt = sum(1 for s in subs_sorted if s.state == "raw")
+        should_expand = bool(clean_lib_filter) or (
+            total_cnt <= AUTO_EXPAND_LIBRARY_MAX_SUBSTANCES
         )
-        for lib in lib_rows
+        expanded_subs = (
+            tuple(_build_substance_summary(session, s) for s in subs_sorted)
+            if should_expand
+            else ()
+        )
+        libraries.append(
+            LibraryTreeSummary(
+                library_id=lib.id,
+                name=lib.name,
+                substance_count=total_cnt,
+                ready_count=ready_cnt,
+                raw_count=raw_cnt,
+                docking_evals=_query_library_docking_evals(session, lib.id),
+                substances=expanded_subs,
+            )
+        )
+
+    structural_sub_ids_stmt = (
+        select(SubstanceState.substance_id)
+        .join(StructuralPose, StructuralPose.substance_state_id == SubstanceState.id)
+        .distinct()
+    )
+    structural_subs_rows = session.scalars(
+        select(Substance)
+        .where(Substance.id.in_(structural_sub_ids_stmt))
+        .order_by(Substance.name.asc())
+    ).all()
+    structural_substances = tuple(
+        _build_substance_summary(session, s) for s in structural_subs_rows
     )
 
-    run_rows = session.scalars(select(DockingRun).order_by(DockingRun.id.asc())).all()
-    docking_runs = tuple(
-        DockingRunSummary(
-            run_id=r.id,
-            name=r.name,
-            mode=r.mode,
-            pose_count=len(r.run_poses),
-        )
-        for r in run_rows
-    )
+    docking_runs = _build_docking_run_summaries(session)
 
     total_substances = int(session.scalar(select(func.count(Substance.id))) or 0)
     total_states = int(session.scalar(select(func.count(SubstanceState.id))) or 0)
@@ -659,14 +1034,69 @@ def query_project_tree_snapshot(session: Session) -> ProjectTreeSnapshot:
 
     return ProjectTreeSnapshot(
         targets=tuple(targets),
-        libraries=libraries,
+        libraries=tuple(libraries),
         docking_runs=docking_runs,
         total_substances=total_substances,
         total_substance_states=total_states,
         total_md_systems=total_md_systems,
         total_artifacts=total_artifacts,
+        structural_substances=structural_substances,
     )
 
+
+def query_substance_lineage(
+    session: Session, query: str
+) -> SubstanceLineageSnapshot | None:
+    """Looks up a single Substance by exact name or InChIKey with full lineage and docking cache."""
+    token = query.strip()
+    if not token:
+        return None
+    sub = session.scalar(
+        select(Substance).where(
+            (Substance.name == token) | (Substance.inchikey == token)
+        )
+    )
+    if sub is None:
+        return None
+
+    lib_names = tuple(sorted(lib.name for lib in sub.libraries))
+    d_poses = session.scalars(
+        select(DockingPose)
+        .where(DockingPose.substance_id == sub.id)
+        .order_by(
+            DockingPose.receptor_frame_id.asc(),
+            DockingPose.engine.asc(),
+            DockingPose.param_hash.asc(),
+            DockingPose.mode_index.asc(),
+        )
+    ).all()
+
+    grouped: dict[tuple[str, str, str], list[DockingPose]] = {}
+    for dp in d_poses:
+        key = (dp.receptor_frame.name, dp.engine, dp.param_hash[:12])
+        grouped.setdefault(key, []).append(dp)
+
+    dock_entries: list[SubstanceDockingCacheSummary] = []
+    for (f_name, eng, p_short), modes in grouped.items():
+        best_mode = min(modes, key=lambda m: (m.vina_affinity, m.mode_index))
+        rmsd_vals = [m.insitu_rmsd for m in modes if m.insitu_rmsd is not None]
+        best_rmsd = min(rmsd_vals) if rmsd_vals else None
+        dock_entries.append(
+            SubstanceDockingCacheSummary(
+                frame_name=f_name,
+                engine=eng,
+                param_hash_short=p_short,
+                mode_count=len(modes),
+                best_vina_affinity=float(best_mode.vina_affinity),
+                best_insitu_rmsd=float(best_rmsd) if best_rmsd is not None else None,
+            )
+        )
+
+    return SubstanceLineageSnapshot(
+        substance=_build_substance_summary(session, sub),
+        library_names=lib_names,
+        docking_entries=tuple(dock_entries),
+    )
 
 def list_config_overrides(
     session: Session,

@@ -24,11 +24,13 @@ from sbdd.config import (
 )
 from sbdd.db import (
     ProjectTreeSnapshot,
+    SubstanceLineageSnapshot,
     StructuralPose,
     get_or_create_target,
     init_project_db,
     load_substance_name_to_inchikey,
     query_project_tree_snapshot,
+    query_substance_lineage,
     register_artifact,
     session_scope,
     update_target_sequence,
@@ -770,9 +772,21 @@ def import_ligands(
     )
 
 
-def get_project_tree_snapshot(project_dir: Path) -> ProjectTreeSnapshot:
+def get_project_tree_snapshot(
+    project_dir: Path, *, library: str | None = None
+) -> ProjectTreeSnapshot:
     """Loads a read-only 3NF relational snapshot for `sbdd tree` and `sbdd status`."""
     _, _, db_path = _project_paths(project_dir)
     _, factory = init_project_db(db_path, create_if_missing=False)
     with session_scope(factory) as session:
-        return query_project_tree_snapshot(session)
+        return query_project_tree_snapshot(session, library_filter=library)
+
+
+def get_substance_lineage(
+    project_dir: Path, query: str
+) -> SubstanceLineageSnapshot | None:
+    """Loads targeted 3NF lineage for `sbdd tree --substance <name|inchikey>`."""
+    _, _, db_path = _project_paths(project_dir)
+    _, factory = init_project_db(db_path, create_if_missing=False)
+    with session_scope(factory) as session:
+        return query_substance_lineage(session, query)
