@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import subprocess
+from pathlib import Path
 from typing import Final
+
 import pytest
 from pydantic import ValidationError
 from rdkit import Chem
@@ -13,8 +14,15 @@ from sqlalchemy import select
 
 from sbdd.cli.main import dispatch
 from sbdd.config import DockingConfig
-from sbdd.db import MdSystem, ReceptorFrame, StructuralPose, Substance, Target, init_project_db, session_scope
-from sbdd.domain.errors import OrchestrationError
+from sbdd.db import (
+    MdSystem,
+    ReceptorFrame,
+    StructuralPose,
+    Substance,
+    Target,
+    init_project_db,
+    session_scope,
+)
 from sbdd.domain.chem.identity import get_mol_identity
 from sbdd.domain.chem.structure import (
     align_and_clamp_sequence,
@@ -22,13 +30,14 @@ from sbdd.domain.chem.structure import (
     enumerate_heterogen_instances,
     sanitize_and_split_models,
 )
-from sbdd.orchestration.import_service import extract_heterogen_with_schrodinger
+from sbdd.domain.errors import OrchestrationError
 from sbdd.orchestration import (
     import_fasta,
     import_ligands,
     import_receptor,
     init_project,
 )
+from sbdd.orchestration.import_service import extract_heterogen_with_schrodinger
 from sbdd.storage import NfsArtifactStore
 
 _EXPECTED_TWO_MODELS: Final[int] = 2
@@ -96,7 +105,7 @@ def test_docking_config_aligned_with_unidock_and_rejects_dead_exhaustiveness() -
         num_modes=12,
         energy_range=4.0,
         epik_penalties=True,
-        autobox_add_angstrom=5.0,
+        autobox_add=5.0,
         seed=123,
     )
     assert cfg.search_mode == "detail"
@@ -287,15 +296,12 @@ def test_import_ligands_salt_dedup_invalid_smiles_and_enantiomer_title_collision
 
     smi_path = tmp_path / "salts.smi"
     smi_path.write_text(
-        "\n".join(
-            [
-                "CC(=O)O acetic_acid",
-                "CC(=O)[O-].[Na+] sodium_acetate",
-                "NOT_A_VALID_SMILES broken_mol",
-                "CCO ethanol",
-            ]
-        )
-        + "\n",
+        (
+            "CC(=O)O acetic_acid\n"
+            "CC(=O)[O-].[Na+] sodium_acetate\n"
+            "NOT_A_VALID_SMILES broken_mol\n"
+            "CCO ethanol\n"
+        ),
         encoding="utf-8",
     )
     smi_res = import_ligands(proj, store, input_path=smi_path, library_name="salts")
@@ -354,6 +360,8 @@ def test_cli_init_add_broken_receptor_fasta_tree_and_status(
                 "GAT1",
                 "--frame",
                 "gat1_broken",
+                "--membrane",
+                "none",
                 "--config",
                 str(pipeline_yaml),
             ]

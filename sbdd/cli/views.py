@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+
 from rich.console import Console
 from rich.table import Table
 from rich.tree import Tree
 
+from sbdd.config import CONCISE_DISPLAY_KEYS, ResolvedConfigEntry
 from sbdd.db import ProjectTreeSnapshot
 from sbdd.orchestration.docking_service import DockingTableRow
 from sbdd.orchestration.prep_service import PrepSummaryRow
@@ -30,7 +32,14 @@ def render_project_tree(
             if t.has_reference_sequence
             else "[yellow]pending FASTA[/yellow]"
         )
-        t_node = t_branch.add(f"[bold green]{t.name}[/bold green] ({seq_badge})")
+        if t.membrane_preset is not None:
+            mem_badge = (
+                f"[blue]membrane: {t.membrane_preset} | "
+                f"chains: {t.membrane_chains} | topo: {t.membrane_topo}[/blue]"
+            )
+        else:
+            mem_badge = "[dim]soluble[/dim]"
+        t_node = t_branch.add(f"[bold green]{t.name}[/bold green] ({seq_badge}, {mem_badge})")
         if not t.frames:
             t_node.add("[dim](no frames)[/dim]")
         for f in t.frames:
@@ -174,3 +183,30 @@ def render_docking_table(
             r.param_hash[:12],
         )
     out.print(table)
+
+
+def render_resolved_config_table(
+    entries: Sequence[ResolvedConfigEntry],
+    *,
+    title: str,
+    show_all: bool,
+    console: Console,
+) -> None:
+    """Renders effective resolved configuration parameters with their source attribution."""
+    table = Table(title=title, show_header=True, header_style="bold cyan")
+    table.add_column("Parameter", style="bold")
+    table.add_column("Value")
+    table.add_column("Source", style="dim")
+
+    for entry in entries:
+        if not show_all and entry.dotted_key not in CONCISE_DISPLAY_KEYS and entry.source == "default":
+            continue
+        src_style = "green" if entry.source.startswith("db:") else (
+            "yellow" if entry.source == "project.yaml" else "dim"
+        )
+        table.add_row(
+            entry.dotted_key,
+            str(entry.value),
+            f"[{src_style}]{entry.source}[/{src_style}]",
+        )
+    console.print(table)

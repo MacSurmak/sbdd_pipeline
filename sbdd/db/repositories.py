@@ -2,11 +2,13 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from sbdd.db.models import (
     Artifact,
+    ConfigOverride,
     ConfigSnapshot,
     DockingPose,
     DockingRun,
@@ -60,6 +62,9 @@ class FrameTreeSummary:
     state: str
     artifact_key: str
     structural_poses: tuple[PoseTreeSummary, ...]
+    membrane_preset: str | None = None
+    membrane_chains: str | None = None
+    membrane_topo: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +75,9 @@ class TargetTreeSummary:
     name: str
     has_reference_sequence: bool
     frames: tuple[FrameTreeSummary, ...]
+    membrane_preset: str | None = None
+    membrane_chains: str | None = None
+    membrane_topo: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,18 +173,32 @@ def get_or_create_target(
     name: str,
     reference_sequence: str | None = None,
     description: str | None = None,
+    membrane_preset: str | None = None,
+    membrane_chains: str | None = None,
+    membrane_topo: str | None = None,
 ) -> Target:
     """Fetches or creates a biological Target by unique name."""
     existing = session.scalar(select(Target).where(Target.name == name))
     if existing is not None:
+        changed = False
         if existing.reference_sequence is None and reference_sequence is not None:
             existing.reference_sequence = reference_sequence
+            changed = True
+        if membrane_preset is not None:
+            existing.membrane_preset = membrane_preset
+            existing.membrane_chains = membrane_chains
+            existing.membrane_topo = membrane_topo
+            changed = True
+        if changed:
             session.flush()
         return existing
     target = Target(
         name=name,
         reference_sequence=reference_sequence,
         description=description,
+        membrane_preset=membrane_preset,
+        membrane_chains=membrane_chains,
+        membrane_topo=membrane_topo,
     )
     session.add(target)
     session.flush()
@@ -203,6 +225,9 @@ def upsert_receptor_frame(
     source_type: str,
     state: str,
     artifact_key: str,
+    membrane_preset: str | None = None,
+    membrane_chains: str | None = None,
+    membrane_topo: str | None = None,
 ) -> tuple[ReceptorFrame, bool]:
     """Creates or updates a ReceptorFrame by unique name. Returns `(frame, created)`."""
     existing = session.scalar(select(ReceptorFrame).where(ReceptorFrame.name == name))
@@ -211,6 +236,9 @@ def upsert_receptor_frame(
         existing.source_type = source_type
         existing.state = state
         existing.artifact_key = artifact_key
+        existing.membrane_preset = membrane_preset
+        existing.membrane_chains = membrane_chains
+        existing.membrane_topo = membrane_topo
         session.flush()
         return existing, False
 
@@ -220,6 +248,9 @@ def upsert_receptor_frame(
         source_type=source_type,
         state=state,
         artifact_key=artifact_key,
+        membrane_preset=membrane_preset,
+        membrane_chains=membrane_chains,
+        membrane_topo=membrane_topo,
     )
     session.add(frame)
     session.flush()
@@ -576,6 +607,9 @@ def query_project_tree_snapshot(session: Session) -> ProjectTreeSnapshot:
                     state=f.state,
                     artifact_key=f.artifact_key,
                     structural_poses=poses,
+                    membrane_preset=f.membrane_preset,
+                    membrane_chains=f.membrane_chains,
+                    membrane_topo=f.membrane_topo,
                 )
             )
         targets.append(
@@ -584,6 +618,9 @@ def query_project_tree_snapshot(session: Session) -> ProjectTreeSnapshot:
                 name=t.name,
                 has_reference_sequence=bool(t.reference_sequence),
                 frames=tuple(frames),
+                membrane_preset=t.membrane_preset,
+                membrane_chains=t.membrane_chains,
+                membrane_topo=t.membrane_topo,
             )
         )
 
@@ -622,3 +659,75 @@ def query_project_tree_snapshot(session: Session) -> ProjectTreeSnapshot:
         total_md_systems=total_md_systems,
         total_artifacts=total_artifacts,
     )
+
+
+def list_config_overrides(
+    session: Session,
+    *,
+    scope_type: str,
+    scope_id: int,
+) -> list[ConfigOverride]:
+    """Returns all DB config overrides for a specific (scope_type, scope_id) ordered by key."""
+    return list(
+        session.scalars(
+            select(ConfigOverride)
+            .where(
+                ConfigOverride.scope_type == scope_type,
+                ConfigOverride.scope_id == scope_id,
+            )
+            .order_by(ConfigOverride.dotted_key.asc())
+        ).all()
+    )
+
+
+def upsert_config_override(
+    session: Session,
+    *,
+    scope_type: str,
+    scope_id: int,
+    dotted_key: str,
+    value_json: str,
+) -> ConfigOverride:
+    """Inserts or updates a single DB config override."""
+    existing = session.scalar(
+        select(ConfigOverride).where(
+            ConfigOverride.scope_type == scope_type,
+            ConfigOverride.scope_id == scope_id,
+            ConfigOverride.dotted_key == dotted_key,
+        )
+    )
+    if existing is not None:
+        existing.value_json = value_json
+        session.flush()
+        return existing
+    row = ConfigOverride(
+        scope_type=scope_type,
+        scope_id=scope_id,
+        dotted_key=dotted_key,
+        value_json=value_json,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def delete_config_override(
+    session: Session,
+    *,
+    scope_type: str,
+    scope_id: int,
+    dotted_key: str,
+) -> bool:
+    """Deletes a single DB config override. Returns True if a row was removed."""
+    existing = session.scalar(
+        select(ConfigOverride).where(
+            ConfigOverride.scope_type == scope_type,
+            ConfigOverride.scope_id == scope_id,
+            ConfigOverride.dotted_key == dotted_key,
+        )
+    )
+    if existing is None:
+        return False
+    session.delete(existing)
+    session.flush()
+    return True

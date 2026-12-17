@@ -1,0 +1,14 @@
+ppm_type: PMm
+lipids:
+  upper_leaflet:
+    composition: POPC:POPE:CHL1
+    ratio: "5:4:1"
+  lower_leaflet:
+    composition: POPC:POPE:POPS:CHL1
+    ratio: "4:4:1:1"
+padding:
+  lipid_padding: 10.0
+  box_padding: 15.0
+packing:
+  nloop: 30
+  nloop_all: 100

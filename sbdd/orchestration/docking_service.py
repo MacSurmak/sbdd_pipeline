@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from pathlib import Path
 import sys
 import tempfile
-from typing import Final, Literal, Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Final, Literal
+
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -48,7 +50,10 @@ from sbdd.orchestration.contracts import (
     TaskResult,
     TaskSpec,
 )
-from sbdd.orchestration.import_service import PROJECT_CONFIG_FILENAME, PROJECT_DB_FILENAME
+from sbdd.orchestration.import_service import (
+    PROJECT_CONFIG_FILENAME,
+    PROJECT_DB_FILENAME,
+)
 from sbdd.orchestration.registry import EngineRegistry
 from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
 from sbdd.orchestration.worker import execute_registered_task
@@ -202,11 +207,11 @@ def compute_docking_pair_param_hash(
         engine=_DOCKING_ENGINE,
         search_mode=dock_cfg.search_mode,
         scoring=dock_cfg.scoring,
-        refine_step=dock_cfg.refine_step,
+        refine_step=dock_cfg.effective_refine_step,
         num_modes=dock_cfg.num_modes,
         energy_range=dock_cfg.energy_range,
         epik_penalties=dock_cfg.epik_penalties,
-        autobox_add_angstrom=dock_cfg.autobox_add_angstrom,
+        autobox_add_angstrom=dock_cfg.autobox_add,
         seed=dock_cfg.seed,
         box_dims_angstrom=dock_cfg.box_dims_angstrom,
         receptor_sha256=receptor_sha256,
@@ -323,7 +328,7 @@ def _write_cgo_box_artifact(
     with tempfile.TemporaryDirectory(prefix="sbdd_box_") as tmp_dir:
         ref_local = Path(tmp_dir) / "ref.sdf"
         store.get_file(ref_ligand_key, ref_local)
-        geom = compute_autobox_geometry(ref_local, dock_cfg.autobox_add_angstrom)
+        geom = compute_autobox_geometry(ref_local, dock_cfg.autobox_add)
         cx, cy, cz = geom["autobox_center"]
         sx, sy, sz = (
             dock_cfg.box_dims_angstrom
@@ -394,11 +399,11 @@ def _build_unidock_task_spec(
     cfg = UniDockTaskConfig(
         search_mode=pair.dock_cfg.search_mode,
         scoring=pair.dock_cfg.scoring,
-        refine_step=pair.dock_cfg.refine_step,
+        refine_step=pair.dock_cfg.effective_refine_step,
         num_modes=pair.dock_cfg.num_modes,
         energy_range=pair.dock_cfg.energy_range,
         epik_penalties=pair.dock_cfg.epik_penalties,
-        autobox_add=pair.dock_cfg.autobox_add_angstrom,
+        autobox_add=pair.dock_cfg.autobox_add,
         seed=pair.dock_cfg.seed,
         box_dims=pair.dock_cfg.box_dims_angstrom,
     )
@@ -1036,7 +1041,7 @@ def _execute_docking_plan(
 
 
 def _default_run_name(prefix: str) -> str:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
     return f"{prefix}_{stamp}"
 
 

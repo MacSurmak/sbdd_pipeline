@@ -1,17 +1,37 @@
-"""Scientific campaign configuration schema (project.yaml) with per-target overrides."""
+"""Scientific campaign configuration schema (project.yaml) with SOTA defaults."""
 
-from pathlib import Path
+from __future__ import annotations
+
 import re
-import json
-from typing import Final, Literal
+from typing import Final, Literal, TypeAlias
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 IDENTIFIER_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 MAX_PH: Final[float] = 14.0
 MAX_PH_TOL: Final[float] = 7.0
 MAX_IONIC_STRENGTH: Final[float] = 5.0
-MAX_TIMESTEP_FS: Final[float] = 5.0
-MAX_NON_HMR_TIMESTEP_FS: Final[float] = 2.0
+MAX_TIMESTEP_PS: Final[float] = 0.005
+MAX_NON_HMR_TIMESTEP_PS: Final[float] = 0.002
+
+GMX_MINIM_FLAGS_DEFAULT: Final[str] = "-nb gpu -ntmpi 1 -pin inherit"
+GMX_OPC_FLAGS_DEFAULT: Final[str] = "-nb gpu -pme gpu -bonded gpu -ntmpi 1 -pin inherit"
+GMX_OPC3_FLAGS_DEFAULT: Final[str] = (
+    "-nb gpu -pme gpu -bonded gpu -update gpu -ntmpi 1 -pin inherit"
+)
+
+EQUIL_RESTRAINT_LADDER_KJ: Final[tuple[float, ...]] = (
+    1000.0,
+    500.0,
+    250.0,
+    100.0,
+    50.0,
+    10.0,
+)
+
+YamlLeaf: TypeAlias = str | int | float | bool | None
+YamlSection: TypeAlias = dict[str, YamlLeaf]
+ConciseProjectDict: TypeAlias = dict[str, str | YamlSection]
 
 
 def _validate_identifier(value: str, field_label: str) -> str:
@@ -31,65 +51,64 @@ def _validate_positive_box_dims(
     return dims
 
 
+class ConditionsConfig(BaseModel):
+    """Unified physical-chemical environment shared across Prep, MD, and MM-PBSA (SSOT)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ph: float = Field(default=7.4, ge=0.0, le=MAX_PH)
+    salt_conc: float = Field(default=0.15, ge=0.0, le=MAX_IONIC_STRENGTH)
+    temperature_k: float = Field(default=310.15, gt=0.0, le=600.0)
+    water: Literal["opc", "opc3"] = "opc"
+
+    @property
+    def water_leaprc(self) -> str:
+        """Returns the AMBER tLEaP water forcefield script for the configured water model."""
+        return "leaprc.water.opc" if self.water == "opc" else "leaprc.water.opc3"
+
+    @property
+    def water_box(self) -> str:
+        """Returns the AMBER tLEaP solvent box name for the configured water model."""
+        return "OPCBOX" if self.water == "opc" else "OPC3BOX"
+
+    @property
+    def default_gmx_gpu_flags(self) -> str:
+        """Returns safe GROMACS GPU flags (no -update gpu for 4-site OPC virtual sites)."""
+        return GMX_OPC_FLAGS_DEFAULT if self.water == "opc" else GMX_OPC3_FLAGS_DEFAULT
+
+
 class PrepConfig(BaseModel):
-    """Receptor and ligand preparation stage parameters."""
+    """Receptor and ligand preparation stage SOTA defaults (all overridable)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     engine: Literal["schrodinger", "openbabel_pdbfixer"] = "schrodinger"
-    ph: float = Field(default=7.4, ge=0.0, le=MAX_PH)
-    ph_tolerance: float = Field(default=0.5, ge=0.0, le=MAX_PH_TOL)
+    ph_tolerance: float = Field(default=1.0, gt=0.0, le=MAX_PH_TOL)
     keep_waters_within_angstrom: float = Field(default=5.0, ge=0.0)
     cap_termini: bool = True
     minimize_rmsd: float = Field(default=0.3, ge=0.0, le=5.0)
     epik_max_states: int = Field(default=16, ge=1, le=64)
-    max_state_combinations: int = Field(default=16, ge=1, le=256)
-    min_state_population_pct: float = Field(default=5.0, ge=0.0, le=100.0)
+    max_state_combinations: int = Field(default=4, ge=1, le=256)
+    min_state_population_pct: float = Field(default=10.0, ge=0.0, le=100.0)
     ligprep_batch_size: int = Field(default=256, ge=1, le=4096)
     ligprep_max_states: int = Field(default=8, ge=1, le=64)
     ligprep_ff_version: int = Field(default=16, ge=14, le=16)
-    prime_job_type: Literal["REAL_MIN", "ENERGY", "MIN"] = "REAL_MIN"
-    membrane_type: str = Field(default="plasma_mammal", min_length=1)
-    membrane_topo: Literal["in", "out"] = "in"
-    membrane_chains: str = Field(default="A", min_length=1)
-
-
-class PrepOverride(BaseModel):
-    """Partial per-target override for PrepConfig."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    engine: Literal["schrodinger", "openbabel_pdbfixer"] | None = None
-    ph: float | None = Field(default=None, ge=0.0, le=MAX_PH)
-    ph_tolerance: float | None = Field(default=None, ge=0.0, le=MAX_PH_TOL)
-    keep_waters_within_angstrom: float | None = Field(default=None, ge=0.0)
-    cap_termini: bool | None = None
-    minimize_rmsd: float | None = Field(default=None, ge=0.0, le=5.0)
-    epik_max_states: int | None = Field(default=None, ge=1, le=64)
-    max_state_combinations: int | None = Field(default=None, ge=1, le=256)
-    min_state_population_pct: float | None = Field(default=None, ge=0.0, le=100.0)
-    ligprep_batch_size: int | None = Field(default=None, ge=1, le=4096)
-    ligprep_max_states: int | None = Field(default=None, ge=1, le=64)
-    ligprep_ff_version: int | None = Field(default=None, ge=14, le=16)
-    prime_job_type: Literal["REAL_MIN", "ENERGY", "MIN"] | None = None
-    membrane_type: str | None = Field(default=None, min_length=1)
-    membrane_topo: Literal["in", "out"] | None = None
-    membrane_chains: str | None = Field(default=None, min_length=1)
 
 
 class DockingConfig(BaseModel):
-    """Molecular docking stage parameters (strictly aligned with Uni-Dock)."""
+    """Molecular docking stage parameters (strictly aligned with Uni-Dock, SOTA detail defaults)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     engine: Literal["unidock"] = "unidock"
-    search_mode: Literal["fast", "balance", "detail"] = "balance"
+    search_mode: Literal["fast", "balance", "detail"] = "detail"
     scoring: Literal["vina", "vinardo", "ad4"] = "vina"
-    refine_step: int = Field(default=5, ge=1, le=50)
-    num_modes: int = Field(default=9, ge=1, le=50)
-    energy_range: float = Field(default=3.0, gt=0.0, le=20.0)
+    refine_step: int | None = Field(default=None, ge=1, le=50)
+    num_modes: int = Field(default=16, ge=1, le=50)
+    energy_range: float = Field(default=5.0, gt=0.0, le=20.0)
     epik_penalties: bool = True
-    autobox_add_angstrom: float = Field(default=4.0, ge=0.0, le=25.0)
+    autobox_add: float = Field(default=4.0, ge=0.0, le=25.0)
+    batch_size: int = Field(default=500, ge=1, le=10000)
     seed: int = Field(default=42, ge=0)
     box_dims_angstrom: tuple[float, float, float] | None = None
 
@@ -100,173 +119,194 @@ class DockingConfig(BaseModel):
     ) -> tuple[float, float, float] | None:
         return _validate_positive_box_dims(value)
 
+    @property
+    def effective_refine_step(self) -> int:
+        """Returns explicit refine_step or auto-matches search_mode (5 for detail, 3 otherwise)."""
+        if self.refine_step is not None:
+            return self.refine_step
+        return 5 if self.search_mode == "detail" else 3
 
-class DockingOverride(BaseModel):
-    """Partial per-target override for DockingConfig."""
+
+class PrimeMmgbsaConfig(BaseModel):
+    """Schrodinger Prime MM-GBSA rescoring stage configuration."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    engine: Literal["unidock"] | None = None
-    search_mode: Literal["fast", "balance", "detail"] | None = None
-    scoring: Literal["vina", "vinardo", "ad4"] | None = None
-    refine_step: int | None = Field(default=None, ge=1, le=50)
-    num_modes: int | None = Field(default=None, ge=1, le=50)
-    energy_range: float | None = Field(default=None, gt=0.0, le=20.0)
-    epik_penalties: bool | None = None
-    autobox_add_angstrom: float | None = Field(default=None, ge=0.0, le=25.0)
-    seed: int | None = Field(default=None, ge=0)
-    box_dims_angstrom: tuple[float, float, float] | None = None
+    top_n: int | Literal["all"] = 1000
+    poses_per_substance: int | Literal["best", "all"] = 3
+    job_type: Literal["REAL_MIN", "ENERGY", "MIN"] = "REAL_MIN"
+    batch_size: int = Field(default=25, ge=1, le=500)
 
-    @field_validator("box_dims_angstrom")
+    @field_validator("top_n")
     @classmethod
-    def _check_box_dims(
-        cls, value: tuple[float, float, float] | None
-    ) -> tuple[float, float, float] | None:
-        return _validate_positive_box_dims(value)
+    def _validate_top_n(cls, value: int | Literal["all"]) -> int | Literal["all"]:
+        if isinstance(value, int) and value <= 0:
+            raise ValueError(f"prime_mmgbsa.top_n must be positive or 'all', got {value}")
+        return value
+
+    @field_validator("poses_per_substance")
+    @classmethod
+    def _validate_poses_per_substance(
+        cls, value: int | Literal["best", "all"]
+    ) -> int | Literal["best", "all"]:
+        if isinstance(value, int) and value <= 0:
+            raise ValueError(
+                f"prime_mmgbsa.poses_per_substance must be positive, 'best', or 'all', got {value}"
+            )
+        return value
+
+
+class HmrSpectralConfig(BaseModel):
+    """Two-tier spectral X-H Hydrogen Mass Repartitioning physics parameters."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    hmr_mass: float = Field(default=3.0, gt=1.0, le=5.0)
+    hmr_min_h_mass: float = Field(default=1.40, gt=1.0, le=3.0)
+    hmr_heavy_mass_floor: float = Field(default=6.00, gt=1.0, le=12.0)
+    hmr_rayleigh_c_tail: float = Field(default=7.0, gt=0.0, le=20.0)
+    hmr_lincs_theta_crit_deg: float = Field(default=20.0, gt=0.0, lt=30.0)
+    hmr_resonance_margin: float = Field(default=0.015, gt=0.0, le=0.5)
+    hmr_alpha_max: float = Field(default=1.40, gt=0.0, lt=1.732)
+    hmr_alpha_ceiling: float = Field(default=1.60, gt=0.0, lt=1.732)
+
+
+class DeclashConfig(BaseModel):
+    """Pre-minimization steric clash relaxation parameters."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    cutoff: float = Field(default=0.10, gt=0.0, le=1.0)
+    niter: int = Field(default=300, ge=1, le=5000)
+    damping: float = Field(default=0.8, gt=0.0, le=1.0)
+    max_move: float = Field(default=0.05, gt=0.0, le=1.0)
+    jitter: float = Field(default=0.02, ge=0.0, le=0.5)
+    tolerance: float = Field(default=1e-6, gt=0.0, le=1e-1)
 
 
 class MdConfig(BaseModel):
-    """Molecular dynamics simulation stage parameters (aqueous or membrane)."""
+    """Molecular dynamics parameters with SOTA ff19SB / OpenFF 2.3.0 / 4fs spectral HMR defaults."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    engine: Literal["gromacs", "openmm"] = "gromacs"
-    forcefield_protein: str = Field(default="amber14sb", min_length=1)
-    forcefield_ligand: Literal["openff-2.2.0", "gaff2"] = "openff-2.2.0"
-    water_model: Literal["tip3p", "opc", "spce"] = "tip3p"
-    ionic_strength_molar: float = Field(default=0.15, ge=0.0, le=MAX_IONIC_STRENGTH)
-    temperature_kelvin: float = Field(default=310.0, gt=0.0)
-    pressure_bar: float = Field(default=1.0, gt=0.0)
-    timestep_fs: float = Field(default=4.0, gt=0.0, le=MAX_TIMESTEP_FS)
+    engine: Literal["gromacs"] = "gromacs"
+    total_time_ns: float = Field(default=100.0, gt=0.0)
+    chunk_size_ns: float = Field(default=10.0, gt=0.0)
+    replicates: int = Field(default=3, ge=1, le=50)
+    ligand_charges: Literal["resp", "ashgc", "bcc"] = "resp"
+
+    protein_forcefield: str = Field(default="leaprc.protein.ff19SB", min_length=1)
+    ligand_forcefield: Literal["openff-2.3.0", "openff-2.2.1", "gaff2", "gaff"] = "openff-2.3.0"
+    lipid_forcefield: str = Field(default="leaprc.lipid21", min_length=1)
+    gaff_forcefield: str = Field(default="leaprc.gaff2", min_length=1)
+    box_type: Literal["oct", "cubic", "dodecahedron"] = "oct"
+    box_padding: float = Field(default=10.0, gt=0.0, le=50.0)
+    ss_cutoff: float = Field(default=3.0, gt=0.0, le=10.0)
+
     hmr: bool = True
-    production_ns: float = Field(default=100.0, gt=0.0)
-    chunk_ns: float = Field(default=25.0, gt=0.0)
-    replicates: int = Field(default=3, ge=1)
-    membrane: bool = False
-    membrane_lipid: str | None = None
+    hmr_mode: Literal["spectral", "uniform"] = "spectral"
+    hmr_spectral: HmrSpectralConfig = Field(default_factory=HmrSpectralConfig)
+    declash: DeclashConfig = Field(default_factory=DeclashConfig)
+
+    dt_ps: float = Field(default=0.004, gt=0.0, le=MAX_TIMESTEP_PS)
+    lincs_order: int = Field(default=6, ge=4, le=12)
+    lincs_iter: int = Field(default=2, ge=1, le=8)
+    nstlist: int = Field(default=20, ge=1, le=500)
+    verlet_buffer_tolerance: float = Field(default=0.0005, gt=0.0, le=0.1)
+    tau_t: float = Field(default=1.0, gt=0.0, le=20.0)
+    compressibility: float = Field(default=4.5e-5, gt=0.0)
+    tau_p: float = Field(default=5.0, gt=0.0, le=50.0)
+    pressure_bar: float = Field(default=1.0, gt=0.0)
+
+    orca_nprocs: int = Field(default=8, ge=1, le=128)
+    orca_maxcore_mb: int = Field(default=2000, ge=256, le=65536)
+    bcc_scfconv: str = Field(default="1.d-10", min_length=1)
+    bcc_grms_tol: float = Field(default=0.0005, gt=0.0)
+
+    pbc_center: str = Field(default="Protein", min_length=1)
+    pbc_extract: str = Field(default="COMPLEX", min_length=1)
+    minim_flags: str | None = None
+    eq_flags: str | None = None
+    prod_flags: str | None = None
 
     @model_validator(mode="after")
-    def _validate_md_invariants(self) -> "MdConfig":
-        if self.chunk_ns > self.production_ns:
+    def _validate_md_physics(self) -> MdConfig:
+        if not self.hmr and self.dt_ps > MAX_NON_HMR_TIMESTEP_PS:
             raise ValueError(
-                f"md.chunk_ns ({self.chunk_ns}) cannot exceed md.production_ns ({self.production_ns})"
+                f"dt_ps={self.dt_ps} exceeds {MAX_NON_HMR_TIMESTEP_PS} ps without HMR enabled"
             )
-        if self.timestep_fs > MAX_NON_HMR_TIMESTEP_FS and not self.hmr:
+        if self.chunk_size_ns > self.total_time_ns:
             raise ValueError(
-                f"md.timestep_fs ({self.timestep_fs} fs) > 2.0 fs requires md.hmr=True "
-                "to prevent LINCS/SHAKE numerical instability"
+                f"chunk_size_ns ({self.chunk_size_ns}) cannot exceed total_time_ns ({self.total_time_ns})"
             )
-        if self.membrane and (
-            self.membrane_lipid is None or not self.membrane_lipid.strip()
-        ):
-            raise ValueError("md.membrane_lipid is required when md.membrane is True")
         return self
 
+    def effective_disp_corr(self, *, is_membrane: bool) -> Literal["no", "EnerPres"]:
+        """Enforces DispCorr=no for membrane bilayers and EnerPres for aqueous systems."""
+        return "no" if is_membrane else "EnerPres"
 
-class MdOverride(BaseModel):
-    """Partial per-target override for MdConfig (e.g., membrane vs aqueous systems)."""
+    def effective_gmx_flags(self, conditions: ConditionsConfig) -> tuple[str, str, str]:
+        """Returns (minim_flags, eq_flags, prod_flags) derived safely from water model."""
+        minim = self.minim_flags if self.minim_flags is not None else GMX_MINIM_FLAGS_DEFAULT
+        default_gpu = conditions.default_gmx_gpu_flags
+        eq = self.eq_flags if self.eq_flags is not None else default_gpu
+        prod = self.prod_flags if self.prod_flags is not None else default_gpu
+        return minim, eq, prod
+
+
+class PlateauDetectionConfig(BaseModel):
+    """Equilibrium plateau detection parameters for post-MD trajectory analysis."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    engine: Literal["gromacs", "openmm"] | None = None
-    forcefield_protein: str | None = Field(default=None, min_length=1)
-    forcefield_ligand: Literal["openff-2.2.0", "gaff2"] | None = None
-    water_model: Literal["tip3p", "opc", "spce"] | None = None
-    ionic_strength_molar: float | None = Field(
-        default=None, ge=0.0, le=MAX_IONIC_STRENGTH
+    paradigm: Literal["adaptive_zscore", "macro_step", "running_range", "inverted_vel"] = (
+        "adaptive_zscore"
     )
-    temperature_kelvin: float | None = Field(default=None, gt=0.0)
-    pressure_bar: float | None = Field(default=None, gt=0.0)
-    timestep_fs: float | None = Field(default=None, gt=0.0, le=MAX_TIMESTEP_FS)
-    hmr: bool | None = None
-    production_ns: float | None = Field(default=None, gt=0.0)
-    chunk_ns: float | None = Field(default=None, gt=0.0)
-    replicates: int | None = Field(default=None, ge=1)
-    membrane: bool | None = None
-    membrane_lipid: str | None = None
+    smoothing_tau_ns: float = Field(default=0.5, gt=0.0)
+    significance_z_crit: float = Field(default=2.0, gt=0.0)
+    dilation_buffer_ns: float = Field(default=0.4, ge=0.0)
+    min_dwell_ns: float = Field(default=5.0, gt=0.0)
+    enforce_cluster_continuity: bool = True
 
 
-class MmpbsaConfig(BaseModel):
-    """End-state MM-PBSA / MM-GBSA free-energy calculation parameters."""
+class AnalysisConfig(BaseModel):
+    """Unified post-MD sampling, MM-PBSA/GBSA solvation, contact metrics, and clustering."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    method: Literal["gb", "pb"] = "gb"
-    igb: Literal[2, 5, 8] = 5
-    saltcon_molar: float = Field(default=0.15, ge=0.0, le=MAX_IONIC_STRENGTH)
-    start_fraction: float = Field(default=0.5, ge=0.0, lt=1.0)
-    stride: int = Field(default=10, ge=1)
-    membrane_dielectric: float | None = Field(default=None, gt=0.0)
+    start_ns: float = Field(default=1.0, ge=0.0)
+    sample_interval_ps: float = Field(default=500.0, gt=0.0)
+    mmpbsa_method: Literal["auto", "gb", "pb"] = "auto"
+    per_residue_decomp: bool = False
 
+    gb_model: Literal[1, 2, 5, 7, 8] = 2
+    pb_fillratio: float = Field(default=1.25, gt=0.0)
+    pb_radii: Literal["mbondi", "mbondi2", "mbondi3", "bondi", "parse"] = "mbondi3"
+    emem: float = Field(default=7.0, gt=0.0)
+    indi: float = Field(default=4.0, gt=0.0)
 
-class MmpbsaOverride(BaseModel):
-    """Partial per-target override for MmpbsaConfig."""
+    heavy_cutoff: float = Field(default=3.5, gt=0.0)
+    hyd_cutoff: float = Field(default=4.0, gt=0.0)
+    pol_cutoff: float = Field(default=3.4, gt=0.0)
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    align_group: str = Field(default="Backbone", min_length=1)
+    cluster_group: str = Field(default="Ligand", min_length=1)
+    dim_reduction: Literal["tica", "pca"] = "tica"
+    algorithm: Literal["hdbscan", "hierarchical", "auto_kmeans", "kmeans"] = "auto_kmeans"
+    rmsd_cutoff: float = Field(default=1.5, gt=0.0)
+    tica_lag_ns: float = Field(default=2.0, gt=0.0)
+    variance_cutoff: float = Field(default=0.85, gt=0.0, le=1.0)
+    n_clusters: int = Field(default=3, ge=1, le=50)
+    pocket_radius: float = Field(default=5.0, gt=0.0)
+    min_cluster_population: float = Field(default=5.0, ge=0.0, le=100.0)
+    auto_promote: bool = False
+    plateau_detection: PlateauDetectionConfig = Field(default_factory=PlateauDetectionConfig)
 
-    method: Literal["gb", "pb"] | None = None
-    igb: Literal[2, 5, 8] | None = None
-    saltcon_molar: float | None = Field(default=None, ge=0.0, le=MAX_IONIC_STRENGTH)
-    start_fraction: float | None = Field(default=None, ge=0.0, lt=1.0)
-    stride: int | None = Field(default=None, ge=1)
-    membrane_dielectric: float | None = Field(default=None, gt=0.0)
-
-
-class StageOverrides(BaseModel):
-    """Collection of optional stage-level overrides scoped to a single target."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    prep: PrepOverride | None = None
-    docking: DockingOverride | None = None
-    md: MdOverride | None = None
-    mmpbsa: MmpbsaOverride | None = None
-
-
-class TargetSpec(BaseModel):
-    """Target receptor specification within a project campaign."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    target_id: str
-    receptor_path: Path
-    reference_ligand_path: Path | None = None
-    overrides: StageOverrides | None = None
-
-    @field_validator("target_id")
-    @classmethod
-    def _check_target_id(cls, value: str) -> str:
-        return _validate_identifier(value, "target_id")
-
-
-class ResolvedTargetConfig(BaseModel):
-    """Fully materialized, re-validated stage configs for a specific target."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    target: TargetSpec
-    prep: PrepConfig | None = None
-    docking: DockingConfig | None = None
-    md: MdConfig | None = None
-    mmpbsa: MmpbsaConfig | None = None
-
-
-def _merge_stage_json(
-    base: BaseModel | None,
-    override: BaseModel | None,
-    stage_name: str,
-    target_id: str,
-) -> str | None:
-    if override is None:
-        return None
-    if base is None:
-        raise ValueError(
-            f"Target '{target_id}' defines '{stage_name}' overrides, "
-            f"but project-level '{stage_name}' stage is not configured"
-        )
-    merged_data = base.model_dump(mode="json")
-    merged_data.update(override.model_dump(mode="json", exclude_none=True))
-    return json.dumps(merged_data)
+    def effective_mmpbsa_method(self, *, is_membrane: bool) -> Literal["gb", "pb"]:
+        """Resolves 'auto' to PB for membrane systems and GB for aqueous systems."""
+        if self.mmpbsa_method != "auto":
+            return self.mmpbsa_method
+        return "pb" if is_membrane else "gb"
 
 
 class ProjectConfig(BaseModel):
@@ -274,63 +314,52 @@ class ProjectConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[2] = 2
-    project_id: str
-    targets: tuple[TargetSpec, ...] = Field(min_length=1)
-    prep: PrepConfig | None = None
-    docking: DockingConfig | None = None
-    md: MdConfig | None = None
-    mmpbsa: MmpbsaConfig | None = None
+    project_id: str = Field(min_length=1)
+    conditions: ConditionsConfig = Field(default_factory=ConditionsConfig)
+    prep: PrepConfig = Field(default_factory=PrepConfig)
+    docking: DockingConfig = Field(default_factory=DockingConfig)
+    prime_mmgbsa: PrimeMmgbsaConfig = Field(default_factory=PrimeMmgbsaConfig)
+    md: MdConfig = Field(default_factory=MdConfig)
+    analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)
 
     @field_validator("project_id")
     @classmethod
     def _check_project_id(cls, value: str) -> str:
         return _validate_identifier(value, "project_id")
 
-    @model_validator(mode="after")
-    def _validate_unique_targets_and_overrides(self) -> "ProjectConfig":
-        seen: set[str] = set()
-        for target in self.targets:
-            if target.target_id in seen:
-                raise ValueError(f"Duplicate target_id in project: '{target.target_id}'")
-            seen.add(target.target_id)
-            # Eagerly validate merged stage configs so invalid overrides fail at load time
-            self.resolve_target(target.target_id)
-        return self
-
-    def resolve_target(self, target_id: str) -> ResolvedTargetConfig:
-        """Resolves and re-validates effective stage configs for a given target_id."""
-        target = next((t for t in self.targets if t.target_id == target_id), None)
-        if target is None:
-            raise KeyError(
-                f"Unknown target_id '{target_id}' in project '{self.project_id}'"
-            )
-
-        ovr = target.overrides
-        prep_json = _merge_stage_json(
-            self.prep, ovr.prep if ovr else None, "prep", target_id
-        )
-        dock_json = _merge_stage_json(
-            self.docking, ovr.docking if ovr else None, "docking", target_id
-        )
-        md_json = _merge_stage_json(
-            self.md, ovr.md if ovr else None, "md", target_id
-        )
-        mmpbsa_json = _merge_stage_json(
-            self.mmpbsa, ovr.mmpbsa if ovr else None, "mmpbsa", target_id
-        )
-        return ResolvedTargetConfig(
-            target=target,
-            prep=PrepConfig.model_validate_json(prep_json) if prep_json else self.prep,
-            docking=(
-                DockingConfig.model_validate_json(dock_json)
-                if dock_json
-                else self.docking
-            ),
-            md=MdConfig.model_validate_json(md_json) if md_json else self.md,
-            mmpbsa=(
-                MmpbsaConfig.model_validate_json(mmpbsa_json)
-                if mmpbsa_json
-                else self.mmpbsa
-            ),
-        )
+    def to_concise_yaml_dict(self) -> ConciseProjectDict:
+        """Emits the clean, human-editable campaign project.yaml without junk or duplicated keys."""
+        return {
+            "project_id": self.project_id,
+            "conditions": {
+                "ph": self.conditions.ph,
+                "salt_conc": self.conditions.salt_conc,
+                "temperature_k": self.conditions.temperature_k,
+                "water": self.conditions.water,
+            },
+            "docking": {
+                "search_mode": self.docking.search_mode,
+                "scoring": self.docking.scoring,
+                "num_modes": self.docking.num_modes,
+                "energy_range": self.docking.energy_range,
+                "epik_penalties": self.docking.epik_penalties,
+                "autobox_add": self.docking.autobox_add,
+            },
+            "prime_mmgbsa": {
+                "top_n": self.prime_mmgbsa.top_n,
+                "poses_per_substance": self.prime_mmgbsa.poses_per_substance,
+                "job_type": self.prime_mmgbsa.job_type,
+            },
+            "md": {
+                "total_time_ns": self.md.total_time_ns,
+                "chunk_size_ns": self.md.chunk_size_ns,
+                "replicates": self.md.replicates,
+                "ligand_charges": self.md.ligand_charges,
+            },
+            "analysis": {
+                "start_ns": self.analysis.start_ns,
+                "sample_interval_ps": self.analysis.sample_interval_ps,
+                "mmpbsa_method": self.analysis.mmpbsa_method,
+                "per_residue_decomp": self.analysis.per_residue_decomp,
+            },
+        }

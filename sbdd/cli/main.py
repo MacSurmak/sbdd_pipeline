@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 from pathlib import Path
-import sys
 from typing import Final
+
 from rich.console import Console
 
 from sbdd.cli.doctor import run_doctor
@@ -23,7 +24,8 @@ from sbdd.storage import NfsArtifactStore
 
 DEFAULT_WATCH_PORT: Final[int] = 8088
 _PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
-    {"init", "add", "tree", "status", "prep", "dock", "redock", "tables", "reconcile"}
+    {"init", "add", "tree", "status", "prep", "dock", "redock", "config",
+        "tables", "reconcile"}
 )
 
 

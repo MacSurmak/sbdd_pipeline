@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from typing import Final
+
 from rdkit import Chem
 from rdkit.Chem import rdDistGeom
 from sqlalchemy.orm import Session
@@ -173,30 +174,23 @@ def _persist_and_verify_db(
 def test_phase1_cross_layer_workflow_end_to_end(tmp_path: Path) -> None:
     project_yaml = tmp_path / "project.yaml"
     project_yaml.write_text(
-        "schema_version: 2\n"
         "project_id: gat1_campaign\n"
+        "conditions:\n"
+        "  ph: 7.4\n"
+        "  salt_conc: 0.15\n"
+        "  temperature_k: 310.15\n"
+        "  water: opc\n"
         "docking:\n"
-        "  engine: unidock\n"
-        "  search_mode: balance\n"
+        "  search_mode: detail\n"
         "md:\n"
-        "  engine: gromacs\n"
-        "  membrane: false\n"
-        "targets:\n"
-        "  - target_id: GAT1\n"
-        "    receptor_path: /data/receptors/7SK2.pdb\n"
-        "    overrides:\n"
-        "      md:\n"
-        "        membrane: true\n"
-        "        membrane_lipid: POPC\n",
+        "  total_time_ns: 100\n",
         encoding="utf-8",
     )
     proj_cfg = ConfigRepository.load_project_config(project_yaml)
-    gat1_cfg = proj_cfg.resolve_target("GAT1")
-    assert gat1_cfg.md is not None
-    assert gat1_cfg.docking is not None
-    assert gat1_cfg.md.membrane is True
-    dock_hash = compute_param_hash(gat1_cfg.docking)
-    dock_json = json.dumps(gat1_cfg.docking.model_dump(mode="json"), sort_keys=True)
+    assert proj_cfg.conditions.water == "opc"
+    assert proj_cfg.docking.search_mode == "detail"
+    dock_hash = compute_param_hash(proj_cfg.docking)
+    dock_json = json.dumps(proj_cfg.docking.model_dump(mode="json"), sort_keys=True)
 
     lig_sdf, rec_pdb, na_pdb = _seed_raw_files(tmp_path / "user_downloads")
     mol = read_first_sdf_mol(lig_sdf, sanitize=True)
@@ -216,7 +210,7 @@ def test_phase1_cross_layer_workflow_end_to_end(tmp_path: Path) -> None:
                 s,
                 dock_hash=dock_hash,
                 dock_json=dock_json,
-                membrane=gat1_cfg.md.membrane,
+                membrane=True,
                 rec_ref=rec_ref,
                 lig_ref=lig_ref,
                 na_ref=na_ref,

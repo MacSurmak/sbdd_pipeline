@@ -4,8 +4,9 @@ import json
 import os
 from pathlib import Path
 from typing import Final
-from pydantic import ValidationError
+
 import yaml
+from pydantic import ValidationError
 
 from sbdd.config.pipeline import PipelineConfig
 from sbdd.config.project import ProjectConfig
@@ -61,6 +62,11 @@ class ConfigRepository:
             raise ConfigurationError(
                 f"Configuration validation failed for {target_path}:\n{exc}"
             ) from exc
+
+    @staticmethod
+    def load_project_yaml_json(path: Path) -> str:
+        """Loads and returns canonical JSON string of project.yaml mapping."""
+        return _load_yaml_as_json(path)
 
     @staticmethod
     def load_project_config(path: Path) -> ProjectConfig:
