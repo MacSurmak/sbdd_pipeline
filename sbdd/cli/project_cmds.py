@@ -58,10 +58,11 @@ def _register_docking_subcommands(
     p_dock.add_argument("--name", default=None, help="DockingRun name")
     p_dock.add_argument("--target", default=None, help="Dock only into frames of this Target")
     p_dock.add_argument("--frames", nargs="*", default=None, help="Dock only into named ReceptorFrames")
-    p_dock.add_argument("--library", default=None, help="Dock only ligands from this Library")
+    p_dock.add_argument("--library", default=None, help="Dock only ligands from comma-separated Library name(s)")
     p_dock.add_argument("--ligands", nargs="*", default=None, help="Dock only named/InChIKey ligands")
     p_dock.add_argument("--ref-ligand", type=Path, default=None, help="Override pocket reference ligand")
     p_dock.add_argument("--box-dims", default=None, help="Override box size as 'sx,sy,sz' in Angstroms")
+    p_dock.add_argument("--force", action="store_true", help="Bypass 3NF param_hash cache and overwrite docked poses")
     p_dock.add_argument("--local", action="store_true", help="Execute Uni-Dock locally via NodeRunner")
     p_dock.add_argument("--urgent", action="store_true", help="Submit Slurm jobs to urgent partition")
     p_dock.add_argument("--nodelist", default=None, help="Pin Slurm jobs to specific node(s), e.g. bigcomp,RTX4060")
@@ -75,6 +76,7 @@ def _register_docking_subcommands(
     p_redock.add_argument("--target", default=None, help="Redock only holo frames of this Target")
     p_redock.add_argument("--frames", nargs="*", default=None, help="Redock only named ReceptorFrames")
     p_redock.add_argument("--box-dims", default=None, help="Override box size as 'sx,sy,sz' in Angstroms")
+    p_redock.add_argument("--force", action="store_true", help="Bypass 3NF param_hash cache and overwrite redocked poses")
     p_redock.add_argument("--local", action="store_true", help="Execute locally via NodeRunner")
     p_redock.add_argument("--urgent", action="store_true", help="Submit Slurm jobs to urgent partition")
     p_redock.add_argument("--nodelist", default=None, help="Pin Slurm jobs to specific node(s), e.g. bigcomp,RTX4060")
@@ -393,6 +395,7 @@ def _handle_dock_or_redock(
             target=args.target,
             frames=args.frames,
             box_dims=args.box_dims,
+            force=args.force,
             local=args.local,
             urgent=args.urgent,
             slurm_engine=slurm_engine,
@@ -410,6 +413,7 @@ def _handle_dock_or_redock(
             ligands=args.ligands,
             ref_ligand=args.ref_ligand,
             box_dims=args.box_dims,
+            force=args.force,
             local=args.local,
             urgent=args.urgent,
             slurm_engine=slurm_engine,

@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import sys
 import pytest
+import yaml
 from rdkit import Chem
 from rdkit.Chem import rdDistGeom
 from sqlalchemy import select
@@ -31,7 +32,7 @@ from sbdd.db import (
     upsert_substance_state,
 )
 from sbdd.domain.chem.identity import get_microstate_identity
-from sbdd.domain.chem.sdf import write_v2000_sdf
+from sbdd.domain.chem.sdf import extract_mol_title, read_all_sdf_mols, write_v2000_sdf
 from sbdd.engines.docking import register_docking_adapters
 from sbdd.orchestration import (
     EngineRegistry,
@@ -58,6 +59,12 @@ _MOCK_RAW_VINA_2: float = -7.2
 _EXPECTED_TOTAL_VINA_1: float = -7.25
 _EXPECTED_MODE_COUNT: int = 2
 _RMSD_EXACT_TOL: float = 0.05
+_EXPECTED_BATCH_PAIRS: int = 5
+_EXPECTED_BATCH_JOBS: int = 3
+_CUSTOM_DOCK_CPUS: int = 6
+_CUSTOM_DOCK_MEM_GB: int = 16
+_FORCE_RAW_VINA: float = -11.0
+_EXPECTED_FORCE_TOTAL_VINA: float = -9.75
 
 
 def _write_3d_sdf(
@@ -87,7 +94,7 @@ def _write_holo_pdb(path: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _write_mock_unidock_binary(path: Path) -> Path:
+def _write_mock_unidock_binary(path: Path, *, raw_vina_1: float = _MOCK_RAW_VINA_1) -> Path:
     """Writes a mock `unidock` executable that echoes staged ligand PDBQTs with two Vina modes."""
     script = f"""#!{sys.executable}
 from pathlib import Path
@@ -107,7 +114,7 @@ for line in lig_index.read_text(encoding="utf-8").splitlines():
     body = src.read_text(encoding="utf-8").strip()
     out_file = out_dir / f"{{src.stem}}_out.pdbqt"
     out_file.write_text(
-        f"MODEL 1\\nREMARK VINA RESULT:   {_MOCK_RAW_VINA_1:.3f}      0.000      0.000\\n{{body}}\\nENDMDL\\n"
+        f"MODEL 1\\nREMARK VINA RESULT:   {raw_vina_1:.3f}      0.000      0.000\\n{{body}}\\nENDMDL\\n"
         f"MODEL 2\\nREMARK VINA RESULT:   {_MOCK_RAW_VINA_2:.3f}      1.100      1.500\\n{{body}}\\nENDMDL\\n",
         encoding="utf-8",
     )
@@ -527,3 +534,203 @@ def test_redocking_selects_min_rmsd_mode_while_screening_selects_min_vina(
         assert sc_rows[0].best_mode_index == 1
         assert sc_rows[0].best_vina_affinity == pytest.approx(-9.5)
         assert sc_rows[0].insitu_rmsd == pytest.approx(4.20)
+
+
+def _seed_multi_library_ligands(
+    proj_dir: Path, store: NfsArtifactStore, tmp_path: Path
+) -> None:
+    proj_yaml = proj_dir / "project.yaml"
+    raw_cfg = yaml.safe_load(proj_yaml.read_text(encoding="utf-8"))
+    raw_cfg["docking"]["batch_size"] = 2
+    raw_cfg["docking"]["cpus"] = _CUSTOM_DOCK_CPUS
+    raw_cfg["docking"]["mem_gb"] = _CUSTOM_DOCK_MEM_GB
+    raw_cfg["docking"]["gpus"] = 1
+    proj_yaml.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
+
+    alpha_specs = [("lig_a1", "CCO"), ("lig_a2", "CCCO"), ("lig_a3", "CCCCO")]
+    beta_specs = [("lig_b1", "c1ccccc1"), ("lig_b2", "Cc1ccccc1")]
+    for lib_name, specs in (("lib_alpha", alpha_specs), ("lib_beta", beta_specs)):
+        smi_file = tmp_path / f"{lib_name}.smi"
+        smi_file.write_text(
+            "".join(f"{smi} {name}\n" for name, smi in specs), encoding="utf-8"
+        )
+        import_ligands(proj_dir, store, input_path=smi_file, library_name=lib_name)
+
+    _, factory = init_project_db(proj_dir / "sbdd_state.db", create_if_missing=False)
+    with session_scope(factory) as session:
+        for name, smi in dict(alpha_specs + beta_specs).items():
+            sub = session.scalar(select(Substance).where(Substance.name == name))
+            assert sub is not None
+            prep_sdf = tmp_path / f"prep_{name}.sdf"
+            _write_3d_sdf(prep_sdf, smi, name, epik_penalty=_EPIK_PENALTY_VAL)
+            ref = store.put_file(
+                f"prep/ligands/{sub.inchikey}/prepared.sdf", prep_sdf, overwrite=True
+            )
+            register_artifact(session, ref, kind="prepared_ligand_sdf")
+            sub.artifact_key = ref.key
+            sub.state = "ready"
+            mol = read_all_sdf_mols(prep_sdf, sanitize=False)[0]
+            _, _, _, st_hash, p_smi, charge = get_microstate_identity(mol)
+            upsert_substance_state(
+                session,
+                substance_id=sub.id,
+                state_hash=st_hash,
+                isomeric_smiles=p_smi,
+                formal_charge=charge,
+            )
+
+
+def test_run_dock_gpu_batching_multi_library_resources_and_cache_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies GPU multi-ligand batching, configurable resources, per-substance 3NF cache split, and multi-library selection."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    proj_dir, store = _prepare_ready_holo_project(tmp_path)
+    _seed_multi_library_ligands(proj_dir, store, tmp_path)
+
+    mock_ud = _write_mock_unidock_binary(tmp_path / "mock_unidock_batch.py")
+    pipeline_cfg = PipelineConfig(
+        cluster_name="test",
+        storage=StorageConfig(backend="nfs", nfs_root=tmp_path / "store"),
+        slurm=SlurmClusterConfig(partition="main"),
+        tools=ToolRuntimeConfig(unidock_bin=str(mock_ud)),
+    )
+    registry = EngineRegistry()
+    register_docking_adapters(registry, python_bin=sys.executable, unidock_bin=str(mock_ud))
+
+    # Fake sbatch recording job submissions
+    fake_sbatch = tmp_path / "fake_sbatch_batch.py"
+    fake_sbatch.write_text(
+        f"#!{sys.executable}\nprint('9001')\n",
+        encoding="utf-8",
+    )
+    fake_sbatch.chmod(fake_sbatch.stat().st_mode | stat.S_IEXEC)
+    slurm_eng = SlurmEngine(cluster_config=pipeline_cfg.slurm, sbatch_bin=str(fake_sbatch))
+
+    res = run_dock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="batched_multi_lib",
+        library="lib_alpha,lib_beta",
+        local=False,
+        registry=registry,
+        slurm_engine=slurm_eng,
+    )
+    assert res.execution_mode == "slurm"
+    assert res.delta_count == _EXPECTED_BATCH_PAIRS
+    assert len(res.submitted_jobs) == _EXPECTED_BATCH_JOBS
+
+    # Verify custom resources on every TaskSpec and execute each batched worker
+    for sub_job in res.submitted_jobs:
+        spec_key = f"_runs/dock_e2e/docking/{sub_job.task_id}_spec.json"
+        spec = TaskSpec.model_validate_json(store.read_bytes(spec_key).decode("utf-8"))
+        assert spec.command.resources.cpus == _CUSTOM_DOCK_CPUS
+        assert spec.command.resources.mem_gb == _CUSTOM_DOCK_MEM_GB
+        assert spec.command.resources.gpus == 1
+        run_worker_spec_key(
+            spec_key,
+            store=store,
+            registry=registry,
+            scratch_root=tmp_path / "scratch_batch",
+        )
+
+    rec = reconcile_docking_manifest(proj_dir, store, manifest_path=res.manifest_path)
+    assert rec.reconciled_pairs == _EXPECTED_BATCH_PAIRS
+    assert rec.pending_tasks == ()
+    assert rec.failed_tasks == ()
+    assert len(rec.rows) == _EXPECTED_BATCH_PAIRS
+
+    # Verify every ligand landed in its own 3NF cache SDF with original substance name restored
+    for row in rec.rows:
+        assert f"/{row.inchikey[:2]}/{row.inchikey}/docked_poses.sdf" in row.artifact_key
+        local_check = tmp_path / f"check_{row.substance_name}.sdf"
+        store.get_file(row.artifact_key, local_check)
+        mols = read_all_sdf_mols(local_check, sanitize=False)
+        assert len(mols) == _EXPECTED_MODE_COUNT
+        assert all(extract_mol_title(m) == row.substance_name for m in mols)
+
+    # Follow-up run with comma-separated ligands and multi-library must be 100% cache hit
+    res_hit = run_dock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="batched_cache_hit",
+        library="lib_alpha,lib_beta",
+        local=True,
+        registry=registry,
+        scratch_root=tmp_path / "scratch_hit",
+    )
+    assert res_hit.execution_mode == "cache_hit"
+    assert res_hit.cache_hits == _EXPECTED_BATCH_PAIRS
+    assert res_hit.delta_count == 0
+
+    res_subset = run_dock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="csv_ligand_subset",
+        library="lib_alpha",
+        ligands=["lig_a1,lig_a2"],
+        local=True,
+        registry=registry,
+        scratch_root=tmp_path / "scratch_sub",
+    )
+    assert res_subset.execution_mode == "cache_hit"
+    assert res_subset.cache_hits == _EXPECTED_MODE_COUNT
+
+    with pytest.raises(ValueError, match="Library 'missing_lib' not found"):
+        run_dock(
+            proj_dir,
+            pipeline_cfg,
+            store,
+            library="lib_alpha,missing_lib",
+            local=True,
+            registry=registry,
+        )
+
+
+def test_run_dock_force_bypasses_cache_and_overwrites_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies --force bypasses 3NF cache and overwrites DockingPose scores in SQLite."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    proj_dir, store = _prepare_ready_holo_project(tmp_path)
+    mock_ud_1 = _write_mock_unidock_binary(tmp_path / "mock_ud_1.py", raw_vina_1=_MOCK_RAW_VINA_1)
+    mock_ud_2 = _write_mock_unidock_binary(tmp_path / "mock_ud_2.py", raw_vina_1=_FORCE_RAW_VINA)
+
+    pipeline_cfg = PipelineConfig(
+        cluster_name="test",
+        storage=StorageConfig(backend="nfs", nfs_root=tmp_path / "store"),
+        slurm=SlurmClusterConfig(partition="main"),
+        tools=ToolRuntimeConfig(unidock_bin=str(mock_ud_1)),
+    )
+    reg1 = EngineRegistry()
+    register_docking_adapters(reg1, python_bin=sys.executable, unidock_bin=str(mock_ud_1))
+    res1 = run_dock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="force_initial",
+        local=True,
+        registry=reg1,
+        scratch_root=tmp_path / "scratch_f1",
+    )
+    assert res1.rows[0].best_vina_affinity == pytest.approx(_EXPECTED_TOTAL_VINA_1)
+
+    reg2 = EngineRegistry()
+    register_docking_adapters(reg2, python_bin=sys.executable, unidock_bin=str(mock_ud_2))
+    res2 = run_dock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="force_rerun",
+        force=True,
+        local=True,
+        registry=reg2,
+        scratch_root=tmp_path / "scratch_f2",
+    )
+    assert res2.execution_mode == "local"
+    assert res2.cache_hits == 0
+    assert res2.delta_count == 1
+    assert res2.rows[0].best_vina_affinity == pytest.approx(_EXPECTED_FORCE_TOTAL_VINA)

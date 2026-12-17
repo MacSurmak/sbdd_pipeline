@@ -111,6 +111,9 @@ class DockingConfig(BaseModel):
     batch_size: int = Field(default=500, ge=1, le=10000)
     seed: int = Field(default=42, ge=0)
     box_dims_angstrom: tuple[float, float, float] | None = None
+    cpus: int = Field(default=4, ge=1, le=64)
+    mem_gb: int = Field(default=8, ge=1, le=256)
+    gpus: int = Field(default=1, ge=1, le=8)
 
     @field_validator("box_dims_angstrom")
     @classmethod
