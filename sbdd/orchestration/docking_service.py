@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -38,7 +39,7 @@ from sbdd.db import (
 )
 from sbdd.domain.chem.box import cgo_box_lines, compute_autobox_geometry, parse_box_dims
 from sbdd.domain.chem.identity import get_microstate_identity
-from sbdd.domain.chem.sdf import read_all_sdf_mols
+from sbdd.domain.chem.sdf import extract_mol_title, read_all_sdf_mols, write_v2000_sdf
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.docking import (
     UniDockTaskConfig,
@@ -46,6 +47,7 @@ from sbdd.engines.docking import (
     register_docking_adapters,
 )
 from sbdd.orchestration.contracts import (
+    CommandSpec,
     TaskInputArtifact,
     TaskResult,
     TaskSpec,
@@ -85,8 +87,20 @@ class _DockingPairHashPayload(BaseModel):
     ligand_sdf_sha256: str
 
 
+class ManifestBatchMember(BaseModel):
+    """One substance member inside a batched multi-ligand GPU Uni-Dock task."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    substance_id: int
+    substance_name: str
+    substance_inchikey: str
+    param_hash: str
+    compute_insitu_rmsd: bool = False
+
+
 class ManifestDockingTask(BaseModel):
-    """Manifest entry for one Uni-Dock (receptor_frame, substance) pair."""
+    """Manifest entry for one single-ligand or multi-ligand GPU Uni-Dock task."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -101,6 +115,7 @@ class ManifestDockingTask(BaseModel):
     ref_ligand_key: str
     receipt_key: str
     compute_insitu_rmsd: bool
+    batch_members: tuple[ManifestBatchMember, ...] = ()
 
 
 class ManifestCachedPair(BaseModel):
@@ -123,6 +138,7 @@ class DockingManifest(BaseModel):
     config_snapshot_id: int | None
     cached_pairs: tuple[ManifestCachedPair, ...]
     delta_tasks: tuple[ManifestDockingTask, ...]
+    force: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +253,21 @@ def _cofactor_fingerprints_for_frame(
     return sorted(fps)
 
 
+def _split_csv_tokens(values: Sequence[str] | str | None) -> list[str]:
+    if values is None:
+        return []
+    raw_items = [values] if isinstance(values, str) else list(values)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for part in item.split(","):
+            tok = part.strip()
+            if tok and tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+    return out
+
+
 def _select_ready_frames(
     session: Session,
     *,
@@ -249,8 +280,9 @@ def _select_ready_frames(
         if t_obj is None:
             raise ValueError(f"FATAL: Target '{target}' not found in database.")
         stmt = stmt.where(ReceptorFrame.target_id == t_obj.id)
-    if frames:
-        stmt = stmt.where(ReceptorFrame.name.in_(list(frames)))
+    frame_tokens = _split_csv_tokens(frames)
+    if frame_tokens:
+        stmt = stmt.where(ReceptorFrame.name.in_(frame_tokens))
     found = list(session.scalars(stmt.order_by(ReceptorFrame.name)).all())
     if not found:
         raise ValueError(
@@ -265,15 +297,17 @@ def _select_ready_ligands(
     library: str | None,
     ligands: Sequence[str] | None,
 ) -> list[Substance]:
-    if library is not None:
-        lib_row = session.scalar(select(Library).where(Library.name == library))
-        if lib_row is None:
-            raise ValueError(f"FATAL: Library '{library}' not found in database.")
-        candidates = [
-            s
-            for s in query_library_substances(session, library)
-            if s.substance_type == "ligand"
-        ]
+    lib_names = _split_csv_tokens(library)
+    if lib_names:
+        by_id: dict[int, Substance] = {}
+        for lib_name in lib_names:
+            lib_row = session.scalar(select(Library).where(Library.name == lib_name))
+            if lib_row is None:
+                raise ValueError(f"FATAL: Library '{lib_name}' not found in database.")
+            for sub in query_library_substances(session, lib_name):
+                if sub.substance_type == "ligand":
+                    by_id[sub.id] = sub
+        candidates = sorted(by_id.values(), key=lambda s: (s.name, s.inchikey))
     else:
         candidates = list(
             session.scalars(
@@ -282,8 +316,9 @@ def _select_ready_ligands(
                 .order_by(Substance.name)
             ).all()
         )
-    if ligands:
-        wanted = set(ligands)
+    lig_tokens = _split_csv_tokens(ligands)
+    if lig_tokens:
+        wanted = set(lig_tokens)
         candidates = [s for s in candidates if s.name in wanted or s.inchikey in wanted]
     if not candidates:
         raise ValueError("FATAL: No ligands matched selection for docking.")
@@ -368,7 +403,11 @@ def _partition_cached_and_delta_pairs(
     session: Session,
     store: ArtifactStore,
     planned: Sequence[_PlannedPair],
+    *,
+    force: bool = False,
 ) -> tuple[list[_PlannedPair], list[_PlannedPair]]:
+    if force:
+        return [], list(planned)
     cached: list[_PlannedPair] = []
     delta: list[_PlannedPair] = []
     for pair in planned:
@@ -389,6 +428,34 @@ def _partition_cached_and_delta_pairs(
     return cached, delta
 
 
+def _apply_docking_resources(
+    cmd: CommandSpec, *, dock_cfg: DockingConfig, urgent: bool
+) -> CommandSpec:
+    res = cmd.resources.model_copy(
+        update={
+            "cpus": dock_cfg.cpus,
+            "mem_gb": dock_cfg.mem_gb,
+            "gpus": dock_cfg.gpus,
+            "partition": "urgent" if urgent else cmd.resources.partition,
+        }
+    )
+    return cmd.model_copy(update={"resources": res})
+
+
+def _make_unidock_task_config(dock_cfg: DockingConfig) -> UniDockTaskConfig:
+    return UniDockTaskConfig(
+        search_mode=dock_cfg.search_mode,
+        scoring=dock_cfg.scoring,
+        refine_step=dock_cfg.effective_refine_step,
+        num_modes=dock_cfg.num_modes,
+        energy_range=dock_cfg.energy_range,
+        epik_penalties=dock_cfg.epik_penalties,
+        autobox_add=dock_cfg.autobox_add,
+        seed=dock_cfg.seed,
+        box_dims=dock_cfg.box_dims_angstrom,
+    )
+
+
 def _build_unidock_task_spec(
     pair: _PlannedPair,
     *,
@@ -396,17 +463,7 @@ def _build_unidock_task_spec(
     urgent: bool,
 ) -> tuple[TaskSpec, ManifestDockingTask]:
     adapter = registry.get("docking", _DOCKING_ENGINE)
-    cfg = UniDockTaskConfig(
-        search_mode=pair.dock_cfg.search_mode,
-        scoring=pair.dock_cfg.scoring,
-        refine_step=pair.dock_cfg.effective_refine_step,
-        num_modes=pair.dock_cfg.num_modes,
-        energy_range=pair.dock_cfg.energy_range,
-        epik_penalties=pair.dock_cfg.epik_penalties,
-        autobox_add=pair.dock_cfg.autobox_add,
-        seed=pair.dock_cfg.seed,
-        box_dims=pair.dock_cfg.box_dims_angstrom,
-    )
+    cfg = _make_unidock_task_config(pair.dock_cfg)
     inputs = (
         TaskInputArtifact(
             logical_name="receptor",
@@ -428,11 +485,11 @@ def _build_unidock_task_spec(
         ),
     )
     staged_map = {art.logical_name: Path("../in") / art.local_filename for art in inputs}
-    cmd = adapter.build_command(staged_map, Path("."), cfg)
-    if urgent:
-        cmd = cmd.model_copy(
-            update={"resources": cmd.resources.model_copy(update={"partition": "urgent"})}
-        )
+    cmd = _apply_docking_resources(
+        adapter.build_command(staged_map, Path("."), cfg),
+        dock_cfg=pair.dock_cfg,
+        urgent=urgent,
+    )
     short_h = pair.param_hash[:12]
     ik = pair.substance.inchikey
     task_id = f"dock_{pair.frame.name}_{ik[:14]}_{short_h}"
@@ -458,6 +515,101 @@ def _build_unidock_task_spec(
         ref_ligand_key=pair.ref_ligand_key,
         receipt_key=f"{out_prefix}/{task_id}_result.json",
         compute_insitu_rmsd=pair.compute_insitu_rmsd,
+    )
+    return spec, entry
+
+
+def _build_unidock_batch_task_spec(
+    chunk: Sequence[_PlannedPair],
+    *,
+    batch_idx: int,
+    project_id: str,
+    store: ArtifactStore,
+    registry: EngineRegistry,
+    urgent: bool,
+) -> tuple[TaskSpec, ManifestDockingTask]:
+    lead = chunk[0]
+    batch_hash = hashlib.sha256(
+        "|".join(p.param_hash for p in chunk).encode("utf-8")
+    ).hexdigest()
+    short_h = batch_hash[:12]
+    task_id = f"dock_{lead.frame.name}_batch{batch_idx:03d}_{short_h}"
+
+    with tempfile.TemporaryDirectory(prefix="sbdd_dock_batch_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        combined_mols = []
+        for idx, pair in enumerate(chunk):
+            lig_local = tmp_root / f"lig_{idx:05d}.sdf"
+            store.get_file(pair.ligand_key, lig_local)
+            for mol in read_all_sdf_mols(lig_local, sanitize=False):
+                mol.SetProp("_Name", pair.substance.inchikey)
+                combined_mols.append(mol)
+        batch_local = tmp_root / "batch_ligands.sdf"
+        write_v2000_sdf(batch_local, combined_mols)
+        batch_lig_key = f"_runs/{project_id}/docking/batches/{task_id}_ligands.sdf"
+        batch_lig_ref = store.put_file(batch_lig_key, batch_local, overwrite=True)
+
+    adapter = registry.get("docking", _DOCKING_ENGINE)
+    cfg = _make_unidock_task_config(lead.dock_cfg)
+    inputs = (
+        TaskInputArtifact(
+            logical_name="receptor",
+            artifact_key=lead.receptor_key,
+            local_filename="receptor.pdb",
+            expected_sha256=lead.receptor_sha256,
+        ),
+        TaskInputArtifact(
+            logical_name="ligand",
+            artifact_key=batch_lig_ref.key,
+            local_filename="ligand.sdf",
+            expected_sha256=batch_lig_ref.sha256,
+        ),
+        TaskInputArtifact(
+            logical_name="ref_ligand",
+            artifact_key=lead.ref_ligand_key,
+            local_filename="ref_ligand.sdf",
+            expected_sha256=lead.ref_ligand_sha256,
+        ),
+    )
+    staged_map = {art.logical_name: Path("../in") / art.local_filename for art in inputs}
+    cmd = _apply_docking_resources(
+        adapter.build_command(staged_map, Path("."), cfg),
+        dock_cfg=lead.dock_cfg,
+        urgent=urgent,
+    )
+    out_prefix = f"_runs/{project_id}/docking/batches/{task_id}"
+    spec = TaskSpec(
+        task_id=task_id,
+        stage="docking",
+        engine=_DOCKING_ENGINE,
+        param_hash=batch_hash,
+        command=cmd,
+        inputs=inputs,
+        output_prefix=out_prefix,
+    )
+    members = tuple(
+        ManifestBatchMember(
+            substance_id=p.substance.id,
+            substance_name=p.substance.name,
+            substance_inchikey=p.substance.inchikey,
+            param_hash=p.param_hash,
+            compute_insitu_rmsd=p.compute_insitu_rmsd,
+        )
+        for p in chunk
+    )
+    entry = ManifestDockingTask(
+        task_id=task_id,
+        receptor_frame_id=lead.frame.id,
+        receptor_frame_name=lead.frame.name,
+        target_name=lead.target_name,
+        substance_id=lead.substance.id,
+        substance_name=lead.substance.name,
+        substance_inchikey=lead.substance.inchikey,
+        param_hash=batch_hash,
+        ref_ligand_key=lead.ref_ligand_key,
+        receipt_key=f"{out_prefix}/{task_id}_result.json",
+        compute_insitu_rmsd=False,
+        batch_members=members,
     )
     return spec, entry
 
@@ -509,27 +661,174 @@ def _get_or_create_docking_run(
     return run
 
 
+def _upsert_pose_set_for_substance(
+    session: Session,
+    *,
+    receptor_frame_id: int,
+    receptor_frame_name: str,
+    substance_id: int,
+    substance_inchikey: str,
+    param_hash: str,
+    artifact_key: str,
+    local_sdf: Path,
+    ref_local: Path | None,
+    run_id: int,
+    force: bool,
+) -> None:
+    states_by_hash = {
+        st.state_hash: st.id
+        for st in session.scalars(
+            select(SubstanceState).where(SubstanceState.substance_id == substance_id)
+        ).all()
+    }
+    pose_set = build_docking_pose_set(
+        local_sdf,
+        receptor_frame_name=receptor_frame_name,
+        substance_inchikey=substance_inchikey,
+        param_hash=param_hash,
+        artifact_key=artifact_key,
+        reference_ligand_sdf=ref_local,
+    )
+
+    pose_ids: list[int] = []
+    for rec in pose_set.poses:
+        st_id = _match_pose_state_id(states_by_hash, local_sdf, rec.mode_index)
+        existing = session.scalar(
+            select(DockingPose).where(
+                DockingPose.receptor_frame_id == receptor_frame_id,
+                DockingPose.substance_id == substance_id,
+                DockingPose.substance_state_id == st_id,
+                DockingPose.engine == _DOCKING_ENGINE,
+                DockingPose.param_hash == param_hash,
+                DockingPose.mode_index == rec.mode_index,
+            )
+        )
+        rounded_aff = round(rec.vina_affinity, _FLOAT_ROUND_DIGITS)
+        if existing is None:
+            existing = DockingPose(
+                receptor_frame_id=receptor_frame_id,
+                substance_id=substance_id,
+                substance_state_id=st_id,
+                engine=_DOCKING_ENGINE,
+                param_hash=param_hash,
+                mode_index=rec.mode_index,
+                vina_affinity=rounded_aff,
+                insitu_rmsd=rec.insitu_rmsd,
+                artifact_key=artifact_key,
+            )
+            session.add(existing)
+            session.flush()
+        elif force:
+            existing.vina_affinity = rounded_aff
+            existing.insitu_rmsd = rec.insitu_rmsd
+            existing.artifact_key = artifact_key
+            session.flush()
+        pose_ids.append(existing.id)
+
+    if force:
+        stale_rows = list(
+            session.scalars(
+                select(DockingPose).where(
+                    DockingPose.receptor_frame_id == receptor_frame_id,
+                    DockingPose.substance_id == substance_id,
+                    DockingPose.engine == _DOCKING_ENGINE,
+                    DockingPose.param_hash == param_hash,
+                    DockingPose.mode_index > len(pose_set.poses),
+                )
+            ).all()
+        )
+        for stale in stale_rows:
+            session.delete(stale)
+        if stale_rows:
+            session.flush()
+
+    _link_run_poses(session, run_id, pose_ids)
+
+
+def _ingest_batch_docking_task(
+    session: Session,
+    store: ArtifactStore,
+    entry: ManifestDockingTask,
+    batch_sdf_key: str,
+    run_id: int,
+    *,
+    force: bool,
+) -> int:
+    with tempfile.TemporaryDirectory(prefix="sbdd_dock_batch_rec_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        batch_local = tmp_root / "batch_docked.sdf"
+        store.get_file(batch_sdf_key, batch_local)
+        all_mols = read_all_sdf_mols(batch_local, sanitize=False)
+        ref_local: Path | None = None
+        if any(m.compute_insitu_rmsd for m in entry.batch_members):
+            ref_local = tmp_root / "ref_ligand.sdf"
+            store.get_file(entry.ref_ligand_key, ref_local)
+
+        ingested = 0
+        for member in entry.batch_members:
+            member_mols = [
+                m for m in all_mols if extract_mol_title(m) == member.substance_inchikey
+            ]
+            if not member_mols:
+                raise OrchestrationError(
+                    f"Batched docking task {entry.task_id!r} produced zero poses for "
+                    f"substance {member.substance_name!r} ({member.substance_inchikey})."
+                )
+            for mol in member_mols:
+                mol.SetProp("_Name", member.substance_name)
+            sub_local = tmp_root / f"{member.substance_inchikey}.sdf"
+            write_v2000_sdf(sub_local, member_mols)
+            short_h = member.param_hash[:12]
+            ik = member.substance_inchikey
+            cache_key = (
+                f"docking/cache/{entry.receptor_frame_name}/"
+                f"{_DOCKING_ENGINE}_{short_h}/{ik[:2]}/{ik}/docked_poses.sdf"
+            )
+            sub_ref = store.put_file(cache_key, sub_local, overwrite=True)
+            register_artifact(session, sub_ref, kind="docked_poses_sdf", overwrite=force)
+            _upsert_pose_set_for_substance(
+                session,
+                receptor_frame_id=entry.receptor_frame_id,
+                receptor_frame_name=entry.receptor_frame_name,
+                substance_id=member.substance_id,
+                substance_inchikey=ik,
+                param_hash=member.param_hash,
+                artifact_key=sub_ref.key,
+                local_sdf=sub_local,
+                ref_local=ref_local if member.compute_insitu_rmsd else None,
+                run_id=run_id,
+                force=force,
+            )
+            ingested += 1
+        return ingested
+
+
 def _ingest_one_docking_task(
     session: Session,
     store: ArtifactStore,
     entry: ManifestDockingTask,
     res_obj: TaskResult,
     run_id: int,
-) -> None:
+    *,
+    force: bool,
+) -> int:
     out_by_name = {o.logical_name: o for o in res_obj.outputs}
     if "docked_sdf" not in out_by_name:
         raise OrchestrationError(
             f"Docking task {entry.task_id!r} missing required 'docked_sdf' output."
         )
-    sdf_ref = store.stat(out_by_name["docked_sdf"].artifact_key)
-    register_artifact(session, sdf_ref, kind="docked_poses_sdf")
+    if entry.batch_members:
+        return _ingest_batch_docking_task(
+            session,
+            store,
+            entry,
+            out_by_name["docked_sdf"].artifact_key,
+            run_id,
+            force=force,
+        )
 
-    states_by_hash = {
-        st.state_hash: st.id
-        for st in session.scalars(
-            select(SubstanceState).where(SubstanceState.substance_id == entry.substance_id)
-        ).all()
-    }
+    sdf_ref = store.stat(out_by_name["docked_sdf"].artifact_key)
+    register_artifact(session, sdf_ref, kind="docked_poses_sdf", overwrite=force)
 
     with tempfile.TemporaryDirectory(prefix="sbdd_dock_rec_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -539,45 +838,20 @@ def _ingest_one_docking_task(
         if entry.compute_insitu_rmsd:
             ref_local = tmp_root / "ref_ligand.sdf"
             store.get_file(entry.ref_ligand_key, ref_local)
-
-        pose_set = build_docking_pose_set(
-            local_sdf,
+        _upsert_pose_set_for_substance(
+            session,
+            receptor_frame_id=entry.receptor_frame_id,
             receptor_frame_name=entry.receptor_frame_name,
+            substance_id=entry.substance_id,
             substance_inchikey=entry.substance_inchikey,
             param_hash=entry.param_hash,
             artifact_key=sdf_ref.key,
-            reference_ligand_sdf=ref_local,
+            local_sdf=local_sdf,
+            ref_local=ref_local,
+            run_id=run_id,
+            force=force,
         )
-
-        pose_ids: list[int] = []
-        for rec in pose_set.poses:
-            st_id = _match_pose_state_id(states_by_hash, local_sdf, rec.mode_index)
-            existing = session.scalar(
-                select(DockingPose).where(
-                    DockingPose.receptor_frame_id == entry.receptor_frame_id,
-                    DockingPose.substance_id == entry.substance_id,
-                    DockingPose.substance_state_id == st_id,
-                    DockingPose.engine == _DOCKING_ENGINE,
-                    DockingPose.param_hash == entry.param_hash,
-                    DockingPose.mode_index == rec.mode_index,
-                )
-            )
-            if existing is None:
-                existing = DockingPose(
-                    receptor_frame_id=entry.receptor_frame_id,
-                    substance_id=entry.substance_id,
-                    substance_state_id=st_id,
-                    engine=_DOCKING_ENGINE,
-                    param_hash=entry.param_hash,
-                    mode_index=rec.mode_index,
-                    vina_affinity=round(rec.vina_affinity, _FLOAT_ROUND_DIGITS),
-                    insitu_rmsd=rec.insitu_rmsd,
-                    artifact_key=sdf_ref.key,
-                )
-                session.add(existing)
-                session.flush()
-            pose_ids.append(existing.id)
-        _link_run_poses(session, run_id, pose_ids)
+    return 1
 
 
 def query_docking_table_rows(
@@ -758,8 +1032,9 @@ def reconcile_docking_manifest(
             if res_obj.status != "succeeded":
                 failed.append(entry.task_id)
                 continue
-            _ingest_one_docking_task(session, store, entry, res_obj, run.id)
-            reconciled_pairs += 1
+            reconciled_pairs += _ingest_one_docking_task(
+                session, store, entry, res_obj, run.id, force=manifest.force
+            )
 
         rows = query_docking_table_rows(session, run_name=manifest.run_name)
 
@@ -908,6 +1183,52 @@ def _plan_redock_pairs(
     return planned
 
 
+def _build_docking_task_specs(
+    delta_pairs: Sequence[_PlannedPair],
+    *,
+    mode: Literal["screening", "redocking"],
+    batch_size: int,
+    project_id: str,
+    store: ArtifactStore,
+    registry: EngineRegistry,
+    urgent: bool,
+) -> tuple[list[TaskSpec], list[ManifestDockingTask]]:
+    specs: list[TaskSpec] = []
+    entries: list[ManifestDockingTask] = []
+    if mode != "screening" or batch_size <= 1:
+        for pair in delta_pairs:
+            spec, entry = _build_unidock_task_spec(pair, registry=registry, urgent=urgent)
+            specs.append(spec)
+            entries.append(entry)
+        return specs, entries
+
+    grouped: dict[tuple[int, str], list[_PlannedPair]] = {}
+    for pair in delta_pairs:
+        grouped.setdefault((pair.frame.id, pair.ref_ligand_key), []).append(pair)
+
+    batch_idx = 0
+    for group_pairs in grouped.values():
+        for start in range(0, len(group_pairs), batch_size):
+            chunk = group_pairs[start : start + batch_size]
+            if len(chunk) == 1:
+                spec, entry = _build_unidock_task_spec(
+                    chunk[0], registry=registry, urgent=urgent
+                )
+            else:
+                spec, entry = _build_unidock_batch_task_spec(
+                    chunk,
+                    batch_idx=batch_idx,
+                    project_id=project_id,
+                    store=store,
+                    registry=registry,
+                    urgent=urgent,
+                )
+                batch_idx += 1
+            specs.append(spec)
+            entries.append(entry)
+    return specs, entries
+
+
 def _execute_docking_plan(
     *,
     resolved_dir: Path,
@@ -918,6 +1239,7 @@ def _execute_docking_plan(
     run_name: str,
     dock_cfg: DockingConfig,
     planned: Sequence[_PlannedPair],
+    force: bool,
     local: bool,
     urgent: bool,
     pipeline_config_path: Path | None,
@@ -943,14 +1265,19 @@ def _execute_docking_plan(
             param_hash=compute_param_hash(dock_cfg),
             canonical_json=dock_cfg.model_dump_json(),
         )
-        cached_pairs, delta_pairs = _partition_cached_and_delta_pairs(session, store, planned)
+        cached_pairs, delta_pairs = _partition_cached_and_delta_pairs(
+            session, store, planned, force=force
+        )
 
-    specs: list[TaskSpec] = []
-    delta_entries: list[ManifestDockingTask] = []
-    for pair in delta_pairs:
-        spec, entry = _build_unidock_task_spec(pair, registry=active_registry, urgent=urgent)
-        specs.append(spec)
-        delta_entries.append(entry)
+    specs, delta_entries = _build_docking_task_specs(
+        delta_pairs,
+        mode=mode,
+        batch_size=dock_cfg.batch_size,
+        project_id=project_id,
+        store=store,
+        registry=active_registry,
+        urgent=urgent,
+    )
 
     manifest = DockingManifest(
         run_name=run_name,
@@ -965,6 +1292,7 @@ def _execute_docking_plan(
             for p in cached_pairs
         ),
         delta_tasks=tuple(delta_entries),
+        force=force,
     )
     manifest_path = resolved_dir / DOCKING_MANIFEST_FILENAME
     manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
@@ -996,7 +1324,7 @@ def _execute_docking_plan(
             mode=mode,
             execution_mode="local",
             cache_hits=len(cached_pairs),
-            delta_count=len(specs),
+            delta_count=len(delta_pairs),
             submitted_jobs=(),
             manifest_path=manifest_path,
             rows=rec.rows,
@@ -1032,7 +1360,7 @@ def _execute_docking_plan(
         mode=mode,
         execution_mode="slurm",
         cache_hits=len(cached_pairs),
-        delta_count=len(specs),
+        delta_count=len(delta_pairs),
         submitted_jobs=tuple(submissions),
         manifest_path=manifest_path,
         rows=(),
@@ -1057,6 +1385,7 @@ def run_dock(
     ligands: Sequence[str] | None = None,
     ref_ligand: Path | None = None,
     box_dims: str | None = None,
+    force: bool = False,
     local: bool = False,
     urgent: bool = False,
     pipeline_config_path: Path | None = None,
@@ -1093,6 +1422,7 @@ def run_dock(
         run_name=run_name or _default_run_name("dock"),
         dock_cfg=dock_cfg,
         planned=planned,
+        force=force,
         local=local,
         urgent=urgent,
         pipeline_config_path=pipeline_config_path,
@@ -1111,6 +1441,7 @@ def run_redock(
     target: str | None = None,
     frames: Sequence[str] | None = None,
     box_dims: str | None = None,
+    force: bool = False,
     local: bool = False,
     urgent: bool = False,
     pipeline_config_path: Path | None = None,
@@ -1144,6 +1475,7 @@ def run_redock(
         run_name=run_name or _default_run_name("redock"),
         dock_cfg=dock_cfg,
         planned=planned,
+        force=force,
         local=local,
         urgent=urgent,
         pipeline_config_path=pipeline_config_path,

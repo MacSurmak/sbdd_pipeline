@@ -142,18 +142,25 @@ def upsert_config_snapshot(
     return snap
 
 
-def register_artifact(session: Session, ref: ArtifactRef, *, kind: str) -> Artifact:
+def register_artifact(
+    session: Session, ref: ArtifactRef, *, kind: str, overwrite: bool = False
+) -> Artifact:
     """
     Idempotently registers an ArtifactRef in the DB.
-    Raises DatabaseError if `ref.key` is already registered with a different SHA-256.
+    Raises DatabaseError if `ref.key` is already registered with a different SHA-256
+    unless `overwrite=True` (explicit `--force` recomputation).
     """
     existing = session.scalar(select(Artifact).where(Artifact.key == ref.key))
     if existing is not None:
         if existing.sha256 != ref.sha256 or existing.size_bytes != ref.size_bytes:
-            raise DatabaseError(
-                f"Artifact key '{ref.key}' already registered with different digest "
-                f"(db={existing.sha256[:12]}, incoming={ref.sha256[:12]})"
-            )
+            if not overwrite:
+                raise DatabaseError(
+                    f"Artifact key '{ref.key}' already registered with different digest "
+                    f"(db={existing.sha256[:12]}, incoming={ref.sha256[:12]})"
+                )
+            existing.sha256 = ref.sha256
+            existing.size_bytes = ref.size_bytes
+            session.flush()
         return existing
 
     art = Artifact(

@@ -29,11 +29,11 @@ class UniDockTaskConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    search_mode: Literal["fast", "balance", "detail"] = "balance"
+    search_mode: Literal["fast", "balance", "detail"] = "detail"
     scoring: Literal["vina", "vinardo", "ad4"] = "vina"
     refine_step: int = Field(default=5, ge=1, le=50)
-    num_modes: int = Field(default=9, ge=1, le=50)
-    energy_range: float = Field(default=3.0, gt=0.0, le=20.0)
+    num_modes: int = Field(default=16, ge=1, le=50)
+    energy_range: float = Field(default=5.0, gt=0.0, le=20.0)
     epik_penalties: bool = True
     autobox_add: float = Field(default=4.0, ge=0.0, le=25.0)
     seed: int = Field(default=42, ge=0)
@@ -154,7 +154,7 @@ class UniDockAdapter(EngineAdapter):
         return UniDockTaskConfig
 
     def default_resources(self) -> ResourceSpec:
-        return ResourceSpec(cpus=2, mem_gb=8, gpus=1, walltime_minutes=120)
+        return ResourceSpec(cpus=4, mem_gb=8, gpus=1, walltime_minutes=120)
 
     def build_command(
         self,
