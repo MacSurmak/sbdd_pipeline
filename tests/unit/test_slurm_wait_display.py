@@ -9,13 +9,14 @@ from rich.console import Console
 
 from sbdd.cli.project_cmds import _render_slurm_wait_view
 from sbdd.config import SlurmClusterConfig
-from sbdd.orchestration.contracts import CommandSpec
+from sbdd.orchestration.contracts import CommandSpec, TaskSpec
 from sbdd.orchestration.runner import ProcessResult, ProcessRunner
 from sbdd.orchestration.slurm import (
     SlurmActiveJob,
     SlurmEngine,
     SlurmWaitSnapshot,
     format_job_id_ranges,
+    format_slurm_job_name,
 )
 
 _EXPECTED_POLL_COUNT: Final[int] = 3
@@ -141,3 +142,21 @@ def test_render_slurm_wait_view_displays_nodes_and_running_table() -> None:
     assert "bigcomp (1)" in rendered
     assert "29346" in rendered
     assert "ligprep_[batch_01]" in rendered
+
+
+def test_format_slurm_job_name_compresses_long_batch_ids() -> None:
+    spec = TaskSpec(
+        task_id="dock_26IV_central_umotif_ctd_batch001_7bc71cd32c45",
+        stage="docking",
+        engine="unidock",
+        param_hash="a" * 64,
+        inputs=(),
+        output_prefix="docking/test",
+        command=CommandSpec(argv=("unidock",), timeout_seconds=60),
+    )
+    job_name = format_slurm_job_name(spec)
+    max_len = 32
+    assert len(job_name) <= max_len
+    assert job_name.startswith("ud_")
+    assert job_name.endswith("_b001")
+    assert "7bc71cd32c45" not in job_name

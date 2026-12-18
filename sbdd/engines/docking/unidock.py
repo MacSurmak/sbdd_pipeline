@@ -33,7 +33,8 @@ from sbdd.domain.chem.sdf import extract_mol_title, read_all_sdf_mols
 from sbdd.orchestration.runner import resolve_binary, resolve_node_scratch_dir
 from sbdd.orchestration.telemetry import (
     TELEMETRY_TASK_ID_ENV,
-    UdpTelemetrySink,
+    NullTelemetrySink,
+    default_telemetry_sink,
     sample_hardware,
 )
 
@@ -245,7 +246,8 @@ def _run_unidock_with_progress(
         if TELEMETRY_TASK_ID_ENV in os.environ
         else ""
     )
-    sink = UdpTelemetrySink.from_env() if task_id else None
+    resolved_sink = default_telemetry_sink() if task_id else NullTelemetrySink()
+    sink = None if isinstance(resolved_sink, NullTelemetrySink) else resolved_sink
     node_name = socket.gethostname()
     t0 = time.monotonic()
 

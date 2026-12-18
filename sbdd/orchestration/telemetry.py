@@ -31,6 +31,7 @@ HEARTBEAT_INTERVAL_S: Final[float] = 5.0
 TELEMETRY_HOST_ENV: Final[str] = "SBDD_TELEMETRY_HOST"
 TELEMETRY_PORT_ENV: Final[str] = "SBDD_TELEMETRY_PORT"
 TELEMETRY_TASK_ID_ENV: Final[str] = "SBDD_TELEMETRY_TASK_ID"
+SLURM_JOB_ID_ENV: Final[str] = "SLURM_JOB_ID"
 _NVIDIA_SMI_TIMEOUT_S: Final[int] = 2
 _NVIDIA_SMI_FIELDS: Final[int] = 3
 _KB_PER_MB: Final[float] = 1024.0
@@ -180,6 +181,25 @@ class UdpTelemetrySink:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.sendto(datagram, (self._host, self._port))
 
+
+
+def default_telemetry_sink() -> TelemetrySink:
+    """
+    Resolves the default telemetry sink:
+      - Explicit `SBDD_TELEMETRY_HOST` / `SBDD_TELEMETRY_PORT` -> `UdpTelemetrySink.from_env()`.
+      - Inside a Slurm job (`SLURM_JOB_ID` set) without explicit host/port -> `NullTelemetrySink()`
+        so local workers do not duplicate packets already emitted by the cluster daemon.
+      - Local runs outside Slurm -> `UdpTelemetrySink.from_env()`.
+    """
+    explicit_target = (
+        (TELEMETRY_HOST_ENV in os.environ and bool(os.environ[TELEMETRY_HOST_ENV].strip()))
+        or (TELEMETRY_PORT_ENV in os.environ and bool(os.environ[TELEMETRY_PORT_ENV].strip()))
+    )
+    if explicit_target:
+        return UdpTelemetrySink.from_env()
+    if SLURM_JOB_ID_ENV in os.environ and os.environ[SLURM_JOB_ID_ENV].strip():
+        return NullTelemetrySink()
+    return UdpTelemetrySink.from_env()
 
 class TaskTelemetrySession:
     """Lifecycle-scoped telemetry emitter with live hardware sampling and exit event."""
