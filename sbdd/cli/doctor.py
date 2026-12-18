@@ -17,6 +17,7 @@ from sbdd.db import create_db_engine, detect_schema_drift
 _MIN_PYTHON_MINOR: Final[int] = 14
 _SLURM_BINARIES: Final[tuple[str, ...]] = ("sbatch", "squeue", "scancel")
 _PROJECT_DB_FILENAME: Final[str] = "sbdd_state.db"
+_PROJECT_YAML_FILENAME: Final[str] = "project.yaml"
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,8 +90,9 @@ def _check_binary_or_path(
 
 
 def _check_project_db_schema(project_dir: Path) -> DoctorCheck | None:
+    project_yaml = (project_dir / _PROJECT_YAML_FILENAME).resolve()
     db_path = (project_dir / _PROJECT_DB_FILENAME).resolve()
-    if not db_path.is_file():
+    if not project_yaml.is_file() or not db_path.is_file():
         return None
     engine = create_db_engine(f"sqlite:///{db_path}")
     try:
