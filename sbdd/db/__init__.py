@@ -1,5 +1,14 @@
 """SQLAlchemy 2.0 3NF relational metadata layer (SQLite WAL & PostgreSQL compatible)."""
 
+from sbdd.db.bulk import (
+    SQLITE_IN_BATCH_SIZE,
+    BulkLibraryUpsertStats,
+    SubstanceBulkRow,
+    bulk_fetch_cached_docking_artifacts,
+    bulk_link_docking_run_poses,
+    bulk_register_artifacts,
+    bulk_upsert_library_substances,
+)
 from sbdd.db.models import (
     FORBIDDEN_SCRATCH_TOKENS,
     Artifact,
@@ -80,6 +89,9 @@ from sbdd.db.session import (
 
 __all__ = [
     "FORBIDDEN_SCRATCH_TOKENS",
+    "SQLITE_IN_BATCH_SIZE",
+    "BulkLibraryUpsertStats",
+    "SubstanceBulkRow",
     "FRAMEWORK_DIR",
     "Artifact",
     "Base",
@@ -121,6 +133,10 @@ __all__ = [
     "TargetTreeSummary",
     "TrajectoryChunk",
     "TrajectoryCluster",
+    "bulk_fetch_cached_docking_artifacts",
+    "bulk_link_docking_run_poses",
+    "bulk_register_artifacts",
+    "bulk_upsert_library_substances",
     "create_db_engine",
     "create_docking_run",
     "delete_config_override",

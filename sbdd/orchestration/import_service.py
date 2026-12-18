@@ -24,7 +24,10 @@ from sbdd.config import (
 )
 from sbdd.db import (
     ProjectTreeSnapshot,
+    SubstanceBulkRow,
     SubstanceLineageSnapshot,
+    bulk_register_artifacts,
+    bulk_upsert_library_substances,
     StructuralPose,
     get_or_create_target,
     init_project_db,
@@ -39,7 +42,6 @@ from sbdd.db import (
     upsert_structural_pose,
     upsert_substance,
     upsert_substance_state,
-    upsert_substance_with_library,
 )
 from sbdd.domain.chem.constants import format_pdb_resname
 from sbdd.domain.chem.identity import (
@@ -57,7 +59,7 @@ from sbdd.domain.chem.structure import (
 )
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.prep.adapters import DEFAULT_SCHRODINGER_BIN
-from sbdd.storage import ArtifactStore, NfsArtifactStore
+from sbdd.storage import ArtifactRef, ArtifactStore, NfsArtifactStore
 
 PROJECT_CONFIG_FILENAME: Final[str] = "project.yaml"
 PROJECT_DB_FILENAME: Final[str] = "sbdd_state.db"
@@ -619,6 +621,8 @@ def _import_sdf_library(
     total_mols = len(blocks)
     name_to_ik = load_substance_name_to_inchikey(session)
     seen_inchikeys: set[str] = set()
+    art_refs: list[ArtifactRef] = []
+    bulk_rows: list[SubstanceBulkRow] = []
     failed = 0
 
     for idx, block_text in blocks:
@@ -648,18 +652,22 @@ def _import_sdf_library(
             payload = _stamp_molblock_title(block_text, mol_title)
             art_ref = store.put_bytes(art_key, payload, overwrite=force)
 
-        register_artifact(session, art_ref, kind="ligand_raw_sdf")
-        upsert_substance_with_library(
-            session,
-            inchikey=parent_ik,
-            smiles=parent_smi,
-            name=mol_title,
-            res_name="LIG",
-            library_name=library_name,
-            artifact_key=art_ref.key,
-            sdf_sha256=art_ref.sha256,
+        art_refs.append(art_ref)
+        bulk_rows.append(
+            SubstanceBulkRow(
+                inchikey=parent_ik,
+                smiles=parent_smi,
+                name=mol_title,
+                res_name="LIG",
+                substance_type="ligand",
+                artifact_key=art_ref.key,
+                sdf_sha256=art_ref.sha256,
+            )
         )
         seen_inchikeys.add(parent_ik)
+
+    bulk_register_artifacts(session, art_refs, kind="ligand_raw_sdf", overwrite=force)
+    bulk_upsert_library_substances(session, library_name, bulk_rows, force=force)
 
     return ImportedLibraryResult(
         library_name=library_name,
@@ -682,6 +690,8 @@ def _import_smiles_library(
     total_records = len(entries) + failed
     name_to_ik = load_substance_name_to_inchikey(session)
     seen_inchikeys: set[str] = set()
+    art_refs: list[ArtifactRef] = []
+    bulk_rows: list[SubstanceBulkRow] = []
 
     with tempfile.TemporaryDirectory(prefix="sbdd_smi_import_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -701,18 +711,22 @@ def _import_smiles_library(
                 write_v2000_sdf(sdf_file, [mol])
                 art_ref = store.put_file(art_key, sdf_file, overwrite=force)
 
-            register_artifact(session, art_ref, kind="ligand_raw_sdf")
-            upsert_substance_with_library(
-                session,
-                inchikey=parent_ik,
-                smiles=parent_smi,
-                name=mol_title,
-                res_name="LIG",
-                library_name=library_name,
-                artifact_key=art_ref.key,
-                sdf_sha256=art_ref.sha256,
+            art_refs.append(art_ref)
+            bulk_rows.append(
+                SubstanceBulkRow(
+                    inchikey=parent_ik,
+                    smiles=parent_smi,
+                    name=mol_title,
+                    res_name="LIG",
+                    substance_type="ligand",
+                    artifact_key=art_ref.key,
+                    sdf_sha256=art_ref.sha256,
+                )
             )
             seen_inchikeys.add(parent_ik)
+
+    bulk_register_artifacts(session, art_refs, kind="ligand_raw_sdf", overwrite=force)
+    bulk_upsert_library_substances(session, library_name, bulk_rows, force=force)
 
     return ImportedLibraryResult(
         library_name=library_name,

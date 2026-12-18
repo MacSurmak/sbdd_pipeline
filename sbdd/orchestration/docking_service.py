@@ -23,6 +23,8 @@ from sbdd.config import (
     compute_param_hash,
 )
 from sbdd.db import (
+    bulk_fetch_cached_docking_artifacts,
+    bulk_link_docking_run_poses,
     DockingPose,
     DockingRun,
     DockingRunPose,
@@ -408,20 +410,27 @@ def _partition_cached_and_delta_pairs(
 ) -> tuple[list[_PlannedPair], list[_PlannedPair]]:
     if force:
         return [], list(planned)
+    sub_ids_by_frame: dict[int, list[int]] = {}
+    for pair in planned:
+        sub_ids_by_frame.setdefault(pair.frame.id, []).append(pair.substance.id)
+
+    cache_by_frame: dict[int, dict[tuple[int, str], list[tuple[int, str]]]] = {
+        fid: bulk_fetch_cached_docking_artifacts(
+            session,
+            receptor_frame_id=fid,
+            engine=_DOCKING_ENGINE,
+            substance_ids=sids,
+        )
+        for fid, sids in sub_ids_by_frame.items()
+    }
+
     cached: list[_PlannedPair] = []
     delta: list[_PlannedPair] = []
     for pair in planned:
-        existing_poses = list(
-            session.scalars(
-                select(DockingPose).where(
-                    DockingPose.receptor_frame_id == pair.frame.id,
-                    DockingPose.substance_id == pair.substance.id,
-                    DockingPose.engine == _DOCKING_ENGINE,
-                    DockingPose.param_hash == pair.param_hash,
-                )
-            ).all()
+        existing_entries = cache_by_frame[pair.frame.id].get(
+            (pair.substance.id, pair.param_hash), []
         )
-        if existing_poses and all(store.exists(p.artifact_key) for p in existing_poses):
+        if existing_entries and all(store.exists(key) for _, key in existing_entries):
             cached.append(pair)
         else:
             delta.append(pair)
@@ -627,18 +636,7 @@ def _match_pose_state_id(
 
 
 def _link_run_poses(session: Session, run_id: int, pose_ids: Sequence[int]) -> None:
-    existing = set(
-        session.scalars(
-            select(DockingRunPose.docking_pose_id).where(
-                DockingRunPose.docking_run_id == run_id
-            )
-        ).all()
-    )
-    for pid in pose_ids:
-        if pid not in existing:
-            session.add(DockingRunPose(docking_run_id=run_id, docking_pose_id=pid))
-            existing.add(pid)
-    session.flush()
+    bulk_link_docking_run_poses(session, docking_run_id=run_id, pose_ids=pose_ids)
 
 
 def _get_or_create_docking_run(
