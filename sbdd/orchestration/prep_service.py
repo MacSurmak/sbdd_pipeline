@@ -39,6 +39,7 @@ from sbdd.config import (
 )
 from sbdd.config.project import PrepConfig
 from sbdd.db import (
+    SQLITE_IN_BATCH_SIZE,
     EpikRun,
     EpikRunState,
     MdSystem,
@@ -46,7 +47,10 @@ from sbdd.db import (
     StructuralPose,
     Substance,
     SubstanceState,
+    SubstanceStateReadyRow,
     Target,
+    bulk_mark_substances_ready,
+    bulk_register_artifacts,
     init_project_db,
     register_artifact,
     session_scope,
@@ -76,7 +80,7 @@ from sbdd.orchestration.import_service import (
 from sbdd.orchestration.registry import EngineRegistry
 from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
 from sbdd.orchestration.worker import execute_registered_task
-from sbdd.storage.protocol import ArtifactStore
+from sbdd.storage.protocol import ArtifactRef, ArtifactStore
 
 PREP_MANIFEST_FILENAME: Final[str] = "prep_manifest.json"
 _EPIK_PH_EPS: Final[float] = 1e-4
@@ -1567,6 +1571,21 @@ def _reconcile_one_branch(
     )
 
 
+def _fetch_substance_ids_by_name(
+    session: Session, names: Sequence[str]
+) -> dict[str, int]:
+    unique_names = sorted(set(names))
+    result: dict[str, int] = {}
+    for start in range(0, len(unique_names), SQLITE_IN_BATCH_SIZE):
+        chunk = unique_names[start : start + SQLITE_IN_BATCH_SIZE]
+        rows = session.execute(
+            select(Substance.id, Substance.name).where(Substance.name.in_(chunk))
+        ).all()
+        for sub_id, sub_name in rows:
+            result[str(sub_name)] = int(sub_id)
+    return result
+
+
 def _reconcile_ligprep_batch(
     session: Session,
     store: ArtifactStore,
@@ -1581,16 +1600,25 @@ def _reconcile_ligprep_batch(
     if not lines:
         raise OrchestrationError(f"LigPrep batch {batch.task_id!r} produced empty receipt.")
 
-    reconciled_subs = 0
+    parsed_rows: list[tuple[int, str, str, str]] = []
+    for row_idx, line in enumerate(lines):
+        parts = line.split("\t")
+        if len(parts) < _LIGPREP_RECEIPT_COLS:
+            raise ValueError(f"FATAL: Corrupted LigPrep receipt line: {line!r}")
+        parsed_rows.append((row_idx, parts[0], parts[1], parts[2]))
+
+    sub_ids_by_name = _fetch_substance_ids_by_name(
+        session, [sub_name for _, sub_name, _, _ in parsed_rows]
+    )
+    mae_refs: list[ArtifactRef] = []
+    sdf_refs: list[ArtifactRef] = []
+    ready_rows: list[SubstanceStateReadyRow] = []
+
     with tempfile.TemporaryDirectory(prefix="sbdd_lp_rec_") as tmp_dir:
         tmp_root = Path(tmp_dir)
-        for row_idx, line in enumerate(lines):
-            parts = line.split("\t")
-            if len(parts) < _LIGPREP_RECEIPT_COLS:
-                raise ValueError(f"FATAL: Corrupted LigPrep receipt line: {line!r}")
-            sub_name, mae_str, sdf_str = parts[0], parts[1], parts[2]
-            sub_row = session.scalar(select(Substance).where(Substance.name == sub_name))
-            if sub_row is None:
+        for row_idx, sub_name, mae_str, sdf_str in parsed_rows:
+            sub_id = sub_ids_by_name.get(sub_name)
+            if sub_id is None:
                 raise KeyError(f"FATAL: Prepared substance '{sub_name}' not found in 3NF DB!")
             mae_key_name = (
                 f"state_{row_idx:04d}_{Path(mae_str).stem}_{Path(mae_str).suffix.lstrip('.').lower()}"
@@ -1604,8 +1632,8 @@ def _reconcile_ligprep_batch(
                 )
             mae_ref = store.stat(out_by_name[mae_key_name].artifact_key)
             sdf_ref = store.stat(out_by_name[sdf_key_name].artifact_key)
-            register_artifact(session, mae_ref, kind="ligand_prepared_mae")
-            register_artifact(session, sdf_ref, kind="ligand_prepared_sdf")
+            mae_refs.append(mae_ref)
+            sdf_refs.append(sdf_ref)
 
             local_sdf = tmp_root / f"lp_{row_idx}.sdf"
             store.get_file(sdf_ref.key, local_sdf)
@@ -1615,27 +1643,26 @@ def _reconcile_ligprep_batch(
                 if mol is None or mol.GetNumAtoms() == 0:
                     continue
                 _, _, _, state_hash, iso_smi, formal_q = get_microstate_identity(mol)
-                st_row = upsert_substance_state(
-                    session,
-                    substance_id=sub_row.id,
-                    state_hash=state_hash,
-                    isomeric_smiles=iso_smi,
-                    formal_charge=formal_q,
-                    state="ready",
-                    sdf_artifact_key=sdf_ref.key,
+                ready_rows.append(
+                    SubstanceStateReadyRow(
+                        substance_id=sub_id,
+                        state_hash=state_hash,
+                        isomeric_smiles=iso_smi,
+                        formal_charge=formal_q,
+                        sdf_artifact_key=sdf_ref.key,
+                        mae_artifact_key=mae_ref.key,
+                        sdf_sha256=sdf_ref.sha256,
+                    )
                 )
-                st_row.mae_artifact_key = mae_ref.key
                 state_count += 1
             if state_count == 0:
                 raise ValueError(
                     f"FATAL: LigPrep SDF for '{sub_name}' yielded zero valid RDKit states!"
                 )
 
-            sub_row.artifact_key = sdf_ref.key
-            sub_row.sdf_sha256 = sdf_ref.sha256
-            sub_row.state = "ready"
-            reconciled_subs += 1
-    return reconciled_subs
+    bulk_register_artifacts(session, mae_refs, kind="ligand_prepared_mae", overwrite=True)
+    bulk_register_artifacts(session, sdf_refs, kind="ligand_prepared_sdf", overwrite=True)
+    return bulk_mark_substances_ready(session, ready_rows)
 
 
 def _cleanup_superseded_raw_entities(

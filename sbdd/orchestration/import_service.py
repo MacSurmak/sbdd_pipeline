@@ -579,7 +579,9 @@ def _stamp_molblock_title(block_text: str, mol_title: str) -> bytes:
     lines = block_text.splitlines()
     if lines:
         lines[0] = mol_title
-    return ("\n".join(lines).rstrip("\r\n") + "\n$$$$\n").encode("utf-8")
+    body = "\n".join(lines).rstrip("\r\n")
+    sep = "\n$$$$\n" if body.endswith("M  END") else "\n\n$$$$\n"
+    return (body + sep).encode("utf-8")
 
 
 def _parse_smiles_entries(

@@ -150,9 +150,15 @@ def _collect_and_write_poses(
                 exact_tmpl, out_sdf, orig_title, apply_epik=apply_epik
             )
         else:
-            raise FileNotFoundError(
-                f"FATAL: Uni-Dock produced neither output PDBQT nor SDF for record {idx} ('{orig_title}')!"
+            if len(templates_by_idx) == 1:
+                raise FileNotFoundError(
+                    f"FATAL: Uni-Dock produced neither output PDBQT nor SDF for record {idx} ('{orig_title}')!"
+                )
+            print(
+                f"WARNING: Uni-Dock produced zero poses for batch record {idx} ('{orig_title}'); skipping.",
+                file=sys.stderr,
             )
+            continue
 
         protomer_pairs.sort(key=lambda x: x[0])
         poses_by_title.setdefault(orig_title, []).extend(protomer_pairs[:num_modes])

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import delete, insert, select, update
 from sqlalchemy.orm import Session
 
 from sbdd.db.models import (
@@ -16,6 +16,7 @@ from sbdd.db.models import (
     DockingPose,
     DockingRunPose,
     Substance,
+    SubstanceState,
     library_substances,
 )
 from sbdd.db.repositories import get_or_create_library
@@ -348,3 +349,237 @@ def bulk_link_docking_run_poses(
     if to_insert:
         session.flush()
     return len(to_insert)
+
+
+@dataclass(frozen=True, slots=True)
+class DockedPoseBulkRow:
+    """Validated payload for bulk inserting/replacing one 3NF `DockingPose` row."""
+
+    substance_id: int
+    substance_state_id: int | None
+    param_hash: str
+    mode_index: int
+    vina_affinity: float
+    insitu_rmsd: float | None
+    artifact_key: str
+
+
+@dataclass(frozen=True, slots=True)
+class SubstanceStateReadyRow:
+    """Validated payload for bulk marking a prepared `SubstanceState` + parent `Substance` ready."""
+
+    substance_id: int
+    state_hash: str
+    isomeric_smiles: str
+    formal_charge: int
+    sdf_artifact_key: str
+    mae_artifact_key: str
+    sdf_sha256: str
+
+
+def _fetch_existing_docking_poses_map(
+    session: Session,
+    *,
+    receptor_frame_id: int,
+    engine: str,
+    substance_ids: Sequence[int],
+) -> tuple[
+    dict[tuple[int, int | None, str, int], int],
+    dict[tuple[int, str], list[int]],
+]:
+    by_unique: dict[tuple[int, int | None, str, int], int] = {}
+    by_pair: dict[tuple[int, str], list[int]] = {}
+    for lo, hi in _chunk_ranges(len(substance_ids)):
+        chunk = substance_ids[lo:hi]
+        found = session.execute(
+            select(
+                DockingPose.id,
+                DockingPose.substance_id,
+                DockingPose.substance_state_id,
+                DockingPose.param_hash,
+                DockingPose.mode_index,
+            ).where(
+                DockingPose.receptor_frame_id == receptor_frame_id,
+                DockingPose.engine == engine,
+                DockingPose.substance_id.in_(chunk),
+            )
+        ).all()
+        for pid, sub_id, st_id, p_hash, mode_idx in found:
+            pid_i = int(pid)
+            sub_i = int(sub_id)
+            st_opt = int(st_id) if st_id is not None else None
+            p_str = str(p_hash)
+            by_unique[(sub_i, st_opt, p_str, int(mode_idx))] = pid_i
+            by_pair.setdefault((sub_i, p_str), []).append(pid_i)
+    return by_unique, by_pair
+
+
+def bulk_replace_docked_poses(
+    session: Session,
+    *,
+    receptor_frame_id: int,
+    engine: str,
+    rows: Sequence[DockedPoseBulkRow],
+    docking_run_id: int | None = None,
+    force: bool = False,
+) -> list[int]:
+    """
+    Bulk-inserts (or replaces when `force=True`) `DockingPose` rows for one
+    `(receptor_frame_id, engine)` using chunked SQLAlchemy Core statements and
+    optionally links all resulting pose IDs to `docking_run_id`.
+    """
+    if not rows:
+        return []
+
+    dedup: dict[tuple[int, int | None, str, int], DockedPoseBulkRow] = {}
+    target_pairs: set[tuple[int, str]] = set()
+    for row in rows:
+        _assert_permanent_artifact_key(row.artifact_key, "DockingPose.artifact_key")
+        key = (row.substance_id, row.substance_state_id, row.param_hash, row.mode_index)
+        dedup[key] = row
+        target_pairs.add((row.substance_id, row.param_hash))
+
+    unique_sub_ids = sorted({sub_id for sub_id, _ in target_pairs})
+    existing_by_unique, existing_by_pair = _fetch_existing_docking_poses_map(
+        session,
+        receptor_frame_id=receptor_frame_id,
+        engine=engine,
+        substance_ids=unique_sub_ids,
+    )
+
+    if force:
+        stale_ids: list[int] = []
+        for pair_key in target_pairs:
+            stale_ids.extend(existing_by_pair.get(pair_key, ()))
+        for lo, hi in _chunk_ranges(len(stale_ids)):
+            session.execute(
+                delete(DockingPose).where(DockingPose.id.in_(stale_ids[lo:hi]))
+            )
+        if stale_ids:
+            session.flush()
+        existing_by_unique = {}
+
+    now_dt = datetime.now(UTC)
+    to_insert: list[dict[str, str | int | float | datetime | None]] = []
+    for ukey, row in dedup.items():
+        if ukey in existing_by_unique:
+            continue
+        to_insert.append(
+            {
+                "receptor_frame_id": receptor_frame_id,
+                "substance_id": row.substance_id,
+                "substance_state_id": row.substance_state_id,
+                "engine": engine,
+                "param_hash": row.param_hash,
+                "mode_index": row.mode_index,
+                "vina_affinity": row.vina_affinity,
+                "insitu_rmsd": row.insitu_rmsd,
+                "artifact_key": row.artifact_key,
+                "created_at": now_dt,
+            }
+        )
+
+    for lo, hi in _chunk_ranges(len(to_insert)):
+        session.execute(insert(DockingPose), to_insert[lo:hi])
+    if to_insert:
+        session.flush()
+
+    refreshed_by_unique, _ = _fetch_existing_docking_poses_map(
+        session,
+        receptor_frame_id=receptor_frame_id,
+        engine=engine,
+        substance_ids=unique_sub_ids,
+    )
+    resolved_ids = sorted(
+        {refreshed_by_unique[ukey] for ukey in dedup if ukey in refreshed_by_unique}
+    )
+    if docking_run_id is not None and resolved_ids:
+        bulk_link_docking_run_poses(
+            session, docking_run_id=docking_run_id, pose_ids=resolved_ids
+        )
+    return resolved_ids
+
+
+def bulk_mark_substances_ready(
+    session: Session,
+    rows: Sequence[SubstanceStateReadyRow],
+) -> int:
+    """
+    Bulk-upserts prepared `SubstanceState` records (`state="ready"`) and marks
+    their parent `Substance` rows ready via chunked SQLAlchemy Core queries.
+    Returns the number of unique `Substance` rows marked ready.
+    """
+    if not rows:
+        return 0
+
+    dedup_states: dict[tuple[int, str], SubstanceStateReadyRow] = {}
+    sub_updates: dict[int, tuple[str, str]] = {}
+    for row in rows:
+        _assert_permanent_artifact_key(row.sdf_artifact_key, "SubstanceState.sdf_artifact_key")
+        _assert_permanent_artifact_key(row.mae_artifact_key, "SubstanceState.mae_artifact_key")
+        dedup_states[(row.substance_id, row.state_hash)] = row
+        sub_updates[row.substance_id] = (row.sdf_artifact_key, row.sdf_sha256)
+
+    unique_sub_ids = sorted(sub_updates)
+    existing_states: dict[tuple[int, str], int] = {}
+    for lo, hi in _chunk_ranges(len(unique_sub_ids)):
+        found = session.execute(
+            select(
+                SubstanceState.id,
+                SubstanceState.substance_id,
+                SubstanceState.state_hash,
+            ).where(SubstanceState.substance_id.in_(unique_sub_ids[lo:hi]))
+        ).all()
+        for st_id, sub_id, st_hash in found:
+            existing_states[(int(sub_id), str(st_hash))] = int(st_id)
+
+    now_dt = datetime.now(UTC)
+    to_insert: list[dict[str, str | int | datetime | None]] = []
+    to_update: list[tuple[int, SubstanceStateReadyRow]] = []
+    for skey, row in dedup_states.items():
+        existing_id = existing_states.get(skey)
+        if existing_id is None:
+            to_insert.append(
+                {
+                    "substance_id": row.substance_id,
+                    "state_hash": row.state_hash,
+                    "isomeric_smiles": row.isomeric_smiles,
+                    "formal_charge": row.formal_charge,
+                    "state": "ready",
+                    "sdf_artifact_key": row.sdf_artifact_key,
+                    "mae_artifact_key": row.mae_artifact_key,
+                    "created_at": now_dt,
+                }
+            )
+        else:
+            to_update.append((existing_id, row))
+
+    for lo, hi in _chunk_ranges(len(to_insert)):
+        session.execute(insert(SubstanceState), to_insert[lo:hi])
+
+    for st_id, row in to_update:
+        session.execute(
+            update(SubstanceState)
+            .where(SubstanceState.id == st_id)
+            .values(
+                isomeric_smiles=row.isomeric_smiles,
+                formal_charge=row.formal_charge,
+                state="ready",
+                sdf_artifact_key=row.sdf_artifact_key,
+                mae_artifact_key=row.mae_artifact_key,
+            )
+        )
+
+    for sub_id, (sdf_key, sdf_sha) in sub_updates.items():
+        session.execute(
+            update(Substance)
+            .where(Substance.id == sub_id)
+            .values(
+                artifact_key=sdf_key,
+                sdf_sha256=sdf_sha,
+                state="ready",
+            )
+        )
+
+    session.flush()
+    return len(sub_updates)
