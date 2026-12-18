@@ -23,6 +23,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.orm.attributes import Event
 
+from sbdd.db.admet_schema import AdmetAiColumnsMixin
 from sbdd.domain.errors import DatabaseError
 
 FORBIDDEN_SCRATCH_TOKENS: Final[tuple[str, ...]] = (
@@ -233,6 +234,12 @@ class Substance(Base):
     docking_poses: Mapped[list[DockingPose]] = relationship(
         back_populates="substance", cascade="all, delete-orphan"
     )
+    physchem_profiles: Mapped[list[SubstancePhyschem]] = relationship(
+        back_populates="substance", cascade="all, delete-orphan"
+    )
+    admet_profiles: Mapped[list[SubstanceAdmet]] = relationship(
+        back_populates="substance", cascade="all, delete-orphan"
+    )
 
 
 class SubstanceState(Base):
@@ -437,6 +444,7 @@ class DockingPose(Base):
     param_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     mode_index: Mapped[int] = mapped_column(Integer, nullable=False)
     vina_affinity: Mapped[float] = mapped_column(Float, nullable=False)
+    ligand_efficiency: Mapped[float | None] = mapped_column(Float, nullable=True)
     insitu_rmsd: Mapped[float | None] = mapped_column(Float, nullable=True)
     artifact_key: Mapped[str] = mapped_column(
         String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
@@ -453,6 +461,87 @@ class DockingPose(Base):
     run_links: Mapped[list[DockingRunPose]] = relationship(
         back_populates="docking_pose", cascade="all, delete-orphan"
     )
+
+
+class SubstancePhyschem(Base):
+    """Deterministic 2D RDKit physicochemical, drug-likeness, SA Score, and alert profile."""
+
+    __tablename__ = "substance_physchem"
+    __table_args__ = (
+        UniqueConstraint(
+            "substance_id", "param_hash", name="uq_substance_physchem_cache"
+        ),
+        Index("ix_substance_physchem_sub", "substance_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    substance_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("substances.id", ondelete="CASCADE"), nullable=False
+    )
+    param_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    mw: Mapped[float] = mapped_column(Float, nullable=False)
+    exact_mw: Mapped[float] = mapped_column(Float, nullable=False)
+    clogp: Mapped[float] = mapped_column(Float, nullable=False)
+    tpsa: Mapped[float] = mapped_column(Float, nullable=False)
+    hbd: Mapped[int] = mapped_column(Integer, nullable=False)
+    hba: Mapped[int] = mapped_column(Integer, nullable=False)
+    rotatable_bonds: Mapped[int] = mapped_column(Integer, nullable=False)
+    heavy_atoms: Mapped[int] = mapped_column(Integer, nullable=False)
+    ring_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    aromatic_ring_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    fsp3: Mapped[float] = mapped_column(Float, nullable=False)
+    qed: Mapped[float] = mapped_column(Float, nullable=False)
+    sa_score: Mapped[float] = mapped_column(Float, nullable=False)
+    lipinski_violations: Mapped[int] = mapped_column(Integer, nullable=False)
+    lipinski_passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    veber_violations: Mapped[int] = mapped_column(Integer, nullable=False)
+    veber_passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    pains_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    pains_passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    pains_alerts: Mapped[str | None] = mapped_column(Text, nullable=True)
+    brenk_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    brenk_passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    brenk_alerts: Mapped[str | None] = mapped_column(Text, nullable=True)
+    nih_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    nih_passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    nih_alerts: Mapped[str | None] = mapped_column(Text, nullable=True)
+    computed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+    substance: Mapped[Substance] = relationship(back_populates="physchem_profiles")
+
+
+class SubstanceAdmet(AdmetAiColumnsMixin, Base):
+    """Full ADMET-AI 2.0.1 profile with explicit typed Float columns for all 104 endpoints."""
+
+    __tablename__ = "substance_admet"
+    __table_args__ = (
+        UniqueConstraint(
+            "substance_id",
+            "engine",
+            "model_version",
+            "param_hash",
+            name="uq_substance_admet_cache",
+        ),
+        Index("ix_substance_admet_sub", "substance_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    substance_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("substances.id", ondelete="CASCADE"), nullable=False
+    )
+    engine: Mapped[str] = mapped_column(String(32), default="admet_ai", nullable=False)
+    model_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    param_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    computed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+
+    substance: Mapped[Substance] = relationship(back_populates="admet_profiles")
 
 
 class DockingRunPose(Base):
@@ -725,6 +814,7 @@ for _artifact_col in (
     ClusteringRun.labels_artifact_key,
     ClusteringRun.time_map_artifact_key,
     MmpbsaReplicate.csv_artifact_key,
+    SubstanceAdmet.artifact_key,
 ):
     event.listen(_artifact_col, "set", _validate_non_scratch_key)
 
