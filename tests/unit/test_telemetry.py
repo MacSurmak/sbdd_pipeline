@@ -14,10 +14,16 @@ from sbdd.cli.monitor import MonitorState
 from sbdd.domain.errors import SubprocessExecutionError
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, TaskSpec
 from sbdd.orchestration.runner import NodeRunner
+from sbdd.engines.docking.unidock import (
+    _count_completed_outputs,
+    _run_unidock_with_progress,
+)
 from sbdd.orchestration.telemetry import (
     TaskTelemetrySession,
     TelemetryDict,
     UdpTelemetrySink,
+    _parse_nvidia_smi_line,
+    sample_ram_used_mb,
 )
 from sbdd.storage.nfs import NfsArtifactStore
 
@@ -164,3 +170,65 @@ def test_task_telemetry_session_without_heartbeat() -> None:
     assert len(sink.events) == _SIMPLE_SESSION_EVENTS
     assert sink.events[0]["event"] == "update"
     assert sink.events[1]["event"] == "exit"
+
+
+def test_nvidia_smi_parser_and_monitor_rendering() -> None:
+    parsed = _parse_nvidia_smi_line("NVIDIA GeForce RTX 4090, 95, 385.24")
+    assert parsed == {
+        "model": "NVIDIA GeForce RTX 4090",
+        "utilization_gpu_pct": 95,
+        "power_watts": 385.2,
+    }
+    state = MonitorState()
+    state.ingest_payload(
+        {
+            "task": "dock_gpu_01",
+            "tool": "unidock",
+            "event": "update",
+            "step": 250,
+            "total": 500,
+            "step_info": "250/500 ligs",
+            "hardware": {"gpu": parsed, "cpu": {"allocated_cores": 4}},
+        },
+        now=100.0,
+    )
+    rec = state.tasks["dock_gpu_01"]
+    assert rec.gpu == "RTX 4090 (95%)"
+    assert rec.power == "385.2 W"
+    assert sample_ram_used_mb() > 0.0
+
+
+def test_unidock_runner_emits_per_ligand_progress_udp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_dir = tmp_path / "out_ligs"
+    out_dir.mkdir()
+    log_path = tmp_path / "unidock.log"
+    worker_py = (
+        "from pathlib import Path; import time; "
+        f"d = Path({str(out_dir)!r}); "
+        "(d / 'lig_000001_out.pdbqt').write_text('MODEL 1 ENDMDL'); "
+        "time.sleep(0.05); "
+        "(d / 'lig_000002_out.pdbqt').write_text('MODEL 1 ENDMDL')"
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        _, bound_port = listener.getsockname()
+        monkeypatch.setenv("SBDD_TELEMETRY_HOST", "127.0.0.1")
+        monkeypatch.setenv("SBDD_TELEMETRY_PORT", str(bound_port))
+        monkeypatch.setenv("SBDD_TELEMETRY_TASK_ID", "dock_batch_live")
+
+        rc = _run_unidock_with_progress(
+            [sys.executable, "-c", worker_py],
+            out_log_path=log_path,
+            out_dir=out_dir,
+            total_ligands=3,
+            poll_interval_s=0.02,
+        )
+        packets = _drain_udp_packets(listener)
+
+    assert rc == 0
+    expected_done = 2
+    assert _count_completed_outputs(out_dir) == expected_done
+    assert any(p.get("step_info") == "2/3 ligs" for p in packets)

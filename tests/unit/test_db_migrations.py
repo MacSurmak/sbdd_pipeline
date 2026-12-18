@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import inspect, text
 
+from sbdd.cli.doctor import _check_project_db_schema
 from sbdd.db import (
     SCHEMA_MIGRATIONS_TABLE,
     Target,
@@ -102,3 +103,35 @@ def test_non_nullable_column_without_default_fails_fast(tmp_path: Path) -> None:
             run_migrations(engine)
     finally:
         engine.dispose()
+
+
+def test_doctor_detects_clean_and_drifted_project_db(tmp_path: Path) -> None:
+    assert _check_project_db_schema(tmp_path) is None
+
+    db_path = tmp_path / "sbdd_state.db"
+    engine, _ = init_project_db(db_path, create_if_missing=True)
+    engine.dispose()
+    clean_chk = _check_project_db_schema(tmp_path)
+    assert clean_chk is not None
+    assert clean_chk.passed is True
+
+    drift_dir = tmp_path / "drifted"
+    drift_dir.mkdir()
+    drift_engine = create_db_engine(f"sqlite:///{drift_dir / 'sbdd_state.db'}")
+    try:
+        with drift_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE targets ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "name VARCHAR(128) NOT NULL UNIQUE, "
+                    "created_at DATETIME NOT NULL)"
+                )
+            )
+    finally:
+        drift_engine.dispose()
+
+    drift_chk = _check_project_db_schema(drift_dir)
+    assert drift_chk is not None
+    assert drift_chk.passed is False
+    assert "missing_column:targets.reference_sequence" in drift_chk.detail

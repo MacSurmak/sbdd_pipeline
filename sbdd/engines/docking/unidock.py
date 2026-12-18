@@ -11,8 +11,10 @@ import argparse
 import logging
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
+import time
 from typing import Final
 from rdkit import Chem
 
@@ -29,12 +31,18 @@ from sbdd.domain.chem.pdbqt import (
 )
 from sbdd.domain.chem.sdf import extract_mol_title, read_all_sdf_mols
 from sbdd.orchestration.runner import resolve_binary, resolve_node_scratch_dir
+from sbdd.orchestration.telemetry import (
+    TELEMETRY_TASK_ID_ENV,
+    UdpTelemetrySink,
+    sample_hardware,
+)
 
 _DEFAULT_CONTAINERS_BIN_DIR: Final[Path] = Path(ToolRuntimeConfig().schrodinger_bin).parent
 _LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 _MIN_PDBQT_CHARGE_COL: Final[int] = 76
 _MIN_AD4_CHARGE_ABS: Final[float] = 1e-6
 _UNIDOCK_TIMEOUT_S: Final[int] = 14400
+_PROGRESS_POLL_INTERVAL_S: Final[float] = 1.0
 
 
 def _parse_args() -> argparse.Namespace:
@@ -186,6 +194,99 @@ def _collect_and_write_poses(
     os.replace(tmp_out_sdf, out_sdf_path)
 
 
+
+def _count_completed_outputs(out_dir: Path) -> int:
+    """Counts non-empty docked ligand output files in `out_dir` without globbing."""
+    completed: set[str] = set()
+    if not out_dir.is_dir():
+        return 0
+    with os.scandir(out_dir) as entries:
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if name.endswith("_out.pdbqt"):
+                stem = name.removesuffix("_out.pdbqt")
+            elif name.endswith("_out.sdf"):
+                stem = name.removesuffix("_out.sdf")
+            else:
+                continue
+            if entry.stat().st_size > 0:
+                completed.add(stem)
+    return len(completed)
+
+
+def _format_ligand_eta(done: int, total: int, elapsed_s: float) -> tuple[str, str]:
+    if done <= 0 or elapsed_s <= 0.0:
+        return "--", "--:--"
+    rate = done / elapsed_s
+    speed_str = f"{rate:.2f} lig/s"
+    remaining = max(0, total - done)
+    if remaining == 0:
+        return speed_str, "0s"
+    eta_s = int(remaining / rate)
+    mins, secs = divmod(eta_s, 60)
+    hours, mins = divmod(mins, 60)
+    eta_str = f"{hours}h {mins:02d}m" if hours > 0 else f"{mins}m {secs:02d}s"
+    return speed_str, eta_str
+
+
+def _run_unidock_with_progress(
+    cmd: list[str],
+    *,
+    out_log_path: Path,
+    out_dir: Path,
+    total_ligands: int,
+    poll_interval_s: float = _PROGRESS_POLL_INTERVAL_S,
+) -> int:
+    """Executes Uni-Dock while emitting live per-ligand and GPU telemetry."""
+    task_id = (
+        os.environ[TELEMETRY_TASK_ID_ENV].strip()
+        if TELEMETRY_TASK_ID_ENV in os.environ
+        else ""
+    )
+    sink = UdpTelemetrySink.from_env() if task_id else None
+    node_name = socket.gethostname()
+    t0 = time.monotonic()
+
+    with out_log_path.open("w", encoding="utf-8") as log_f:
+        with subprocess.Popen(
+            cmd,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            env=os.environ.copy(),
+        ) as proc:
+            while True:
+                rc = proc.poll()
+                elapsed = max(0.0, time.monotonic() - t0)
+                if sink is not None:
+                    done = min(total_ligands, _count_completed_outputs(out_dir))
+                    speed_str, eta_str = _format_ligand_eta(done, total_ligands, elapsed)
+                    sink.emit(
+                        {
+                            "task": task_id,
+                            "tool": "unidock",
+                            "event": "update",
+                            "step": done,
+                            "total": max(1, total_ligands),
+                            "step_info": f"{done}/{total_ligands} ligs",
+                            "speed": speed_str,
+                            "eta": eta_str,
+                            "node": node_name,
+                            "hardware": sample_hardware(allocated_cores=1, uses_gpu=True),
+                        }
+                    )
+                if rc is not None:
+                    return rc
+                if elapsed > _UNIDOCK_TIMEOUT_S:
+                    proc.kill()
+                    proc.wait()
+                    raise TimeoutError(
+                        f"Uni-Dock timed out after {_UNIDOCK_TIMEOUT_S}s"
+                    )
+                time.sleep(poll_interval_s)
+
+
 def main() -> None:
     args = _parse_args()
 
@@ -267,27 +368,24 @@ def main() -> None:
         out_log_path = Path(args.out_log)
         out_log_path.parent.mkdir(parents=True, exist_ok=True)
         _LOGGER.info("Exec: %s", " ".join(cmd))
-        with out_log_path.open("w", encoding="utf-8") as log_f:
-            res = subprocess.run(
-                cmd,
-                stdout=log_f,
-                stderr=subprocess.STDOUT,
-                check=False,
-                env=os.environ.copy(),
-                timeout=_UNIDOCK_TIMEOUT_S,
-            )
+        returncode = _run_unidock_with_progress(
+            cmd,
+            out_log_path=out_log_path,
+            out_dir=out_dir,
+            total_ligands=len(templates_by_idx),
+        )
 
         log_text = (
             out_log_path.read_text(encoding="utf-8", errors="ignore")
             if out_log_path.exists()
             else ""
         )
-        if res.returncode != 0:
+        if returncode != 0:
             _LOGGER.error(
-                "Uni-Dock failed with exit code %d!\n%s", res.returncode, log_text
+                "Uni-Dock failed with exit code %d!\n%s", returncode, log_text
             )
             raise RuntimeError(
-                f"FATAL: Uni-Dock failed with exit code {res.returncode}!\n{log_text}"
+                f"FATAL: Uni-Dock failed with exit code {returncode}!\n{log_text}"
             )
 
         has_flexible_ligand = any(

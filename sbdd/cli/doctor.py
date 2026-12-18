@@ -12,9 +12,11 @@ from rich.console import Console
 from rich.table import Table
 
 from sbdd.config import ConfigRepository, PipelineConfig
+from sbdd.db import create_db_engine, detect_schema_drift
 
 _MIN_PYTHON_MINOR: Final[int] = 14
 _SLURM_BINARIES: Final[tuple[str, ...]] = ("sbatch", "squeue", "scancel")
+_PROJECT_DB_FILENAME: Final[str] = "sbdd_state.db"
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,8 +88,34 @@ def _check_binary_or_path(
     )
 
 
-def collect_doctor_checks(config_path: Path | None = None) -> list[DoctorCheck]:
-    """Runs all cluster and environment checks without mutating system state."""
+def _check_project_db_schema(project_dir: Path) -> DoctorCheck | None:
+    db_path = (project_dir / _PROJECT_DB_FILENAME).resolve()
+    if not db_path.is_file():
+        return None
+    engine = create_db_engine(f"sqlite:///{db_path}")
+    try:
+        drift = detect_schema_drift(engine)
+    finally:
+        engine.dispose()
+    if not drift:
+        return DoctorCheck(
+            name="project_db_schema",
+            passed=True,
+            detail=f"{db_path} (schema up to date)",
+        )
+    return DoctorCheck(
+        name="project_db_schema",
+        passed=False,
+        detail=f"{db_path} drift: {', '.join(drift)}",
+    )
+
+
+def collect_doctor_checks(
+    config_path: Path | None = None,
+    *,
+    project_dir: Path | None = None,
+) -> list[DoctorCheck]:
+    """Runs all cluster, environment, and optional local project DB schema checks."""
     checks: list[DoctorCheck] = [_check_python_version()]
     resolved_cfg_path = ConfigRepository.resolve_pipeline_config_path(config_path)
     if not resolved_cfg_path.is_file():
@@ -135,13 +163,24 @@ def collect_doctor_checks(config_path: Path | None = None) -> list[DoctorCheck]:
                 require_executable=False,
             )
         )
+
+    db_check = _check_project_db_schema(
+        project_dir if project_dir is not None else Path.cwd()
+    )
+    if db_check is not None:
+        checks.append(db_check)
     return checks
 
 
-def run_doctor(config_path: Path | None = None, console: Console | None = None) -> int:
+def run_doctor(
+    config_path: Path | None = None,
+    console: Console | None = None,
+    *,
+    project_dir: Path | None = None,
+) -> int:
     """Prints a Rich readiness table and returns 0 if all checks pass, else 1."""
     out = console if console is not None else Console()
-    checks = collect_doctor_checks(config_path=config_path)
+    checks = collect_doctor_checks(config_path=config_path, project_dir=project_dir)
 
     table = Table(title="SBDD v2 Runtime Doctor", show_header=True)
     table.add_column("Check", style="cyan")
