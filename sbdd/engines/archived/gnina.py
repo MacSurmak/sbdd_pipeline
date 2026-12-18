@@ -6,11 +6,13 @@ imports or runtime references in SBDD v2 core.
 """
 
 import argparse
+import logging
 import os
 from pathlib import Path
 import subprocess
-import sys
 from typing import Final
+
+_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 from rdkit import Chem
 
 from sbdd.domain.chem.isomorphism import transfer_coordinates_to_template
@@ -136,7 +138,7 @@ def main() -> None:
         )
 
     cmd = _build_gnina_cmd(args)
-    print(f"Exec: {' '.join(cmd)}", flush=True)
+    _LOGGER.info("Exec: %s", " ".join(cmd))
     with Path(args.out_log).open("w", encoding="utf-8") as f:
         res = subprocess.run(
             cmd,
@@ -154,12 +156,14 @@ def main() -> None:
             if log_path.exists()
             else ""
         )
-        print(
-            f"FATAL: GNINA rescoring failed with exit code {res.returncode}!\n{log_content}",
-            file=sys.stderr,
-            flush=True,
+        _LOGGER.error(
+            "GNINA rescoring failed with exit code %d!\n%s",
+            res.returncode,
+            log_content,
         )
-        raise SystemExit(res.returncode)
+        raise RuntimeError(
+            f"FATAL: GNINA rescoring failed with exit code {res.returncode}!\n{log_content}"
+        )
 
     _merge_rescored_poses(
         args.ligand,

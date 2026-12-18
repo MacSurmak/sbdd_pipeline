@@ -22,15 +22,10 @@ ARCHITECTURAL ROLE & DRY CONSOLIDATION:
 import argparse
 import json
 from pathlib import Path
-import sys
 from typing import Final
 from schrodinger import structure
 from schrodinger.structutils import analyze, assignbondorders, rmsd, transform
 
-SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
-PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent.parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
 from sbdd.engines.prep.scripts.common import (
     get_tool,

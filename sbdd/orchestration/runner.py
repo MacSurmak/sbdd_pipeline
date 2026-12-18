@@ -23,6 +23,11 @@ from sbdd.orchestration.contracts import (
     TaskResult,
     TaskSpec,
 )
+from sbdd.orchestration.telemetry import (
+    TaskTelemetrySession,
+    TelemetrySink,
+    UdpTelemetrySink,
+)
 from sbdd.storage.protocol import ArtifactStore
 
 STDERR_TAIL_MAX_CHARS: Final[int] = 2000
@@ -187,10 +192,16 @@ class NodeRunner:
         *,
         process_runner: ProcessRunner | None = None,
         scratch_root: Path | None = None,
+        telemetry_sink: TelemetrySink | None = None,
     ) -> None:
         self._store = store
         self._runner = process_runner if process_runner is not None else ProcessRunner()
         self._scratch_root = scratch_root
+        self._telemetry_sink = (
+            telemetry_sink
+            if telemetry_sink is not None
+            else UdpTelemetrySink.from_env()
+        )
 
     def _publish_receipt(self, spec: TaskSpec, result: TaskResult) -> None:
         receipt_key = f"{spec.output_prefix}/{spec.task_id}_result.json"
@@ -254,64 +265,77 @@ class NodeRunner:
         work_dir.mkdir(parents=True, exist_ok=True)
 
         t0 = time.monotonic()
-        try:
-            self._stage_in_all(spec, in_dir)
+        with TaskTelemetrySession(
+            self._telemetry_sink,
+            task_id=spec.task_id,
+            tool=spec.engine,
+            allocated_cores=spec.command.resources.cpus,
+        ) as telemetry:
+            try:
+                telemetry.emit_phase(step=1, total=3, step_info="Stage-In")
+                self._stage_in_all(spec, in_dir)
 
-            merged_env = dict(spec.command.env_overrides)
-            merged_env[SBDD_IN_DIR_ENV] = str(in_dir)
-            merged_env[SBDD_WORK_DIR_ENV] = str(work_dir)
-            effective_cmd = spec.command.model_copy(update={"env_overrides": merged_env})
-
-            self._runner.run(effective_cmd, cwd=work_dir)
-
-            collected_files, metrics = collect_outputs(work_dir)
-            outputs = self._stage_out_all(spec, work_dir, collected_files)
-            result = TaskResult(
-                task_id=spec.task_id,
-                stage=spec.stage,
-                engine=spec.engine,
-                param_hash=spec.param_hash,
-                status="succeeded",
-                exit_code=0,
-                duration_seconds=max(0.0, time.monotonic() - t0),
-                outputs=outputs,
-                metrics=metrics,
-            )
-            if publish_receipt:
-                self._publish_receipt(spec, result)
-            return result
-        except SubprocessExecutionError as exc:
-            err_detail = str(exc)
-            if publish_receipt:
-                self._publish_receipt(
-                    spec,
-                    TaskResult(
-                        task_id=spec.task_id,
-                        stage=spec.stage,
-                        engine=spec.engine,
-                        param_hash=spec.param_hash,
-                        status="failed",
-                        exit_code=exc.returncode,
-                        duration_seconds=max(0.0, time.monotonic() - t0),
-                        error_message=err_detail,
-                    ),
+                merged_env = dict(spec.command.env_overrides)
+                merged_env[SBDD_IN_DIR_ENV] = str(in_dir)
+                merged_env[SBDD_WORK_DIR_ENV] = str(work_dir)
+                effective_cmd = spec.command.model_copy(
+                    update={"env_overrides": merged_env}
                 )
-            raise
-        except (ArtifactIntegrityError, StorageError, OrchestrationError) as exc:
-            if publish_receipt:
-                self._publish_receipt(
-                    spec,
-                    TaskResult(
-                        task_id=spec.task_id,
-                        stage=spec.stage,
-                        engine=spec.engine,
-                        param_hash=spec.param_hash,
-                        status="failed",
-                        exit_code=EXECUTION_INFRA_ERROR_CODE,
-                        duration_seconds=max(0.0, time.monotonic() - t0),
-                        error_message=str(exc),
-                    ),
+
+                telemetry.emit_phase(
+                    step=2, total=3, step_info=f"Running {spec.engine}"
                 )
-            raise
-        finally:
-            shutil.rmtree(task_dir, ignore_errors=True)
+                self._runner.run(effective_cmd, cwd=work_dir)
+
+                telemetry.emit_phase(step=3, total=3, step_info="Stage-Out")
+                collected_files, metrics = collect_outputs(work_dir)
+                outputs = self._stage_out_all(spec, work_dir, collected_files)
+                result = TaskResult(
+                    task_id=spec.task_id,
+                    stage=spec.stage,
+                    engine=spec.engine,
+                    param_hash=spec.param_hash,
+                    status="succeeded",
+                    exit_code=0,
+                    duration_seconds=max(0.0, time.monotonic() - t0),
+                    outputs=outputs,
+                    metrics=metrics,
+                )
+                if publish_receipt:
+                    self._publish_receipt(spec, result)
+                return result
+            except SubprocessExecutionError as exc:
+                err_detail = str(exc)
+                if publish_receipt:
+                    self._publish_receipt(
+                        spec,
+                        TaskResult(
+                            task_id=spec.task_id,
+                            stage=spec.stage,
+                            engine=spec.engine,
+                            param_hash=spec.param_hash,
+                            status="failed",
+                            exit_code=exc.returncode,
+                            duration_seconds=max(0.0, time.monotonic() - t0),
+                            error_message=err_detail,
+                        ),
+                    )
+                raise
+            except (ArtifactIntegrityError, StorageError, OrchestrationError) as exc:
+                if publish_receipt:
+                    self._publish_receipt(
+                        spec,
+                        TaskResult(
+                            task_id=spec.task_id,
+                            stage=spec.stage,
+                            engine=spec.engine,
+                            param_hash=spec.param_hash,
+                            status="failed",
+                            exit_code=EXECUTION_INFRA_ERROR_CODE,
+                            duration_seconds=max(0.0, time.monotonic() - t0),
+                            error_message=str(exc),
+                        ),
+                    )
+                raise
+            finally:
+                shutil.rmtree(task_dir, ignore_errors=True)

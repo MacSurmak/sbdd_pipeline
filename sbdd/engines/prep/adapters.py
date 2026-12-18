@@ -3,19 +3,35 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Final, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field
 
+from sbdd.config.pipeline import ToolRuntimeConfig
 from sbdd.domain.errors import OrchestrationError
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, StageName
 from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
 
-DEFAULT_SCHRODINGER_BIN: Final[str] = "/opt/containers/bin/schrodinger"
-DEFAULT_IMMERS_BIN: Final[str] = "/opt/containers/bin/immers"
+_DEFAULT_TOOLS: Final[ToolRuntimeConfig] = ToolRuntimeConfig()
+DEFAULT_SCHRODINGER_BIN: Final[str] = _DEFAULT_TOOLS.schrodinger_bin
+DEFAULT_IMMERS_BIN: Final[str] = _DEFAULT_TOOLS.immers_bin
 _SCRIPTS_DIR: Final[Path] = Path(__file__).resolve().parent / "scripts"
+_REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent.parent.parent
 _DEFAULT_PREP_TIMEOUT_S: Final[int] = 14400
+
+
+def _build_schrodinger_env() -> dict[str, str]:
+    """Injects repository root into PYTHONPATH for isolated Apptainer Python scripts."""
+    repo_str = str(_REPO_ROOT)
+    if "PYTHONPATH" in os.environ and os.environ["PYTHONPATH"].strip():
+        existing = os.environ["PYTHONPATH"].strip()
+        parts = existing.split(os.pathsep)
+        if repo_str not in parts:
+            return {"PYTHONPATH": f"{repo_str}{os.pathsep}{existing}"}
+        return {"PYTHONPATH": existing}
+    return {"PYTHONPATH": repo_str}
 
 PrepWizardSubcommand: TypeAlias = Literal[
     "extract_complex",
@@ -303,6 +319,7 @@ class PrepWizardAdapter(EngineAdapter):
         )
         return CommandSpec(
             argv=argv,
+            env_overrides=_build_schrodinger_env(),
             timeout_seconds=_DEFAULT_PREP_TIMEOUT_S,
             resources=self.default_resources(),
         )
@@ -442,6 +459,7 @@ class LigPrepAdapter(EngineAdapter):
         )
         return CommandSpec(
             argv=argv,
+            env_overrides=_build_schrodinger_env(),
             timeout_seconds=_DEFAULT_PREP_TIMEOUT_S,
             resources=self.default_resources(),
         )
@@ -509,6 +527,7 @@ class EpikStatesAdapter(EngineAdapter):
         )
         return CommandSpec(
             argv=argv,
+            env_overrides=_build_schrodinger_env(),
             timeout_seconds=_DEFAULT_PREP_TIMEOUT_S,
             resources=self.default_resources(),
         )
@@ -718,6 +737,7 @@ class PrimeMmgbsaAdapter(EngineAdapter):
             argv.append("--membrane")
         return CommandSpec(
             argv=tuple(argv),
+            env_overrides=_build_schrodinger_env(),
             timeout_seconds=_DEFAULT_PREP_TIMEOUT_S,
             resources=self.default_resources(),
         )

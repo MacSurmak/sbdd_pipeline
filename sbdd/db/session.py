@@ -10,7 +10,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import ConnectionPoolEntry
 
-from sbdd.db.models import Base
+from sbdd.db.migrations import run_migrations
 
 FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 SQLITE_TIMEOUT_SECONDS: Final[float] = 30.0
@@ -50,6 +50,7 @@ def init_project_db(
     Opens or initializes a project SQLite database with two non-negotiable guards:
       1. Codebase Immutability: refuses to create/open DB inside FRAMEWORK_DIR.
       2. No Ghost DBs: raises FileNotFoundError if absent when create_if_missing=False.
+    Applies idempotent incremental schema migrations automatically on open/create.
     """
     resolved_db = db_path.expanduser().resolve()
     if resolved_db.is_relative_to(FRAMEWORK_DIR.resolve()):
@@ -66,8 +67,7 @@ def init_project_db(
         resolved_db.parent.mkdir(parents=True, exist_ok=True)
 
     engine = create_db_engine(f"sqlite:///{resolved_db}")
-    if create_if_missing:
-        Base.metadata.create_all(engine)
+    run_migrations(engine)
 
     factory: sessionmaker[Session] = sessionmaker(
         autocommit=False,

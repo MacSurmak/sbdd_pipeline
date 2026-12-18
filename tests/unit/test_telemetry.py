@@ -1,0 +1,166 @@
+"""Combat unit tests for UDP telemetry emission and NodeRunner integration."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import select
+import socket
+import sys
+from typing import Final
+import pytest
+
+from sbdd.cli.monitor import MonitorState
+from sbdd.domain.errors import SubprocessExecutionError
+from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, TaskSpec
+from sbdd.orchestration.runner import NodeRunner
+from sbdd.orchestration.telemetry import (
+    TaskTelemetrySession,
+    TelemetryDict,
+    UdpTelemetrySink,
+)
+from sbdd.storage.nfs import NfsArtifactStore
+
+_MIN_LIFECYCLE_PACKETS: Final[int] = 4
+_LIFECYCLE_TOTAL_STEPS: Final[int] = 3
+_SIMPLE_SESSION_EVENTS: Final[int] = 2
+
+
+class _RecordingSink:
+    def __init__(self) -> None:
+        self.events: list[TelemetryDict] = []
+
+    def emit(self, payload: TelemetryDict) -> None:
+        self.events.append(payload)
+
+
+def _drain_udp_packets(sock: socket.socket) -> list[TelemetryDict]:
+    packets: list[TelemetryDict] = []
+    while True:
+        readable, _, _ = select.select([sock], [], [], 0.2)
+        if not readable:
+            break
+        raw, _ = sock.recvfrom(65535)
+        packets.append(json.loads(raw.decode("utf-8")))
+    return packets
+
+
+def test_node_runner_emits_live_udp_packets_consumed_by_monitor(
+    tmp_path: Path,
+) -> None:
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    store = NfsArtifactStore(store_dir)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        _, bound_port = listener.getsockname()
+
+        sink = UdpTelemetrySink(host="127.0.0.1", port=int(bound_port))
+        runner = NodeRunner(
+            store,
+            scratch_root=tmp_path / "scratch",
+            telemetry_sink=sink,
+        )
+
+        spec = TaskSpec(
+            task_id="dock_batch_001",
+            stage="docking",
+            engine="unidock",
+            param_hash="a" * 64,
+            inputs=(),
+            output_prefix="docking/test",
+            command=CommandSpec(
+                argv=(
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; Path('out.txt').write_text('ok')",
+                ),
+                timeout_seconds=30,
+                resources=ResourceSpec(cpus=4, mem_gb=4, walltime_minutes=5),
+            ),
+        )
+
+        def _collect(
+            work_dir: Path,
+        ) -> tuple[dict[str, tuple[Path, str]], dict[str, float | int | str | bool]]:
+            return {"out": (work_dir / "out.txt", "txt")}, {"ok": True}
+
+        result = runner.execute_task(spec, collect_outputs=_collect, publish_receipt=False)
+        assert result.status == "succeeded"
+
+        packets = _drain_udp_packets(listener)
+
+    assert len(packets) >= _MIN_LIFECYCLE_PACKETS
+    steps = [p.get("step_info") for p in packets if p.get("event") == "update"]
+    assert "Stage-In" in steps
+    assert "Running unidock" in steps
+    assert "Stage-Out" in steps
+    assert packets[-1] == {"task": "dock_batch_001", "event": "exit"}
+
+    state = MonitorState()
+    for idx, pkt in enumerate(packets[:-1]):
+        state.ingest_payload(pkt, now=100.0 + idx)
+    assert "dock_batch_001" in state.tasks
+    assert state.tasks["dock_batch_001"].total == _LIFECYCLE_TOTAL_STEPS
+    removed = state.ingest_payload(packets[-1], now=200.0)
+    assert removed == ["dock_batch_001"]
+    assert "dock_batch_001" not in state.tasks
+
+
+def test_node_runner_emits_exit_packet_on_subprocess_failure(tmp_path: Path) -> None:
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    store = NfsArtifactStore(store_dir)
+    sink = _RecordingSink()
+    runner = NodeRunner(
+        store,
+        scratch_root=tmp_path / "scratch",
+        telemetry_sink=sink,
+    )
+    spec = TaskSpec(
+        task_id="prep_fail_001",
+        stage="prep",
+        engine="prepwizard",
+        param_hash="b" * 64,
+        inputs=(),
+        output_prefix="prep/test",
+        command=CommandSpec(
+            argv=(sys.executable, "-c", "import sys; sys.exit(2)"),
+            timeout_seconds=30,
+            resources=ResourceSpec(cpus=2, mem_gb=4, walltime_minutes=5),
+        ),
+    )
+
+    def _collect(
+        work_dir: Path,
+    ) -> tuple[dict[str, tuple[Path, str]], dict[str, float | int | str | bool]]:
+        del work_dir
+        return {}, {}
+
+    with pytest.raises(SubprocessExecutionError):
+        runner.execute_task(spec, collect_outputs=_collect, publish_receipt=False)
+
+    assert sink.events[-1] == {"task": "prep_fail_001", "event": "exit"}
+
+
+def test_task_telemetry_session_rejects_invalid_env_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SBDD_TELEMETRY_PORT", "99999")
+    with pytest.raises(ValueError, match="SBDD_TELEMETRY_PORT"):
+        UdpTelemetrySink.from_env()
+
+
+def test_task_telemetry_session_without_heartbeat() -> None:
+    sink = _RecordingSink()
+    with TaskTelemetrySession(
+        sink,
+        task_id="task_1",
+        tool="unidock",
+        allocated_cores=2,
+        heartbeat_interval_s=0.0,
+    ) as session:
+        session.emit_phase(step=1, total=2, step_info="Running")
+    assert len(sink.events) == _SIMPLE_SESSION_EVENTS
+    assert sink.events[0]["event"] == "update"
+    assert sink.events[1]["event"] == "exit"

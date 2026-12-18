@@ -8,14 +8,15 @@ exact chemical topology and explicit hydrogens via `sbdd.domain.chem.isomorphism
 """
 
 import argparse
+import logging
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 from typing import Final
 from rdkit import Chem
 
+from sbdd.config.pipeline import ToolRuntimeConfig
 from sbdd.domain.chem.box import compute_autobox_geometry, parse_box_dims
 from sbdd.domain.chem.isomorphism import (
     extract_unidock_energy_from_mol,
@@ -29,7 +30,8 @@ from sbdd.domain.chem.pdbqt import (
 from sbdd.domain.chem.sdf import extract_mol_title, read_all_sdf_mols
 from sbdd.orchestration.runner import resolve_binary, resolve_node_scratch_dir
 
-_DEFAULT_CONTAINERS_BIN_DIR: Final[Path] = Path("/opt/containers/bin")
+_DEFAULT_CONTAINERS_BIN_DIR: Final[Path] = Path(ToolRuntimeConfig().schrodinger_bin).parent
+_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 _MIN_PDBQT_CHARGE_COL: Final[int] = 76
 _MIN_AD4_CHARGE_ABS: Final[float] = 1e-6
 _UNIDOCK_TIMEOUT_S: Final[int] = 14400
@@ -154,9 +156,10 @@ def _collect_and_write_poses(
                 raise FileNotFoundError(
                     f"FATAL: Uni-Dock produced neither output PDBQT nor SDF for record {idx} ('{orig_title}')!"
                 )
-            print(
-                f"WARNING: Uni-Dock produced zero poses for batch record {idx} ('{orig_title}'); skipping.",
-                file=sys.stderr,
+            _LOGGER.warning(
+                "Uni-Dock produced zero poses for batch record %d ('%s'); skipping.",
+                idx,
+                orig_title,
             )
             continue
 
@@ -263,7 +266,7 @@ def main() -> None:
 
         out_log_path = Path(args.out_log)
         out_log_path.parent.mkdir(parents=True, exist_ok=True)
-        print(f"Exec: {' '.join(cmd)}", flush=True)
+        _LOGGER.info("Exec: %s", " ".join(cmd))
         with out_log_path.open("w", encoding="utf-8") as log_f:
             res = subprocess.run(
                 cmd,
@@ -280,12 +283,12 @@ def main() -> None:
             else ""
         )
         if res.returncode != 0:
-            print(
-                f"FATAL: Uni-Dock failed with exit code {res.returncode}!\n{log_text}",
-                file=sys.stderr,
-                flush=True,
+            _LOGGER.error(
+                "Uni-Dock failed with exit code %d!\n%s", res.returncode, log_text
             )
-            raise SystemExit(res.returncode)
+            raise RuntimeError(
+                f"FATAL: Uni-Dock failed with exit code {res.returncode}!\n{log_text}"
+            )
 
         has_flexible_ligand = any(
             n_tor > 0 for _, _, _, n_tor in templates_by_idx.values()
