@@ -15,6 +15,16 @@ from sbdd.orchestration.contracts import (
     TaskSpec,
     TaskStatus,
 )
+from sbdd.orchestration.manage_service import (
+    EntityRemovalResult,
+    LibraryPurgeResult,
+    ProjectCleanResult,
+    SlurmQueueStatus,
+    clean_project_scratch,
+    query_slurm_queue,
+    remove_all_libraries,
+    remove_entity,
+)
 from sbdd.orchestration.import_service import (
     PROJECT_CONFIG_FILENAME,
     PROJECT_DB_FILENAME,
@@ -132,7 +142,15 @@ __all__ = [
     "extract_heterogen_with_schrodinger",
     "format_slurm_walltime",
     "get_project_tree_snapshot",
+    "EntityRemovalResult",
+    "LibraryPurgeResult",
+    "ProjectCleanResult",
+    "SlurmQueueStatus",
+    "clean_project_scratch",
     "get_substance_lineage",
+    "query_slurm_queue",
+    "remove_all_libraries",
+    "remove_entity",
     "import_fasta",
     "import_ligands",
     "import_receptor",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from sbdd.cli.views import (
     render_project_tree,
     render_substance_lineage,
     render_resolved_config_table,
+    render_slurm_queue_status,
 )
 from sbdd.config import (
     ConfigRepository,
@@ -33,7 +35,11 @@ from sbdd.orchestration import (
     SlurmEngine,
     SlurmJobSubmission,
     get_project_tree_snapshot,
+    clean_project_scratch,
     get_substance_lineage,
+    query_slurm_queue,
+    remove_all_libraries,
+    remove_entity,
     import_fasta,
     import_ligands,
     import_receptor,
@@ -143,7 +149,13 @@ def register_project_subcommands(
 ) -> None:
     """Attaches v2 project lifecycle, import, prep, dock, redock, reconcile, and tables subcommands."""
     p_init = subparsers.add_parser("init", help="Initialize a new SBDD v2 project")
-    p_init.add_argument("directory", type=Path, help="Existing target project directory")
+    p_init.add_argument(
+        "directory",
+        nargs="?",
+        type=Path,
+        default=Path("."),
+        help="Existing target project directory (default: current directory)",
+    )
     p_init.add_argument("--name", default=None, help="Project identifier")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing project.yaml")
 
@@ -233,7 +245,27 @@ def register_project_subcommands(
         default=None,
         help="Inspect full 3NF lineage and docking cache for a Substance name or InChIKey",
     )
-    subparsers.add_parser("status", help="Display project entity counts")
+    subparsers.add_parser("status", help="Display project entity counts and live Slurm queue")
+
+    p_rm = subparsers.add_parser(
+        "rm", help="Remove a named 3NF entity (CASCADE) or purge all screening libraries"
+    )
+    p_rm.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help="Exact name, InChIKey, or state_hash of the 3NF entity to delete",
+    )
+    p_rm.add_argument(
+        "--libraries",
+        action="store_true",
+        help="Remove all screening libraries, screening runs, and non-structural substances",
+    )
+
+    p_clean = subparsers.add_parser(
+        "clean", help="Clean local scratch/manifests/logs and ephemeral ArtifactStore _runs/ keys"
+    )
+    p_clean.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
 
 def _handle_add_command(args: argparse.Namespace, *, console: Console) -> int:
@@ -629,6 +661,57 @@ def _handle_config_command(args: argparse.Namespace, *, console: Console) -> int
     return 0
 
 
+
+def _handle_rm_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    if args.libraries and args.name is not None:
+        raise ValueError("Specify either an entity name or --libraries, not both.")
+    if not args.libraries and args.name is None:
+        raise ValueError("Specify an entity name to remove or pass --libraries.")
+
+    if args.libraries:
+        purge = remove_all_libraries(proj_dir)
+        console.print(
+            f"[bold green]Removed {purge.removed_libraries} library tag(s), "
+            f"{purge.removed_substances} library substance(s), "
+            f"{purge.removed_screening_runs} screening DockingRun(s), and "
+            f"{purge.pruned_states} orphaned raw microstate(s). "
+            f"Crystal systems and parameterized states preserved.[/bold green]"
+        )
+        return 0
+
+    res = remove_entity(proj_dir, str(args.name))
+    if not res.deleted:
+        console.print(f"[bold red]Item '{res.name}' not found in database.[/bold red]")
+        return 1
+    suffix = f" {res.detail}" if res.detail else ""
+    console.print(f"[bold green]Deleted {res.entity_type} '{res.name}'{suffix}.[/bold green]")
+    return 0
+
+
+def _handle_clean_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    store = None
+    if args.config is not None:
+        pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+        store = open_store_from_pipeline(pipeline_cfg)
+    else:
+        env_cfg = os.environ["SBDD_PIPELINE_CONFIG"] if "SBDD_PIPELINE_CONFIG" in os.environ else ""
+        default_cfg = Path(env_cfg).expanduser() if env_cfg else Path("/etc/sbdd/pipeline.yaml")
+        if default_cfg.is_file():
+            pipeline_cfg = ConfigRepository.load_pipeline_config(path=default_cfg)
+            store = open_store_from_pipeline(pipeline_cfg)
+
+    cleaned = clean_project_scratch(proj_dir, store=store)
+    local_desc = ", ".join(cleaned.removed_local_paths) if cleaned.removed_local_paths else "none"
+    console.print(
+        f"[green]Cleaned project scratch[/green]: "
+        f"local=[cyan]{local_desc}[/cyan], "
+        f"store _runs/ keys removed={cleaned.removed_store_keys}"
+    )
+    return 0
+
+
 def handle_project_command(
     args: argparse.Namespace, *, console: Console
 ) -> int:
@@ -672,8 +755,14 @@ def handle_project_command(
             library_filter=args.library,
         )
         return 0
+    if args.subcommand == "rm":
+        return _handle_rm_command(args, console=console)
+    if args.subcommand == "clean":
+        return _handle_clean_command(args, console=console)
     if args.subcommand == "status":
-        snap = get_project_tree_snapshot(Path.cwd().resolve())
-        render_project_status(snap, project_name=Path.cwd().resolve().name, console=console)
+        proj_dir = Path.cwd().resolve()
+        snap = get_project_tree_snapshot(proj_dir)
+        render_project_status(snap, project_name=proj_dir.name, console=console)
+        render_slurm_queue_status(query_slurm_queue(), console=console)
         return 0
     raise RuntimeError(f"Unhandled subcommand: {args.subcommand!r}")
