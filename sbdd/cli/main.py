@@ -25,7 +25,7 @@ from sbdd.storage import NfsArtifactStore
 DEFAULT_WATCH_PORT: Final[int] = 8088
 _PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
     {"init", "add", "tree", "status", "prep", "dock", "redock", "config",
-        "tables", "reconcile"}
+        "tables", "reconcile", "rm", "clean"}
 )
 
 

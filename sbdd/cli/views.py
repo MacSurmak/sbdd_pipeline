@@ -20,6 +20,7 @@ from sbdd.db import (
     SubstanceTreeSummary,
 )
 from sbdd.orchestration.docking_service import DockingTableRow
+from sbdd.orchestration.manage_service import SlurmQueueStatus
 from sbdd.orchestration.prep_service import PrepSummaryRow
 
 _RMSD_EXCELLENT_THRESHOLD: float = 2.0
@@ -627,3 +628,20 @@ def render_resolved_config_table(
             f"[{src_style}]{entry.source}[/{src_style}]",
         )
     console.print(table)
+
+
+def render_slurm_queue_status(
+    status: SlurmQueueStatus,
+    *,
+    console: Console,
+) -> None:
+    """Renders live Slurm `squeue` output beneath the 3NF project status table."""
+    console.rule("[bold cyan]Cluster & Slurm Status[/bold cyan]")
+    if status.available:
+        if status.output.strip():
+            console.print(status.output)
+        else:
+            console.print("[dim](no active Slurm jobs)[/dim]")
+    else:
+        reason = status.error if status.error is not None else "squeue unavailable"
+        console.print(f"[dim]Slurm squeue unavailable: {escape(reason)}[/dim]")
