@@ -78,10 +78,13 @@ from sbdd.orchestration.runner import (
     resolve_node_scratch_dir,
 )
 from sbdd.orchestration.slurm import (
+    SlurmActiveJob,
     SlurmEngine,
     SlurmJobSubmission,
+    SlurmWaitSnapshot,
     build_sbatch_argv,
     build_sbatch_script,
+    format_job_id_ranges,
     format_slurm_walltime,
 )
 from sbdd.orchestration.worker import execute_registered_task, run_worker_spec_file, run_worker_spec_key
@@ -126,7 +129,10 @@ __all__ = [
     "ProjectInitResult",
     "ReconcileSummary",
     "ResourceSpec",
+    "SlurmActiveJob",
     "SlurmEngine",
+    "SlurmWaitSnapshot",
+    "format_job_id_ranges",
     "SlurmJobSubmission",
     "StageName",
     "TaskInputArtifact",
