@@ -24,6 +24,7 @@ from sbdd.orchestration.contracts import (
     TaskSpec,
 )
 from sbdd.orchestration.telemetry import (
+    TELEMETRY_TASK_ID_ENV,
     TaskTelemetrySession,
     TelemetrySink,
     UdpTelemetrySink,
@@ -270,6 +271,7 @@ class NodeRunner:
             task_id=spec.task_id,
             tool=spec.engine,
             allocated_cores=spec.command.resources.cpus,
+            uses_gpu=spec.command.resources.gpus > 0,
         ) as telemetry:
             try:
                 telemetry.emit_phase(step=1, total=3, step_info="Stage-In")
@@ -278,6 +280,7 @@ class NodeRunner:
                 merged_env = dict(spec.command.env_overrides)
                 merged_env[SBDD_IN_DIR_ENV] = str(in_dir)
                 merged_env[SBDD_WORK_DIR_ENV] = str(work_dir)
+                merged_env[TELEMETRY_TASK_ID_ENV] = spec.task_id
                 effective_cmd = spec.command.model_copy(
                     update={"env_overrides": merged_env}
                 )
