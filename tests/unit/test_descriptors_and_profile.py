@@ -37,6 +37,8 @@ from sbdd.domain.chem.descriptors import (
 )
 from sbdd.orchestration.docking_service import export_docking_tables
 from sbdd.orchestration.import_service import PROJECT_DB_FILENAME
+from sbdd.cli.main import build_parser, dispatch
+from sbdd.cli.project_cmds import PROJECT_SUBCOMMANDS
 from sbdd.orchestration.profile_service import run_profile
 
 ASPIRIN_SMILES: Final[str] = "CC(=O)Oc1ccccc1C(=O)O"
@@ -284,3 +286,20 @@ def test_profile_validation_errors_and_migration_check(tmp_path: Path) -> None:
     assert "substance_admet" in insp.get_table_names()
     pose_cols = {c["name"] for c in insp.get_columns("docking_poses")}
     assert "ligand_efficiency" in pose_cols
+
+
+def test_cli_dispatch_profile_and_subcommand_ssot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ensures `profile` is in PROJECT_SUBCOMMANDS and `sbdd profile` dispatches end-to-end."""
+    assert "profile" in PROJECT_SUBCOMMANDS
+    parser = build_parser()
+    parsed = parser.parse_args(["profile", "--library", "comb", "--physchem-only"])
+    assert parsed.subcommand == "profile"
+    assert parsed.library == "comb"
+    assert parsed.physchem_only is True
+
+    _seed_docked_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    rc = dispatch(["profile", "--library", "comb"])
+    assert rc == 0
