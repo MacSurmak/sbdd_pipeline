@@ -16,8 +16,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 from typing import Final
+from sbdd.config.pipeline import ToolRuntimeConfig
 from sbdd.orchestration.runner import resolve_binary
 
 
@@ -56,7 +56,7 @@ def main() -> None:
     parser.add_argument("--membrane_topo", required=True)
     parser.add_argument("--membrane_chains", required=True)
     parser.add_argument("--out_id", required=True)
-    parser.add_argument("--immers_bin", default="/opt/containers/bin/immers")
+    parser.add_argument("--immers_bin", default=ToolRuntimeConfig().immers_bin)
     args = parser.parse_args()
 
     res_lib = Path("/usr/local/share/immers/res.lib")
@@ -85,11 +85,9 @@ def main() -> None:
         encoding="utf-8",
     )
     if res.returncode != 0:
-        print(
-            f"FATAL: PPM 3.0 immers failed (exit {res.returncode}):\n{res.stdout}\n{res.stderr}",
-            file=sys.stderr,
+        raise RuntimeError(
+            f"FATAL: PPM 3.0 immers failed (exit {res.returncode}):\n{res.stdout}\n{res.stderr}"
         )
-        sys.exit(res.returncode)
 
     pdb_base = Path(args.pdb).stem
     out1 = Path(f"{pdb_base}out.pdb")

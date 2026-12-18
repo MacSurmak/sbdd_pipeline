@@ -46,6 +46,7 @@ from sbdd.orchestration import (
     init_project,
 )
 from sbdd.orchestration.docking_service import (
+    _stream_split_batch_sdf,
     query_docking_table_rows,
     compute_docking_pair_param_hash,
     export_docking_tables,
@@ -866,3 +867,44 @@ print("Mock Uni-Dock batch done.")
     )
     assert res.execution_mode == "local"
     assert len(res.rows) == _ZERO_POSE_SURVIVORS
+
+
+def test_stream_split_batch_sdf_splits_and_restamps_titles(tmp_path: Path) -> None:
+    batch_sdf = tmp_path / "batch.sdf"
+    batch_sdf.write_text(
+        "IK_ALPHA\n"
+        "  RDKit\n\n"
+        "  1  0  0  0  0  0  0  0  0  0999 V2000\n"
+        "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        "M  END\n"
+        ">  <ENERGY>\n"
+        "-8.5000\n\n"
+        "$$$$\n"
+        "IK_UNKNOWN\n"
+        "  RDKit\n\n"
+        "  1  0  0  0  0  0  0  0  0  0999 V2000\n"
+        "    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        "M  END\n"
+        "$$$$\n"
+        "IK_ALPHA\n"
+        "  RDKit\n\n"
+        "  1  0  0  0  0  0  0  0  0  0999 V2000\n"
+        "    1.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0\n"
+        "M  END\n"
+        ">  <ENERGY>\n"
+        "-7.9000\n\n"
+        "$$$$\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "split"
+    out_dir.mkdir()
+    result = _stream_split_batch_sdf(
+        batch_sdf, out_dir, {"IK_ALPHA": "lig_alpha", "IK_MISSING": "lig_missing"}
+    )
+    assert set(result.keys()) == {"IK_ALPHA"}
+    split_txt = result["IK_ALPHA"].read_text(encoding="utf-8")
+    expected_records = 2
+    assert split_txt.count("$$$$") == expected_records
+    assert split_txt.startswith("lig_alpha\n")
+    assert "IK_ALPHA" not in split_txt
+    assert "-8.5000" in split_txt and "-7.9000" in split_txt

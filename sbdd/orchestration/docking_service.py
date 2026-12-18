@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
-from rdkit import Chem
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -49,7 +48,7 @@ from sbdd.db import (
 )
 from sbdd.domain.chem.box import cgo_box_lines, compute_autobox_geometry, parse_box_dims
 from sbdd.domain.chem.identity import get_microstate_identity
-from sbdd.domain.chem.sdf import extract_mol_title, read_all_sdf_mols, write_v2000_sdf
+from sbdd.domain.chem.sdf import read_all_sdf_mols, write_v2000_sdf
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.docking import (
     UniDockTaskConfig,
@@ -632,16 +631,45 @@ def _build_unidock_batch_task_spec(
     return spec, entry
 
 
-def _match_pose_state_id(
+def _resolve_pose_state_ids(
     mol_states_by_hash: dict[str, int],
     docked_sdf: Path,
-    mode_idx: int,
-) -> int | None:
+) -> dict[int, int | None]:
+    """Maps 1-based SDF mode index to `SubstanceState.id` in a single read pass."""
     mols = read_all_sdf_mols(docked_sdf, sanitize=False)
-    if mode_idx < 1 or mode_idx > len(mols):
-        return None
-    _, _, _, st_hash, _, _ = get_microstate_identity(mols[mode_idx - 1])
-    return mol_states_by_hash.get(st_hash)
+    resolved: dict[int, int | None] = {}
+    for idx, mol in enumerate(mols, start=1):
+        _, _, _, st_hash, _, _ = get_microstate_identity(mol)
+        resolved[idx] = mol_states_by_hash.get(st_hash)
+    return resolved
+
+
+def _stream_split_batch_sdf(
+    batch_sdf: Path,
+    out_dir: Path,
+    name_by_ik: dict[str, str],
+) -> dict[str, Path]:
+    """
+    Streams a multi-ligand batch SDF in O(1) memory, splitting molecule blocks by
+    line-0 InChIKey title, rewriting line 0 to the canonical substance name, and
+    appending each block directly to `<out_dir>/<inchikey>.sdf`.
+    """
+    written: dict[str, Path] = {}
+    block_lines: list[str] = []
+    with batch_sdf.open("r", encoding="utf-8", errors="replace") as handle:
+        for raw_line in handle:
+            block_lines.append(raw_line)
+            if raw_line.strip() != "$$$$":
+                continue
+            ik = block_lines[0].strip() if block_lines else ""
+            if ik in name_by_ik:
+                block_lines[0] = f"{name_by_ik[ik]}\n"
+                target = out_dir / f"{ik}.sdf"
+                with target.open("a", encoding="utf-8") as out_f:
+                    out_f.writelines(block_lines)
+                written[ik] = target
+            block_lines = []
+    return written
 
 
 def _link_run_poses(session: Session, run_id: int, pose_ids: Sequence[int]) -> None:
@@ -697,9 +725,10 @@ def _upsert_pose_set_for_substance(
         reference_ligand_sdf=ref_local,
     )
 
+    state_ids_by_mode = _resolve_pose_state_ids(states_by_hash, local_sdf)
     pose_ids: list[int] = []
     for rec in pose_set.poses:
-        st_id = _match_pose_state_id(states_by_hash, local_sdf, rec.mode_index)
+        st_id = state_ids_by_mode.get(rec.mode_index)
         existing = session.scalar(
             select(DockingPose).where(
                 DockingPose.receptor_frame_id == receptor_frame_id,
@@ -784,10 +813,8 @@ def _ingest_batch_docking_task(
         tmp_root = Path(tmp_dir)
         batch_local = tmp_root / "batch_docked.sdf"
         store.get_file(batch_sdf_key, batch_local)
-        all_mols = read_all_sdf_mols(batch_local, sanitize=False)
-        mols_by_ik: dict[str, list[Chem.Mol]] = {}
-        for mol in all_mols:
-            mols_by_ik.setdefault(extract_mol_title(mol), []).append(mol)
+        name_by_ik = {m.substance_inchikey: m.substance_name for m in entry.batch_members}
+        sdfs_by_ik = _stream_split_batch_sdf(batch_local, tmp_root, name_by_ik)
 
         ref_local: Path | None = None
         if any(m.compute_insitu_rmsd for m in entry.batch_members):
@@ -802,8 +829,8 @@ def _ingest_batch_docking_task(
         ingested = 0
 
         for member in entry.batch_members:
-            member_mols = mols_by_ik.get(member.substance_inchikey)
-            if not member_mols:
+            sub_local = sdfs_by_ik.get(member.substance_inchikey)
+            if sub_local is None:
                 _LOGGER.warning(
                     "Batched docking task '%s' produced zero poses for substance '%s' (%s); skipping.",
                     entry.task_id,
@@ -811,10 +838,6 @@ def _ingest_batch_docking_task(
                     member.substance_inchikey,
                 )
                 continue
-            for mol in member_mols:
-                mol.SetProp("_Name", member.substance_name)
-            sub_local = tmp_root / f"{member.substance_inchikey}.sdf"
-            write_v2000_sdf(sub_local, member_mols)
             short_h = member.param_hash[:12]
             ik = member.substance_inchikey
             cache_key = (
@@ -833,8 +856,9 @@ def _ingest_batch_docking_task(
                 reference_ligand_sdf=ref_local if member.compute_insitu_rmsd else None,
             )
             sub_states = states_by_sub.get(member.substance_id, {})
+            state_ids_by_mode = _resolve_pose_state_ids(sub_states, sub_local)
             for rec in pose_set.poses:
-                st_id = _match_pose_state_id(sub_states, sub_local, rec.mode_index)
+                st_id = state_ids_by_mode.get(rec.mode_index)
                 pose_rows.append(
                     DockedPoseBulkRow(
                         substance_id=member.substance_id,

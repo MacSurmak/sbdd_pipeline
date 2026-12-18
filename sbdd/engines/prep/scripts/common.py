@@ -10,12 +10,16 @@ ARCHITECTURAL ROLE & DRY CONSOLIDATION:
 =========================================================================================
 """
 
+import logging
 import os
 from pathlib import Path
 import re
 import subprocess
+from typing import Final
 from schrodinger import structure
 from schrodinger.structutils import build
+
+_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
 
 def reorder_structure_for_update_groups(
@@ -147,7 +151,7 @@ def run_schrodinger_cmd(
     cmd: list[str], env: dict[str, str], job_name: str
 ) -> subprocess.CompletedProcess[str]:
     """Executes a Schrödinger binary with strict isolation and diagnostic error reporting."""
-    print(f"Exec: {' '.join(cmd)}", flush=True)
+    _LOGGER.info("Exec: %s", " ".join(cmd))
     res = subprocess.run(
         cmd,
         capture_output=True,

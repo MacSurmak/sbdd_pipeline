@@ -84,6 +84,11 @@ from sbdd.db.repositories import (
     upsert_substance_state,
     upsert_substance_with_library,
 )
+from sbdd.db.migrations import (
+    SCHEMA_MIGRATIONS_TABLE,
+    detect_schema_drift,
+    run_migrations,
+)
 from sbdd.db.session import (
     FRAMEWORK_DIR,
     create_db_engine,
@@ -99,6 +104,9 @@ __all__ = [
     "SubstanceBulkRow",
     "SubstanceStateReadyRow",
     "FRAMEWORK_DIR",
+    "SCHEMA_MIGRATIONS_TABLE",
+    "detect_schema_drift",
+    "run_migrations",
     "Artifact",
     "Base",
     "ClusteringRun",

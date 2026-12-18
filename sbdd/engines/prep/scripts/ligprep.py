@@ -16,14 +16,8 @@ import argparse
 import json
 from pathlib import Path
 import re
-import sys
-from typing import Final
 from schrodinger import structure
 
-SCRIPT_DIR: Final[Path] = Path(__file__).resolve().parent
-PROJECT_ROOT: Final[Path] = SCRIPT_DIR.parent.parent.parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
 from sbdd.engines.prep.scripts.common import (
     collect_scratch_logs,
@@ -90,14 +84,12 @@ def main() -> None:
     )
 
     if not batch_out_maegz.exists() or batch_out_maegz.stat().st_size == 0:
-        print(
+        raise RuntimeError(
             f"FATAL: Ligprep batch output missing or empty!\n"
             f"--- LIGPREP STDOUT ---\n{res.stdout}\n"
             f"--- LIGPREP STDERR ---\n{res.stderr}\n"
-            f"{collect_scratch_logs()}",
-            file=sys.stderr,
+            f"{collect_scratch_logs()}"
         )
-        sys.exit(1)
 
     grouped_sts: dict[str, list[structure.Structure]] = {}
     with structure.StructureReader(str(batch_out_maegz)) as reader:
@@ -124,12 +116,10 @@ def main() -> None:
         inchikey = str(item["inchikey"])
         st_list = grouped_sts[sub_name] if sub_name in grouped_sts else []
         if not st_list:
-            print(
+            raise RuntimeError(
                 f"FATAL: LigPrep produced 0 conformers for substance '{sub_name}' ({inchikey})!\n"
-                f"{collect_scratch_logs()}",
-                file=sys.stderr,
+                f"{collect_scratch_logs()}"
             )
-            sys.exit(1)
 
         safe_sub_name = re.sub(r"[^A-Za-z0-9._-]+", "_", sub_name).strip("_")
         if not safe_sub_name:
