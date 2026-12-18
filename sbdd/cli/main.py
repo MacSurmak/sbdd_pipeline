@@ -13,6 +13,7 @@ from rich.console import Console
 from sbdd.cli.doctor import run_doctor
 from sbdd.cli.monitor import run_monitor
 from sbdd.cli.project_cmds import (
+    PROJECT_SUBCOMMANDS,
     handle_project_command,
     register_project_subcommands,
 )
@@ -23,10 +24,7 @@ from sbdd.orchestration import EngineRegistry, run_worker_spec_file, run_worker_
 from sbdd.storage import NfsArtifactStore
 
 DEFAULT_WATCH_PORT: Final[int] = 8088
-_PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
-    {"init", "add", "tree", "status", "prep", "dock", "redock", "config",
-        "tables", "reconcile", "rm", "clean"}
-)
+
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -84,7 +82,7 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.subcommand in _PROJECT_SUBCOMMANDS:
+    if args.subcommand in PROJECT_SUBCOMMANDS:
         return handle_project_command(args, console=Console())
     if args.subcommand == "watch":
         run_monitor(port=args.port)

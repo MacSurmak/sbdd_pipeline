@@ -65,6 +65,25 @@ from sbdd.orchestration.docking_service import (
 from sbdd.orchestration.profile_service import run_profile
 
 
+PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
+    {
+        "init",
+        "add",
+        "tree",
+        "status",
+        "prep",
+        "dock",
+        "redock",
+        "config",
+        "tables",
+        "profile",
+        "reconcile",
+        "rm",
+        "clean",
+    }
+)
+
+
 def _register_docking_subcommands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
