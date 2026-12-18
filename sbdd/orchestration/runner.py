@@ -27,7 +27,7 @@ from sbdd.orchestration.telemetry import (
     TELEMETRY_TASK_ID_ENV,
     TaskTelemetrySession,
     TelemetrySink,
-    UdpTelemetrySink,
+    default_telemetry_sink,
 )
 from sbdd.storage.protocol import ArtifactStore
 
@@ -201,7 +201,7 @@ class NodeRunner:
         self._telemetry_sink = (
             telemetry_sink
             if telemetry_sink is not None
-            else UdpTelemetrySink.from_env()
+            else default_telemetry_sink()
         )
 
     def _publish_receipt(self, spec: TaskSpec, result: TaskResult) -> None:

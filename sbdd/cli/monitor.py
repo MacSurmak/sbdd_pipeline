@@ -22,6 +22,7 @@ from typing import Final, TypeAlias
 from rich.console import Console, RenderableType
 from rich.markup import escape
 from rich.progress import BarColumn, Progress, Task, TaskID, TextColumn
+from rich.table import Column
 
 TelemetryValue: TypeAlias = (
     str
@@ -61,6 +62,23 @@ _NS_DAY_STEP_FACTOR: Final[float] = 86.4
 _MB_PER_GB: Final[float] = 1024.0
 _CHUNK_WRAP_RE: Final[re.Pattern[str]] = re.compile(
     r"^RUN_MD_CHUNK_\d+_(.+?)\s+(\(#\d+\))\s*\([^)]*\)$"
+)
+_SBDD_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:sbdd_)?(?:docking_|prep_|dock_|ligprep_|prepwizard_|epik_|prime_)+"
+)
+_TRAILING_SLURM_ID_RE: Final[re.Pattern[str]] = re.compile(r"\s*\(\d+\)$")
+_TRAILING_HEX_HASH_RE: Final[re.Pattern[str]] = re.compile(r"_[0-9a-f]{10,16}$")
+_BATCH_NUM_RE: Final[re.Pattern[str]] = re.compile(r"_batch(\d+)")
+_MAX_DISPLAY_NAME_LEN: Final[int] = 28
+_DESC_COL_MAX_WIDTH: Final[int] = 30
+_COMPACT_BAR_WIDTH: Final[int] = 14
+_TOOL_SHORT_TAGS: Final[tuple[tuple[str, str], ...]] = (
+    ("unidock", "UD"),
+    ("ligprep", "LP"),
+    ("prepwizard", "PW"),
+    ("epik_states", "EP"),
+    ("prime_mmgbsa", "PM"),
+    ("ppm_immers", "PPM"),
 )
 
 
@@ -277,6 +295,22 @@ def _format_hardware_fields(tool_raw: str, payload: TelemetryDict) -> tuple[str,
     return gpu_str, power_str
 
 
+def _lookup_tool_short_tag(tool_raw: str) -> str:
+    for key, tag in _TOOL_SHORT_TAGS:
+        if key == tool_raw:
+            return tag
+    return tool_raw.upper()
+
+
+def _truncate_middle(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    suffix_match = re.search(r"(_b\d+|_rep\d+|\s*\([^)]+\))$", text)
+    suffix = suffix_match.group(1) if suffix_match else text[-6:]
+    head_len = max(4, max_len - len(suffix) - 1)
+    return f"{text[:head_len].rstrip('_')}…{suffix}"
+
+
 def _format_display_name(task_id: str, tool_raw: str) -> str:
     clean_name = task_id.strip()
     match_wrap = _CHUNK_WRAP_RE.match(clean_name)
@@ -284,12 +318,18 @@ def _format_display_name(task_id: str, tool_raw: str) -> str:
         clean_name = f"MD: {match_wrap.group(1)} {match_wrap.group(2)}"
     elif ":" in clean_name and not clean_name.startswith(("EQ:", "MD:", "SWISH:")):
         clean_name = clean_name.split(":")[-1].strip()
+    else:
+        clean_name = _TRAILING_SLURM_ID_RE.sub("", clean_name).strip()
+        clean_name = _SBDD_PREFIX_RE.sub("", clean_name)
+        clean_name = _TRAILING_HEX_HASH_RE.sub("", clean_name)
+        clean_name = _BATCH_NUM_RE.sub(r"_b\1", clean_name)
 
     if tool_raw not in ("mdrun", "gmx", "gromacs"):
-        tag_prefix = f"[{tool_raw.upper()}] "
-        if not clean_name.upper().startswith(f"[{tool_raw.upper()}]"):
+        short_tag = _lookup_tool_short_tag(tool_raw)
+        tag_prefix = f"[{short_tag}] "
+        if not clean_name.upper().startswith(f"[{short_tag}]"):
             clean_name = tag_prefix + clean_name
-    return clean_name
+    return _truncate_middle(clean_name, _MAX_DISPLAY_NAME_LEN)
 
 
 def _resolve_rep_speed(perf: TelemetryDict) -> float:
@@ -471,15 +511,39 @@ def run_monitor(port: int, console: Console | None = None) -> None:
 
     previous_handler = signal.signal(signal.SIGINT, _handle_sigint)
     progress = HierarchicalProgress(
-        TextColumn("[bold cyan]{task.description}"),
-        TextColumn("[bold yellow]{task.fields[node_display]}[/bold yellow]"),
-        BarColumn(),
-        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-        TextColumn("{task.fields[step_info]}"),
-        TextColumn("[bold green]{task.fields[speed]}[/bold green]"),
-        TextColumn("[magenta]{task.fields[gpu]}[/magenta]"),
-        TextColumn("[yellow]{task.fields[power]}[/yellow]"),
-        TextColumn("[dim]{task.fields[eta]}[/dim]"),
+        TextColumn(
+            "[bold cyan]{task.description}",
+            table_column=Column(no_wrap=True, max_width=_DESC_COL_MAX_WIDTH),
+        ),
+        TextColumn(
+            "[bold yellow]{task.fields[node_display]}[/bold yellow]",
+            table_column=Column(no_wrap=True),
+        ),
+        BarColumn(bar_width=_COMPACT_BAR_WIDTH),
+        TextColumn(
+            "[progress.percentage]{task.percentage:>3.0f}%",
+            table_column=Column(no_wrap=True),
+        ),
+        TextColumn(
+            "{task.fields[step_info]}",
+            table_column=Column(no_wrap=True),
+        ),
+        TextColumn(
+            "[bold green]{task.fields[speed]}[/bold green]",
+            table_column=Column(no_wrap=True),
+        ),
+        TextColumn(
+            "[magenta]{task.fields[gpu]}[/magenta]",
+            table_column=Column(no_wrap=True),
+        ),
+        TextColumn(
+            "[yellow]{task.fields[power]}[/yellow]",
+            table_column=Column(no_wrap=True),
+        ),
+        TextColumn(
+            "[dim]{task.fields[eta]}[/dim]",
+            table_column=Column(no_wrap=True),
+        ),
         console=out,
     )
     state = MonitorState()

@@ -14,6 +14,46 @@ from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, TaskSpec
 from sbdd.orchestration.runner import ProcessRunner
 
 SLURM_JOB_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]+$")
+_SLURM_JOB_NAME_MAX_LEN: Final[int] = 32
+_TRAILING_HASH_RE: Final[re.Pattern[str]] = re.compile(r"_[0-9a-f]{10,16}$")
+_BATCH_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"_batch(\d+)")
+_REDUNDANT_TASK_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:sbdd_)?(?:docking_|prep_|dock_|ligprep_|prepwizard_|epik_|prime_)+"
+)
+_ENGINE_SHORT_TAGS: Final[tuple[tuple[str, str], ...]] = (
+    ("unidock", "ud"),
+    ("ligprep", "lp"),
+    ("prepwizard", "pw"),
+    ("epik_states", "ep"),
+    ("prime_mmgbsa", "pm"),
+    ("ppm_immers", "ppm"),
+    ("transfer_heterogens", "th"),
+)
+
+
+def _lookup_engine_tag(engine: str, stage: str) -> str:
+    lowered = engine.lower()
+    for key, tag in _ENGINE_SHORT_TAGS:
+        if key == lowered:
+            return tag
+    return stage[:4].lower()
+
+
+def format_slurm_job_name(spec: TaskSpec) -> str:
+    """Builds a concise, <=32-char Slurm `--job-name` preserving engine tag and batch suffix."""
+    tag = _lookup_engine_tag(spec.engine, spec.stage)
+    core = _REDUNDANT_TASK_PREFIX_RE.sub("", spec.task_id.strip())
+    core = _TRAILING_HASH_RE.sub("", core)
+    core = _BATCH_TOKEN_RE.sub(r"_b\1", core)
+    core = re.sub(r"[^A-Za-z0-9_.-]+", "_", core).strip("_")
+    candidate = f"{tag}_{core}" if core else tag
+    if len(candidate) <= _SLURM_JOB_NAME_MAX_LEN:
+        return candidate
+    suffix_match = re.search(r"(_b\d+|_rep\d+|_\d+)$", candidate)
+    suffix = suffix_match.group(1) if suffix_match else candidate[-6:]
+    head_budget = _SLURM_JOB_NAME_MAX_LEN - len(suffix) - 1
+    head = candidate[: max(1, head_budget)].rstrip("_")
+    return f"{head}_{suffix.lstrip('_')}"
 SLURM_HOSTLIST_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.,\[\]-]+$")
 DEFAULT_SBATCH_TIMEOUT_S: Final[int] = 60
 MINUTES_PER_HOUR: Final[int] = 60
@@ -69,7 +109,7 @@ def build_sbatch_argv(
     args: list[str] = [
         sbatch_bin,
         "--parsable",
-        f"--job-name=sbdd_{spec.stage}_{spec.task_id}",
+        f"--job-name={format_slurm_job_name(spec)}",
         f"--partition={partition}",
         f"--cpus-per-task={res.cpus}",
         f"--mem={res.mem_gb}G",

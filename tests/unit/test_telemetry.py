@@ -10,7 +10,7 @@ import sys
 from typing import Final
 import pytest
 
-from sbdd.cli.monitor import MonitorState
+from sbdd.cli.monitor import MonitorState, _format_display_name
 from sbdd.domain.errors import SubprocessExecutionError
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, TaskSpec
 from sbdd.orchestration.runner import NodeRunner
@@ -19,7 +19,9 @@ from sbdd.engines.docking.unidock import (
     _run_unidock_with_progress,
 )
 from sbdd.orchestration.telemetry import (
+    NullTelemetrySink,
     TaskTelemetrySession,
+    default_telemetry_sink,
     TelemetryDict,
     UdpTelemetrySink,
     _parse_nvidia_smi_line,
@@ -232,3 +234,31 @@ def test_unidock_runner_emits_per_ligand_progress_udp(
     expected_done = 2
     assert _count_completed_outputs(out_dir) == expected_done
     assert any(p.get("step_info") == "2/3 ligs" for p in packets)
+
+
+def test_default_telemetry_sink_deduplicates_under_slurm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SBDD_TELEMETRY_HOST", raising=False)
+    monkeypatch.delenv("SBDD_TELEMETRY_PORT", raising=False)
+    monkeypatch.setenv("SLURM_JOB_ID", "29392")
+    assert isinstance(default_telemetry_sink(), NullTelemetrySink)
+
+    monkeypatch.setenv("SBDD_TELEMETRY_HOST", "127.0.0.1")
+    assert isinstance(default_telemetry_sink(), UdpTelemetrySink)
+
+    monkeypatch.delenv("SBDD_TELEMETRY_HOST", raising=False)
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    assert isinstance(default_telemetry_sink(), UdpTelemetrySink)
+
+
+def test_monitor_display_name_compacts_long_slurm_unidock_names() -> None:
+    compact = _format_display_name(
+        "sbdd_docking_dock_26IV_central_umotif_ctd_batch001_7bc71cd32c45 (29392)",
+        "unidock",
+    )
+    max_len = 28
+    assert len(compact) <= max_len
+    assert compact.startswith("[UD] ")
+    assert compact.endswith("_b001")
+    assert "7bc71cd32c45" not in compact
