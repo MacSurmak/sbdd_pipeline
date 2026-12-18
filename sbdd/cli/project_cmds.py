@@ -7,8 +7,13 @@ import json
 import os
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Final
 
-from rich.console import Console
+from rich.console import Console, Group, RenderableType
+from rich.live import Live
+from rich.markup import escape
+from rich.table import Table
+from rich.text import Text
 
 from sbdd.cli.views import (
     render_docking_table,
@@ -33,6 +38,8 @@ from sbdd.orchestration import (
     PROJECT_CONFIG_FILENAME,
     PROJECT_DB_FILENAME,
     SlurmEngine,
+    SlurmWaitSnapshot,
+    format_job_id_ranges,
     SlurmJobSubmission,
     get_project_tree_snapshot,
     clean_project_scratch,
@@ -382,10 +389,16 @@ def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
             job_ids = [s.slurm_job_id for s in res.submitted_jobs]
             console.print(
                 f"[cyan]Submitted {len(job_ids)} Slurm job(s)[/cyan] "
-                f"(phase={res.phase}, jobs={','.join(job_ids)}, logs={res.slurm_log_dir}). "
-                "Waiting for completion..."
+                f"(phase={res.phase}, jobs={format_job_id_ranges(job_ids)}, "
+                f"logs={res.slurm_log_dir})."
             )
-            slurm_engine.wait_for_jobs(job_ids, cwd=proj_dir)
+            _wait_for_slurm_jobs_live(
+                slurm_engine,
+                job_ids,
+                cwd=proj_dir,
+                label=res.phase,
+                console=console,
+            )
             rec = reconcile_prep_manifest(proj_dir, store, manifest_path=res.manifest_path)
             console.print(
                 f"[green]Reconciled ({rec.phase})[/green]: "
@@ -418,6 +431,80 @@ def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
             continue
         return 0
     return 0
+
+
+
+_MAX_VISIBLE_RUNNING_JOBS: Final[int] = 20
+
+
+def _render_slurm_wait_view(label: str, snap: SlurmWaitSnapshot) -> RenderableType:
+    """Builds a compact live Rich view of Slurm progress, active nodes, and running jobs."""
+    header = Text()
+    header.append(f"[{label}] ", style="bold cyan")
+    header.append(f"Done: {snap.done}/{snap.total}", style="bold green")
+    header.append(f" | Running: {snap.running}", style="bold yellow")
+    header.append(f" | Pending: {snap.pending}", style="dim")
+    if snap.other > 0:
+        header.append(f" | Other: {snap.other}", style="magenta")
+    if snap.nodes_summary:
+        nodes_txt = ", ".join(f"{node} ({cnt})" for node, cnt in snap.nodes_summary)
+        header.append(f" | Nodes: {nodes_txt}", style="cyan")
+
+    running_jobs = [
+        j for j in snap.active_jobs if j.state in ("RUNNING", "R", "COMPLETING", "CG")
+    ]
+    if not running_jobs:
+        return header
+
+    table = Table(show_header=True, box=None, pad_edge=False)
+    table.add_column("Job ID", style="cyan", no_wrap=True)
+    table.add_column("Task", style="white")
+    table.add_column("Node", style="green", no_wrap=True)
+    table.add_column("State", style="yellow", no_wrap=True)
+    table.add_column("Elapsed", style="dim", no_wrap=True)
+
+    for job in running_jobs[:_MAX_VISIBLE_RUNNING_JOBS]:
+        table.add_row(
+            escape(job.job_id),
+            escape(job.name),
+            escape(job.node),
+            escape(job.state),
+            escape(job.elapsed),
+        )
+    if len(running_jobs) > _MAX_VISIBLE_RUNNING_JOBS:
+        overflow = len(running_jobs) - _MAX_VISIBLE_RUNNING_JOBS
+        table.add_row("", f"... +{overflow} more running", "", "", "")
+    return Group(header, table)
+
+
+def _wait_for_slurm_jobs_live(
+    slurm_engine: SlurmEngine,
+    job_ids: Sequence[str],
+    *,
+    cwd: Path,
+    label: str,
+    console: Console,
+) -> None:
+    initial = SlurmWaitSnapshot(
+        total=len(job_ids),
+        done=0,
+        running=0,
+        pending=len(job_ids),
+        other=0,
+        active_jobs=(),
+        nodes_summary=(),
+    )
+    with Live(
+        _render_slurm_wait_view(label, initial),
+        console=console,
+        refresh_per_second=4,
+        transient=True,
+    ) as live:
+        slurm_engine.wait_for_jobs(
+            job_ids,
+            cwd=cwd,
+            on_poll=lambda snap: live.update(_render_slurm_wait_view(label, snap)),
+        )
 
 
 def _handle_dock_or_redock(
@@ -475,10 +562,16 @@ def _handle_dock_or_redock(
         job_ids = [s.slurm_job_id for s in res.submitted_jobs]
         console.print(
             f"[cyan]Submitted {len(job_ids)} Uni-Dock Slurm job(s)[/cyan] "
-            f"(cached={res.cache_hits}, run='{res.run_name}', jobs={','.join(job_ids)}, "
-            f"logs={res.slurm_log_dir}). Waiting for completion..."
+            f"(cached={res.cache_hits}, run='{res.run_name}', "
+            f"jobs={format_job_id_ranges(job_ids)}, logs={res.slurm_log_dir})."
         )
-        slurm_engine.wait_for_jobs(job_ids, cwd=proj_dir)
+        _wait_for_slurm_jobs_live(
+            slurm_engine,
+            job_ids,
+            cwd=proj_dir,
+            label=f"dock:{res.run_name}",
+            console=console,
+        )
         d_rec = reconcile_docking_manifest(proj_dir, store, manifest_path=res.manifest_path)
         console.print(
             f"[green]Reconciled docking run '{d_rec.run_name}'[/green]: "

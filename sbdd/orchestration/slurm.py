@@ -101,6 +101,136 @@ def build_sbatch_argv(
 
 
 @dataclass(frozen=True, slots=True)
+class SlurmActiveJob:
+    """Snapshot of a single active Slurm job parsed from `squeue`."""
+
+    job_id: str
+    state: str
+    name: str
+    node: str
+    elapsed: str
+
+
+@dataclass(frozen=True, slots=True)
+class SlurmWaitSnapshot:
+    """Aggregated Slurm queue progress for a tracked set of submitted job IDs."""
+
+    total: int
+    done: int
+    running: int
+    pending: int
+    other: int
+    active_jobs: tuple[SlurmActiveJob, ...]
+    nodes_summary: tuple[tuple[str, int], ...]
+
+
+def format_job_id_ranges(job_ids: Sequence[str]) -> str:
+    """Compresses contiguous numeric Slurm job IDs into compact ranges (e.g. 29346..29389)."""
+    cleaned = [jid.strip() for jid in job_ids if jid.strip()]
+    if not cleaned:
+        return ""
+    numeric: list[int] = []
+    non_numeric: list[str] = []
+    seen_other: set[str] = set()
+    for token in cleaned:
+        if token.isdigit():
+            numeric.append(int(token))
+        elif token not in seen_other:
+            seen_other.add(token)
+            non_numeric.append(token)
+
+    parts: list[str] = []
+    if numeric:
+        sorted_nums = sorted(set(numeric))
+        start = sorted_nums[0]
+        prev = sorted_nums[0]
+        for val in sorted_nums[1:]:
+            if val == prev + 1:
+                prev = val
+            else:
+                parts.append(f"{start}..{prev}" if start != prev else str(start))
+                start = val
+                prev = val
+        parts.append(f"{start}..{prev}" if start != prev else str(start))
+
+    parts.extend(non_numeric)
+    return ", ".join(parts)
+
+
+_SQUEUE_DETAIL_FIELDS: Final[int] = 5
+
+
+def _parse_squeue_wait_output(
+    stdout: str, target_ids: set[str]
+) -> tuple[SlurmActiveJob, ...]:
+    active: list[SlurmActiveJob] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "|" in line:
+            cols = line.split("|", maxsplit=_SQUEUE_DETAIL_FIELDS - 1)
+            padded = cols + [""] * (_SQUEUE_DETAIL_FIELDS - len(cols))
+            jid = padded[0].strip()
+            if jid not in target_ids:
+                continue
+            raw_state = padded[1].strip().upper()
+            state = raw_state if raw_state else "RUNNING"
+            name = padded[2].strip()
+            node = padded[3].strip()
+            elapsed = padded[4].strip()
+            active.append(
+                SlurmActiveJob(
+                    job_id=jid,
+                    state=state,
+                    name=name,
+                    node=node,
+                    elapsed=elapsed,
+                )
+            )
+        elif SLURM_JOB_ID_RE.match(line) and line in target_ids:
+            active.append(
+                SlurmActiveJob(
+                    job_id=line,
+                    state="RUNNING",
+                    name="",
+                    node="",
+                    elapsed="",
+                )
+            )
+    return tuple(active)
+
+
+def _build_wait_snapshot(
+    total: int, active_jobs: tuple[SlurmActiveJob, ...]
+) -> SlurmWaitSnapshot:
+    running = 0
+    pending = 0
+    other = 0
+    node_counts: dict[str, int] = {}
+    for job in active_jobs:
+        if job.state in ("RUNNING", "R", "COMPLETING", "CG"):
+            running += 1
+            if job.node and not job.node.startswith("("):
+                node_counts[job.node] = node_counts.get(job.node, 0) + 1
+        elif job.state in ("PENDING", "PD", "CONFIGURING", "CF"):
+            pending += 1
+        else:
+            other += 1
+    done = max(0, total - len(active_jobs))
+    nodes_summary = tuple(sorted(node_counts.items(), key=lambda item: (-item[1], item[0])))
+    return SlurmWaitSnapshot(
+        total=total,
+        done=done,
+        running=running,
+        pending=pending,
+        other=other,
+        active_jobs=active_jobs,
+        nodes_summary=nodes_summary,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class SlurmJobSubmission:
     """Immutable record of a submitted Slurm job and its expected receipt artifact key."""
 
@@ -274,6 +404,7 @@ class SlurmEngine:
         *,
         cwd: Path,
         poll_interval_s: float = 2.0,
+        on_poll: Callable[[SlurmWaitSnapshot], None] | None = None,
     ) -> None:
         """Polls `squeue --me` until all specified Slurm job IDs leave the active queue."""
         target_ids = {jid.strip() for jid in job_ids if jid.strip()}
@@ -282,10 +413,11 @@ class SlurmEngine:
         for jid in target_ids:
             if not SLURM_JOB_ID_RE.match(jid):
                 raise OrchestrationError(f"Invalid Slurm job ID for wait: {jid!r}")
+        total = len(target_ids)
         argv = (
             self._squeue_bin,
             "--noheader",
-            "--format=%i",
+            "--format=%i|%T|%j|%N|%M",
             "--me",
         )
         while True:
@@ -293,11 +425,9 @@ class SlurmEngine:
                 CommandSpec(argv=argv, timeout_seconds=DEFAULT_SBATCH_TIMEOUT_S),
                 cwd=cwd,
             )
-            active_mine = {
-                line.strip()
-                for line in proc.stdout.splitlines()
-                if line.strip() and SLURM_JOB_ID_RE.match(line.strip())
-            }
-            if not (active_mine & target_ids):
+            active_jobs = _parse_squeue_wait_output(proc.stdout, target_ids)
+            if on_poll is not None:
+                on_poll(_build_wait_snapshot(total, active_jobs))
+            if not active_jobs:
                 return
             time.sleep(poll_interval_s)
