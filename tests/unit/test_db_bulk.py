@@ -9,16 +9,21 @@ from sqlalchemy import func, select
 
 from sbdd.db import (
     Artifact,
+    DockedPoseBulkRow,
     DockingPose,
     DockingRun,
     DockingRunPose,
     ReceptorFrame,
     Substance,
     SubstanceBulkRow,
+    SubstanceState,
+    SubstanceStateReadyRow,
     Target,
     bulk_fetch_cached_docking_artifacts,
     bulk_link_docking_run_poses,
+    bulk_mark_substances_ready,
     bulk_register_artifacts,
+    bulk_replace_docked_poses,
     bulk_upsert_library_substances,
     init_project_db,
     session_scope,
@@ -185,3 +190,143 @@ def test_bulk_fetch_cached_docking_artifacts_and_bulk_link_run_poses(
         assert added1 == _DOCK_POSE_COUNT
         assert added2 == 0
         assert s.scalar(select(func.count(DockingRunPose.docking_pose_id))) == _DOCK_POSE_COUNT
+
+
+_REPLACE_SUB_COUNT: int = 4
+_MODES_PER_SUB: int = 2
+_NEW_AFFINITY_DELTA: float = -1.5
+
+
+def test_bulk_replace_docked_poses_and_bulk_mark_substances_ready(tmp_path: Path) -> None:
+    """Verifies bulk_replace_docked_poses (including force overwrite + FK links) and bulk_mark_substances_ready."""
+    proj = tmp_path / "bulk_replace_proj"
+    proj.mkdir()
+    init_project(proj, project_id="bulk_replace_demo")
+    _, factory = init_project_db(proj / PROJECT_DB_FILENAME, create_if_missing=False)
+
+    with session_scope(factory) as s:
+        rec_art = Artifact(key="receptors/r1.pdb", sha256="1" * 64, size_bytes=10, kind="pdb")
+        dock_art = Artifact(key="docking/cache/b.sdf", sha256="2" * 64, size_bytes=20, kind="sdf")
+        mae_art = Artifact(key="prep/ligprep/l.mae", sha256="3" * 64, size_bytes=30, kind="mae")
+        sdf_art = Artifact(key="prep/ligprep/l.sdf", sha256="4" * 64, size_bytes=40, kind="sdf")
+        s.add_all([rec_art, dock_art, mae_art, sdf_art])
+        s.flush()
+
+        target = Target(name="T1")
+        s.add(target)
+        s.flush()
+        frame = ReceptorFrame(
+            target_id=target.id,
+            name="T1_f1",
+            source_type="crystal",
+            state="ready",
+            artifact_key=rec_art.key,
+        )
+        d_run = DockingRun(name="bulk_replace_run", mode="screening")
+        s.add_all([frame, d_run])
+        s.flush()
+
+        sub_ids: list[int] = []
+        ready_rows: list[SubstanceStateReadyRow] = []
+        for idx in range(_REPLACE_SUB_COUNT):
+            sub = Substance(
+                inchikey=f"REPLKEY0000000000000000000{idx}",
+                smiles="CCO",
+                name=f"RepLig_{idx}",
+                res_name="LIG",
+                substance_type="ligand",
+                state="raw",
+            )
+            s.add(sub)
+            s.flush()
+            sub_ids.append(sub.id)
+            ready_rows.append(
+                SubstanceStateReadyRow(
+                    substance_id=sub.id,
+                    state_hash=f"sthash_{idx:04d}",
+                    isomeric_smiles="CCO",
+                    formal_charge=0,
+                    sdf_artifact_key=sdf_art.key,
+                    mae_artifact_key=mae_art.key,
+                    sdf_sha256=sdf_art.sha256,
+                )
+            )
+
+        marked = bulk_mark_substances_ready(s, ready_rows)
+        assert marked == _REPLACE_SUB_COUNT
+        ready_subs = s.scalars(select(Substance).where(Substance.state == "ready")).all()
+        assert len(ready_subs) == _REPLACE_SUB_COUNT
+        ready_states = s.scalars(select(SubstanceState).where(SubstanceState.state == "ready")).all()
+        assert len(ready_states) == _REPLACE_SUB_COUNT
+
+        initial_rows: list[DockedPoseBulkRow] = []
+        for idx, sub_id in enumerate(sub_ids):
+            for mode in range(1, _MODES_PER_SUB + 1):
+                initial_rows.append(
+                    DockedPoseBulkRow(
+                        substance_id=sub_id,
+                        substance_state_id=ready_states[idx].id,
+                        param_hash="h" * 64,
+                        mode_index=mode,
+                        vina_affinity=-6.0 - mode * 0.5,
+                        insitu_rmsd=None,
+                        artifact_key=dock_art.key,
+                    )
+                )
+
+        ids_1 = bulk_replace_docked_poses(
+            s,
+            receptor_frame_id=frame.id,
+            engine="unidock",
+            rows=initial_rows,
+            docking_run_id=d_run.id,
+            force=False,
+        )
+        assert len(ids_1) == _REPLACE_SUB_COUNT * _MODES_PER_SUB
+        assert s.scalar(select(func.count(DockingRunPose.docking_pose_id))) == len(ids_1)
+
+        # Force overwrite must replace old poses and re-link DockingRunPose cleanly
+        updated_rows = [
+            DockedPoseBulkRow(
+                substance_id=r.substance_id,
+                substance_state_id=r.substance_state_id,
+                param_hash=r.param_hash,
+                mode_index=r.mode_index,
+                vina_affinity=r.vina_affinity + _NEW_AFFINITY_DELTA,
+                insitu_rmsd=None,
+                artifact_key=r.artifact_key,
+            )
+            for r in initial_rows
+        ]
+        ids_2 = bulk_replace_docked_poses(
+            s,
+            receptor_frame_id=frame.id,
+            engine="unidock",
+            rows=updated_rows,
+            docking_run_id=d_run.id,
+            force=True,
+        )
+        assert len(ids_2) == _REPLACE_SUB_COUNT * _MODES_PER_SUB
+        min_aff = s.scalar(select(func.min(DockingPose.vina_affinity)))
+        assert min_aff == pytest.approx(-6.0 - _MODES_PER_SUB * 0.5 + _NEW_AFFINITY_DELTA)
+        assert s.scalar(select(func.count(DockingPose.id))) == len(ids_2)
+        assert s.scalar(select(func.count(DockingRunPose.docking_pose_id))) == len(ids_2)
+
+        with pytest.raises(DatabaseError, match="Scratch or traversal path"):
+            bulk_replace_docked_poses(
+                s,
+                receptor_frame_id=frame.id,
+                engine="unidock",
+                rows=[
+                    DockedPoseBulkRow(
+                        substance_id=sub_ids[0],
+                        substance_state_id=None,
+                        param_hash="z" * 64,
+                        mode_index=1,
+                        vina_affinity=-7.0,
+                        insitu_rmsd=None,
+                        artifact_key="/tmp/bad/docked.sdf",
+                    )
+                ],
+                force=False,
+            )

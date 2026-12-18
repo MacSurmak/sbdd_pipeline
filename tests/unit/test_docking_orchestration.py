@@ -13,11 +13,13 @@ from rdkit.Chem import rdDistGeom
 from sqlalchemy import select
 
 from sbdd.config import (
+    ConfigRepository,
     DockingConfig,
     PipelineConfig,
     SlurmClusterConfig,
     StorageConfig,
     ToolRuntimeConfig,
+    set_config_override,
 )
 from sbdd.db import (
     DockingRunPose,
@@ -35,6 +37,8 @@ from sbdd.domain.chem.identity import get_microstate_identity
 from sbdd.domain.chem.sdf import extract_mol_title, read_all_sdf_mols, write_v2000_sdf
 from sbdd.engines.docking import register_docking_adapters
 from sbdd.orchestration import (
+    PROJECT_CONFIG_FILENAME,
+    PROJECT_DB_FILENAME,
     EngineRegistry,
     SlurmEngine,
     import_ligands,
@@ -734,3 +738,131 @@ def test_run_dock_force_bypasses_cache_and_overwrites_scores(
     assert res2.cache_hits == 0
     assert res2.delta_count == 1
     assert res2.rows[0].best_vina_affinity == pytest.approx(_EXPECTED_FORCE_TOTAL_VINA)
+
+
+_OVERRIDE_AUTOBOX_ADD: str = "7.5"
+_OVERRIDE_NUM_MODES: str = "8"
+_ZERO_POSE_SURVIVORS: int = 2
+
+
+def test_run_dock_honors_frame_config_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies run_dock resolves 3NF ConfigOverride values for target/frame docking parameters."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    proj_dir, store = _prepare_ready_holo_project(tmp_path)
+    mock_ud = _write_mock_unidock_binary(tmp_path / "mock_ud_ovr.py")
+
+    base_cfg = ConfigRepository.load_project_config(proj_dir / PROJECT_CONFIG_FILENAME)
+    _, factory = init_project_db(proj_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    with session_scope(factory) as s:
+        frame = s.scalar(select(ReceptorFrame))
+        assert frame is not None
+        set_config_override(
+            s,
+            base_cfg,
+            scope_type="frame",
+            scope_name=frame.name,
+            assignments={
+                "docking.autobox_add": _OVERRIDE_AUTOBOX_ADD,
+                "docking.num_modes": _OVERRIDE_NUM_MODES,
+            },
+        )
+
+    pipeline_cfg = PipelineConfig(
+        cluster_name="test",
+        storage=StorageConfig(backend="nfs", nfs_root=tmp_path / "store"),
+        slurm=SlurmClusterConfig(partition="main"),
+        tools=ToolRuntimeConfig(unidock_bin=str(mock_ud)),
+    )
+    registry = EngineRegistry()
+    register_docking_adapters(registry, python_bin=sys.executable, unidock_bin=str(mock_ud))
+
+    fake_sbatch = tmp_path / "fake_sbatch_ovr.py"
+    fake_sbatch.write_text(f"#!{sys.executable}\nprint('9101')\n", encoding="utf-8")
+    fake_sbatch.chmod(fake_sbatch.stat().st_mode | stat.S_IEXEC)
+    slurm_eng = SlurmEngine(cluster_config=pipeline_cfg.slurm, sbatch_bin=str(fake_sbatch))
+
+    res = run_dock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="override_dock",
+        local=False,
+        registry=registry,
+        slurm_engine=slurm_eng,
+    )
+    assert res.execution_mode == "slurm"
+    assert len(res.submitted_jobs) == 1
+    spec_keys = [k for k in store.list_keys(prefix="_runs/") if k.endswith("spec.json")]
+    assert len(spec_keys) == 1
+    spec_key = spec_keys[0]
+    spec = TaskSpec.model_validate_json(store.read_bytes(spec_key).decode("utf-8"))
+    argv_list = list(spec.command.argv)
+    assert argv_list[argv_list.index("--autobox_add") + 1] == _OVERRIDE_AUTOBOX_ADD
+    assert argv_list[argv_list.index("--num_modes") + 1] == _OVERRIDE_NUM_MODES
+
+
+def test_batched_docking_skips_zero_pose_ligand_without_failing_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies a single zero-pose ligand in a Uni-Dock batch is skipped while valid ligands reconcile."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    proj_dir, store = _prepare_ready_holo_project(tmp_path)
+
+    mock_ud = tmp_path / "mock_ud_drop_first.py"
+    mock_ud.write_text(
+        f"""#!{sys.executable}
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+idx_path = Path(args[args.index("--ligand_index") + 1])
+out_dir = Path(args[args.index("--dir") + 1])
+out_dir.mkdir(parents=True, exist_ok=True)
+lig_paths = [Path(ln.strip()) for ln in idx_path.read_text().splitlines() if ln.strip()]
+for pos, lp in enumerate(lig_paths):
+    if pos == 0:
+        continue
+    raw = lp.read_text()
+    out_pdbqt = out_dir / f"{{lp.stem}}_out.pdbqt"
+    out_pdbqt.write_text(
+        "MODEL 1\\nREMARK VINA RESULT:   -8.100      0.000      0.000\\n" + raw + "\\nENDMDL\\n"
+    )
+print("Mock Uni-Dock batch done.")
+""",
+        encoding="utf-8",
+    )
+    mock_ud.chmod(mock_ud.stat().st_mode | stat.S_IEXEC)
+
+    for smi, name in [("CC(=O)O", "drop_lig_1"), ("CCN", "keep_lig_2"), ("CCC", "keep_lig_3")]:
+        sdf_file = tmp_path / f"{name}.sdf"
+        _write_3d_sdf(sdf_file, smi, name, epik_penalty=0.5)
+        import_ligands(proj_dir, store, input_path=sdf_file, library_name="lib_partial")
+
+    _, factory = init_project_db(proj_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    with session_scope(factory) as s:
+        for sub in s.scalars(select(Substance)).all():
+            sub.state = "ready"
+
+    pipeline_cfg = PipelineConfig(
+        cluster_name="test",
+        storage=StorageConfig(backend="nfs", nfs_root=tmp_path / "store"),
+        slurm=SlurmClusterConfig(partition="main"),
+        tools=ToolRuntimeConfig(unidock_bin=str(mock_ud)),
+    )
+    registry = EngineRegistry()
+    register_docking_adapters(registry, python_bin=sys.executable, unidock_bin=str(mock_ud))
+
+    res = run_dock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="partial_batch_run",
+        library="lib_partial",
+        local=True,
+        registry=registry,
+        scratch_root=tmp_path / "scratch_partial",
+    )
+    assert res.execution_mode == "local"
+    assert len(res.rows) == _ZERO_POSE_SURVIVORS

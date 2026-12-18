@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import logging
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
+from rdkit import Chem
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -20,11 +22,13 @@ from sbdd.config import (
     ConfigRepository,
     DockingConfig,
     PipelineConfig,
+    ProjectConfig,
     compute_param_hash,
+    resolve_effective_config,
 )
 from sbdd.db import (
-    bulk_fetch_cached_docking_artifacts,
-    bulk_link_docking_run_poses,
+    SQLITE_IN_BATCH_SIZE,
+    DockedPoseBulkRow,
     DockingPose,
     DockingRun,
     DockingRunPose,
@@ -33,6 +37,10 @@ from sbdd.db import (
     Substance,
     SubstanceState,
     Target,
+    bulk_fetch_cached_docking_artifacts,
+    bulk_link_docking_run_poses,
+    bulk_register_artifacts,
+    bulk_replace_docked_poses,
     init_project_db,
     query_library_substances,
     register_artifact,
@@ -61,11 +69,12 @@ from sbdd.orchestration.import_service import (
 from sbdd.orchestration.registry import EngineRegistry
 from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
 from sbdd.orchestration.worker import execute_registered_task
-from sbdd.storage import ArtifactStore
+from sbdd.storage import ArtifactRef, ArtifactStore
 
 DOCKING_MANIFEST_FILENAME: Final[str] = "docking_manifest.json"
 _DOCKING_ENGINE: Final[str] = "unidock"
 _FLOAT_ROUND_DIGITS: Final[int] = 4
+_LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
 
 class _DockingPairHashPayload(BaseModel):
@@ -743,6 +752,25 @@ def _upsert_pose_set_for_substance(
     _link_run_poses(session, run_id, pose_ids)
 
 
+def _fetch_substance_states_map(
+    session: Session, substance_ids: Sequence[int]
+) -> dict[int, dict[str, int]]:
+    unique_ids = sorted(set(substance_ids))
+    result: dict[int, dict[str, int]] = {}
+    for start in range(0, len(unique_ids), SQLITE_IN_BATCH_SIZE):
+        chunk = unique_ids[start : start + SQLITE_IN_BATCH_SIZE]
+        rows = session.execute(
+            select(
+                SubstanceState.id,
+                SubstanceState.substance_id,
+                SubstanceState.state_hash,
+            ).where(SubstanceState.substance_id.in_(chunk))
+        ).all()
+        for st_id, sub_id, st_hash in rows:
+            result.setdefault(int(sub_id), {})[str(st_hash)] = int(st_id)
+    return result
+
+
 def _ingest_batch_docking_task(
     session: Session,
     store: ArtifactStore,
@@ -757,21 +785,32 @@ def _ingest_batch_docking_task(
         batch_local = tmp_root / "batch_docked.sdf"
         store.get_file(batch_sdf_key, batch_local)
         all_mols = read_all_sdf_mols(batch_local, sanitize=False)
+        mols_by_ik: dict[str, list[Chem.Mol]] = {}
+        for mol in all_mols:
+            mols_by_ik.setdefault(extract_mol_title(mol), []).append(mol)
+
         ref_local: Path | None = None
         if any(m.compute_insitu_rmsd for m in entry.batch_members):
             ref_local = tmp_root / "ref_ligand.sdf"
             store.get_file(entry.ref_ligand_key, ref_local)
 
+        states_by_sub = _fetch_substance_states_map(
+            session, [m.substance_id for m in entry.batch_members]
+        )
+        sub_refs: list[ArtifactRef] = []
+        pose_rows: list[DockedPoseBulkRow] = []
         ingested = 0
+
         for member in entry.batch_members:
-            member_mols = [
-                m for m in all_mols if extract_mol_title(m) == member.substance_inchikey
-            ]
+            member_mols = mols_by_ik.get(member.substance_inchikey)
             if not member_mols:
-                raise OrchestrationError(
-                    f"Batched docking task {entry.task_id!r} produced zero poses for "
-                    f"substance {member.substance_name!r} ({member.substance_inchikey})."
+                _LOGGER.warning(
+                    "Batched docking task '%s' produced zero poses for substance '%s' (%s); skipping.",
+                    entry.task_id,
+                    member.substance_name,
+                    member.substance_inchikey,
                 )
+                continue
             for mol in member_mols:
                 mol.SetProp("_Name", member.substance_name)
             sub_local = tmp_root / f"{member.substance_inchikey}.sdf"
@@ -783,21 +822,47 @@ def _ingest_batch_docking_task(
                 f"{_DOCKING_ENGINE}_{short_h}/{ik[:2]}/{ik}/docked_poses.sdf"
             )
             sub_ref = store.put_file(cache_key, sub_local, overwrite=True)
-            register_artifact(session, sub_ref, kind="docked_poses_sdf", overwrite=force)
-            _upsert_pose_set_for_substance(
-                session,
-                receptor_frame_id=entry.receptor_frame_id,
+            sub_refs.append(sub_ref)
+
+            pose_set = build_docking_pose_set(
+                sub_local,
                 receptor_frame_name=entry.receptor_frame_name,
-                substance_id=member.substance_id,
                 substance_inchikey=ik,
                 param_hash=member.param_hash,
                 artifact_key=sub_ref.key,
-                local_sdf=sub_local,
-                ref_local=ref_local if member.compute_insitu_rmsd else None,
-                run_id=run_id,
-                force=force,
+                reference_ligand_sdf=ref_local if member.compute_insitu_rmsd else None,
             )
+            sub_states = states_by_sub.get(member.substance_id, {})
+            for rec in pose_set.poses:
+                st_id = _match_pose_state_id(sub_states, sub_local, rec.mode_index)
+                pose_rows.append(
+                    DockedPoseBulkRow(
+                        substance_id=member.substance_id,
+                        substance_state_id=st_id,
+                        param_hash=member.param_hash,
+                        mode_index=rec.mode_index,
+                        vina_affinity=round(rec.vina_affinity, _FLOAT_ROUND_DIGITS),
+                        insitu_rmsd=rec.insitu_rmsd,
+                        artifact_key=sub_ref.key,
+                    )
+                )
             ingested += 1
+
+        if ingested == 0:
+            raise OrchestrationError(
+                f"Batched docking task {entry.task_id!r} produced zero valid poses for all "
+                f"{len(entry.batch_members)} substance(s)."
+            )
+
+        bulk_register_artifacts(session, sub_refs, kind="docked_poses_sdf", overwrite=force)
+        bulk_replace_docked_poses(
+            session,
+            receptor_frame_id=entry.receptor_frame_id,
+            engine=_DOCKING_ENGINE,
+            rows=pose_rows,
+            docking_run_id=run_id,
+            force=force,
+        )
         return ingested
 
 
@@ -1047,10 +1112,30 @@ def reconcile_docking_manifest(
     )
 
 
+def _resolve_frame_docking_config(
+    session: Session,
+    project_cfg: ProjectConfig,
+    *,
+    frame_name: str,
+    box_dims_override: tuple[float, float, float] | None,
+) -> DockingConfig:
+    resolved_cfg, _ = resolve_effective_config(
+        project_cfg,
+        session=session,
+        frame_name=frame_name,
+    )
+    frame_dock_cfg = resolved_cfg.docking
+    if frame_dock_cfg is None:
+        raise ValueError(f"FATAL: Effective docking config missing for frame '{frame_name}'.")
+    if box_dims_override is not None:
+        return frame_dock_cfg.model_copy(update={"box_dims_angstrom": box_dims_override})
+    return frame_dock_cfg
+
+
 def _plan_screening_pairs(
     session: Session,
     store: ArtifactStore,
-    project_cfg_dock: DockingConfig,
+    project_cfg: ProjectConfig,
     *,
     target: str | None,
     frames: Sequence[str] | None,
@@ -1061,11 +1146,6 @@ def _plan_screening_pairs(
 ) -> list[_PlannedPair]:
     ready_frames = _select_ready_frames(session, target=target, frames=frames)
     ready_ligands = _select_ready_ligands(session, library=library, ligands=ligands)
-    eff_cfg = (
-        project_cfg_dock.model_copy(update={"box_dims_angstrom": box_dims_override})
-        if box_dims_override is not None
-        else project_cfg_dock
-    )
 
     planned: list[_PlannedPair] = []
     for frame in ready_frames:
@@ -1073,6 +1153,12 @@ def _plan_screening_pairs(
             raise ValueError(
                 f"FATAL: Prepared ReceptorFrame '{frame.name}' is missing pdb_artifact_key."
             )
+        eff_cfg = _resolve_frame_docking_config(
+            session,
+            project_cfg,
+            frame_name=frame.name,
+            box_dims_override=box_dims_override,
+        )
         rec_sha = _require_store_sha256(store, frame.artifact_key, f"receptor '{frame.name}'")
         ref_key, ref_sha = _resolve_frame_ref_ligand_key(frame, store, ref_ligand_override)
         cof_fps = _cofactor_fingerprints_for_frame(frame, store)
@@ -1112,18 +1198,13 @@ def _plan_screening_pairs(
 def _plan_redock_pairs(
     session: Session,
     store: ArtifactStore,
-    project_cfg_dock: DockingConfig,
+    project_cfg: ProjectConfig,
     *,
     target: str | None,
     frames: Sequence[str] | None,
     box_dims_override: tuple[float, float, float] | None,
 ) -> list[_PlannedPair]:
     ready_frames = _select_ready_frames(session, target=target, frames=frames)
-    eff_cfg = (
-        project_cfg_dock.model_copy(update={"box_dims_angstrom": box_dims_override})
-        if box_dims_override is not None
-        else project_cfg_dock
-    )
 
     planned: list[_PlannedPair] = []
     for frame in ready_frames:
@@ -1134,6 +1215,12 @@ def _plan_redock_pairs(
             raise ValueError(
                 f"FATAL: Prepared ReceptorFrame '{frame.name}' is missing pdb_artifact_key."
             )
+        eff_cfg = _resolve_frame_docking_config(
+            session,
+            project_cfg,
+            frame_name=frame.name,
+            box_dims_override=box_dims_override,
+        )
         native_sub = native_pose.substance_state.substance
         if native_sub.state != "ready":
             raise ValueError(
@@ -1193,7 +1280,7 @@ def _build_docking_task_specs(
 ) -> tuple[list[TaskSpec], list[ManifestDockingTask]]:
     specs: list[TaskSpec] = []
     entries: list[ManifestDockingTask] = []
-    if mode != "screening" or batch_size <= 1:
+    if mode != "screening":
         for pair in delta_pairs:
             spec, entry = _build_unidock_task_spec(pair, registry=registry, urgent=urgent)
             specs.append(spec)
@@ -1206,8 +1293,9 @@ def _build_docking_task_specs(
 
     batch_idx = 0
     for group_pairs in grouped.values():
-        for start in range(0, len(group_pairs), batch_size):
-            chunk = group_pairs[start : start + batch_size]
+        eff_batch_size = max(1, group_pairs[0].dock_cfg.batch_size or batch_size)
+        for start in range(0, len(group_pairs), eff_batch_size):
+            chunk = group_pairs[start : start + eff_batch_size]
             if len(chunk) == 1:
                 spec, entry = _build_unidock_task_spec(
                     chunk[0], registry=registry, urgent=urgent
@@ -1403,7 +1491,7 @@ def run_dock(
         planned = _plan_screening_pairs(
             session,
             store,
-            dock_cfg,
+            project_cfg,
             target=target,
             frames=frames,
             library=library,
@@ -1459,7 +1547,7 @@ def run_redock(
         planned = _plan_redock_pairs(
             session,
             store,
-            dock_cfg,
+            project_cfg,
             target=target,
             frames=frames,
             box_dims_override=parsed_box,
