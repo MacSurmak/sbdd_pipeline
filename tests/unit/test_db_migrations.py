@@ -111,12 +111,17 @@ def test_doctor_detects_clean_and_drifted_project_db(tmp_path: Path) -> None:
     db_path = tmp_path / "sbdd_state.db"
     engine, _ = init_project_db(db_path, create_if_missing=True)
     engine.dispose()
+    # Orphan sbdd_state.db without project.yaml (e.g. legacy file in $HOME) must be ignored.
+    assert _check_project_db_schema(tmp_path) is None
+
+    (tmp_path / "project.yaml").write_text("project_name: demo\n", encoding="utf-8")
     clean_chk = _check_project_db_schema(tmp_path)
     assert clean_chk is not None
     assert clean_chk.passed is True
 
     drift_dir = tmp_path / "drifted"
     drift_dir.mkdir()
+    (drift_dir / "project.yaml").write_text("project_name: drifted\n", encoding="utf-8")
     drift_engine = create_db_engine(f"sqlite:///{drift_dir / 'sbdd_state.db'}")
     try:
         with drift_engine.begin() as conn:
