@@ -62,6 +62,7 @@ from sbdd.orchestration.docking_service import (
     run_dock,
     run_redock,
 )
+from sbdd.orchestration.profile_service import run_profile
 
 
 def _register_docking_subcommands(
@@ -115,6 +116,31 @@ def _register_docking_subcommands(
         default="csv",
         choices=("csv", "tsv"),
         help="Export delimiter format",
+    )
+
+    p_profile = subparsers.add_parser(
+        "profile",
+        help="Compute 2D RDKit physchem/drug-likeness/SA/alert profiles and backfill LE",
+    )
+    p_profile.add_argument(
+        "--library", default=None, help="Profile only substances from comma-separated Library name(s)"
+    )
+    p_profile.add_argument(
+        "--run", default=None, help="Profile substances from a named DockingRun"
+    )
+    p_profile.add_argument(
+        "--top", type=int, default=None, help="Limit --run profiling to top-K unique substances"
+    )
+    p_profile.add_argument(
+        "--ligands", nargs="*", default=None, help="Profile specific named/InChIKey substances"
+    )
+    p_profile.add_argument(
+        "--physchem-only",
+        action="store_true",
+        help="Run deterministic RDKit physchem/QED/SA/alert profiling only",
+    )
+    p_profile.add_argument(
+        "--force", action="store_true", help="Recompute and overwrite cached profiles"
     )
 
 
@@ -660,6 +686,26 @@ def _handle_tables_command(args: argparse.Namespace, *, console: Console) -> int
     return 0
 
 
+def _handle_profile_command(args: argparse.Namespace, *, console: Console) -> int:
+    res = run_profile(
+        Path.cwd().resolve(),
+        library=args.library,
+        run_name=args.run,
+        top_k=args.top,
+        ligands=args.ligands,
+        physchem_only=bool(args.physchem_only),
+        force=bool(args.force),
+    )
+    console.print(
+        f"[green]Profiled {res.total_substances} substance(s)[/green]: "
+        f"physchem_new={res.physchem_computed}, "
+        f"physchem_cached={res.physchem_cached}, "
+        f"le_backfilled={res.le_backfilled} "
+        f"[dim](hash={res.param_hash[:12]})[/dim]"
+    )
+    return 0
+
+
 
 
 def _resolve_cli_config_scope(args: argparse.Namespace) -> tuple[ScopeType, str]:
@@ -805,6 +851,27 @@ def _handle_clean_command(args: argparse.Namespace, *, console: Console) -> int:
     return 0
 
 
+
+def _handle_tree_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    if args.substance:
+        lineage = get_substance_lineage(proj_dir, args.substance)
+        if lineage is None:
+            console.print(
+                f"[bold red]Substance '{args.substance}' not found in database.[/bold red]"
+            )
+            return 1
+        render_substance_lineage(lineage, console=console)
+        return 0
+    snap = get_project_tree_snapshot(proj_dir, library=args.library)
+    render_project_tree(
+        snap,
+        project_name=proj_dir.name,
+        console=console,
+        library_filter=args.library,
+    )
+    return 0
+
 def handle_project_command(
     args: argparse.Namespace, *, console: Console
 ) -> int:
@@ -829,25 +896,10 @@ def handle_project_command(
         return _handle_config_command(args, console=console)
     if args.subcommand == "tables":
         return _handle_tables_command(args, console=console)
+    if args.subcommand == "profile":
+        return _handle_profile_command(args, console=console)
     if args.subcommand == "tree":
-        proj_dir = Path.cwd().resolve()
-        if args.substance:
-            lineage = get_substance_lineage(proj_dir, args.substance)
-            if lineage is None:
-                console.print(
-                    f"[bold red]Substance '{args.substance}' not found in database.[/bold red]"
-                )
-                return 1
-            render_substance_lineage(lineage, console=console)
-            return 0
-        snap = get_project_tree_snapshot(proj_dir, library=args.library)
-        render_project_tree(
-            snap,
-            project_name=proj_dir.name,
-            console=console,
-            library_filter=args.library,
-        )
-        return 0
+        return _handle_tree_command(args, console=console)
     if args.subcommand == "rm":
         return _handle_rm_command(args, console=console)
     if args.subcommand == "clean":

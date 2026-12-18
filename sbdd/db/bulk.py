@@ -16,8 +16,17 @@ from sbdd.db.models import (
     DockingPose,
     DockingRunPose,
     Substance,
+    SubstanceAdmet,
+    SubstancePhyschem,
     SubstanceState,
     library_substances,
+)
+from sbdd.domain.chem.descriptors import (
+    ADMET_AI_ALL_COLUMNS,
+    PHYSCHEM_EXPORT_COLUMNS,
+    PhyschemProfile,
+    compute_heavy_atom_count,
+    compute_ligand_efficiency,
 )
 from sbdd.db.repositories import get_or_create_library
 from sbdd.domain.errors import DatabaseError
@@ -362,6 +371,7 @@ class DockedPoseBulkRow:
     vina_affinity: float
     insitu_rmsd: float | None
     artifact_key: str
+    ligand_efficiency: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,6 +483,7 @@ def bulk_replace_docked_poses(
                 "param_hash": row.param_hash,
                 "mode_index": row.mode_index,
                 "vina_affinity": row.vina_affinity,
+                "ligand_efficiency": row.ligand_efficiency,
                 "insitu_rmsd": row.insitu_rmsd,
                 "artifact_key": row.artifact_key,
                 "created_at": now_dt,
@@ -583,3 +594,205 @@ def bulk_mark_substances_ready(
 
     session.flush()
     return len(sub_updates)
+
+
+@dataclass(frozen=True, slots=True)
+class SubstancePhyschemBulkRow:
+    """Validated payload for bulk upserting one 3NF `SubstancePhyschem` row."""
+
+    substance_id: int
+    param_hash: str
+    profile: PhyschemProfile
+
+
+def bulk_upsert_substance_physchem(
+    session: Session,
+    rows: Sequence[SubstancePhyschemBulkRow],
+    *,
+    force: bool = False,
+) -> int:
+    """
+    Bulk-inserts (or replaces when `force=True`) `SubstancePhyschem` rows via
+    chunked SQLAlchemy Core queries. Returns the count of written rows.
+    """
+    if not rows:
+        return 0
+
+    dedup: dict[tuple[int, str], SubstancePhyschemBulkRow] = {}
+    for row in rows:
+        dedup[(row.substance_id, row.param_hash)] = row
+
+    unique_sub_ids = sorted({sub_id for sub_id, _ in dedup})
+    existing_ids: dict[tuple[int, str], int] = {}
+    for lo, hi in _chunk_ranges(len(unique_sub_ids)):
+        found = session.execute(
+            select(
+                SubstancePhyschem.id,
+                SubstancePhyschem.substance_id,
+                SubstancePhyschem.param_hash,
+            ).where(SubstancePhyschem.substance_id.in_(unique_sub_ids[lo:hi]))
+        ).all()
+        for row_id, sub_id, p_hash in found:
+            existing_ids[(int(sub_id), str(p_hash))] = int(row_id)
+
+    now_dt = datetime.now(UTC)
+    to_insert: list[dict[str, str | int | float | bool | datetime | None]] = []
+    to_update: list[tuple[int, dict[str, str | int | float | bool | datetime | None]]] = []
+
+    for key, row in dedup.items():
+        payload: dict[str, str | int | float | bool | datetime | None] = {
+            **row.profile.to_column_dict(),
+            "computed_at": now_dt,
+        }
+        prev_id = existing_ids.get(key)
+        if prev_id is None:
+            payload["substance_id"] = row.substance_id
+            payload["param_hash"] = row.param_hash
+            to_insert.append(payload)
+        elif force:
+            to_update.append((prev_id, payload))
+
+    for lo, hi in _chunk_ranges(len(to_insert)):
+        session.execute(insert(SubstancePhyschem), to_insert[lo:hi])
+
+    for row_id, payload in to_update:
+        session.execute(
+            update(SubstancePhyschem)
+            .where(SubstancePhyschem.id == row_id)
+            .values(**payload)
+        )
+
+    if to_insert or to_update:
+        session.flush()
+    return len(to_insert) + len(to_update)
+
+
+def bulk_backfill_ligand_efficiency(
+    session: Session,
+    *,
+    substance_ids: Sequence[int] | None = None,
+) -> int:
+    """
+    Backfills `DockingPose.ligand_efficiency` for poses where it is NULL using
+    stored `SubstancePhyschem.heavy_atoms` or RDKit heavy-atom counts from `Substance.smiles`.
+    Returns the number of updated pose rows.
+    """
+    pose_stmt = select(
+        DockingPose.id,
+        DockingPose.substance_id,
+        DockingPose.vina_affinity,
+    ).where(DockingPose.ligand_efficiency.is_(None))
+    if substance_ids is not None:
+        unique_filter = sorted(set(substance_ids))
+        if not unique_filter:
+            return 0
+        null_poses: list[tuple[int, int, float]] = []
+        for lo, hi in _chunk_ranges(len(unique_filter)):
+            chunk = unique_filter[lo:hi]
+            found = session.execute(
+                pose_stmt.where(DockingPose.substance_id.in_(chunk))
+            ).all()
+            null_poses.extend((int(pid), int(sid), float(aff)) for pid, sid, aff in found)
+    else:
+        found = session.execute(pose_stmt).all()
+        null_poses = [(int(pid), int(sid), float(aff)) for pid, sid, aff in found]
+
+    if not null_poses:
+        return 0
+
+    needed_sub_ids = sorted({sid for _, sid, _ in null_poses})
+    heavy_by_sub: dict[int, int] = {}
+    for lo, hi in _chunk_ranges(len(needed_sub_ids)):
+        chunk = needed_sub_ids[lo:hi]
+        phy_rows = session.execute(
+            select(
+                SubstancePhyschem.substance_id,
+                SubstancePhyschem.heavy_atoms,
+            )
+            .where(SubstancePhyschem.substance_id.in_(chunk))
+            .order_by(SubstancePhyschem.computed_at.desc())
+        ).all()
+        for sid, ha in phy_rows:
+            heavy_by_sub.setdefault(int(sid), int(ha))
+
+    missing_subs = [sid for sid in needed_sub_ids if sid not in heavy_by_sub]
+    for lo, hi in _chunk_ranges(len(missing_subs)):
+        chunk = missing_subs[lo:hi]
+        sub_rows = session.execute(
+            select(Substance.id, Substance.smiles).where(Substance.id.in_(chunk))
+        ).all()
+        for sid, smiles in sub_rows:
+            heavy_by_sub[int(sid)] = compute_heavy_atom_count(str(smiles))
+
+    updated = 0
+    for pid, sid, aff in null_poses:
+        ha = heavy_by_sub.get(sid)
+        if ha is None or ha <= 0:
+            continue
+        le_val = compute_ligand_efficiency(aff, ha)
+        session.execute(
+            update(DockingPose)
+            .where(DockingPose.id == pid)
+            .values(ligand_efficiency=le_val)
+        )
+        updated += 1
+    if updated:
+        session.flush()
+    return updated
+
+
+def bulk_fetch_latest_physchem(
+    session: Session,
+    substance_ids: Sequence[int],
+) -> dict[int, dict[str, float | int | bool | str | None]]:
+    """Fetches latest `SubstancePhyschem` column dicts keyed by `substance_id`."""
+    if not substance_ids:
+        return {}
+    unique_ids = sorted(set(substance_ids))
+    result: dict[int, dict[str, float | int | bool | str | None]] = {}
+    phy_cols = [getattr(SubstancePhyschem, name) for name in PHYSCHEM_EXPORT_COLUMNS]
+    for lo, hi in _chunk_ranges(len(unique_ids)):
+        chunk = unique_ids[lo:hi]
+        rows = session.execute(
+            select(SubstancePhyschem.substance_id, *phy_cols)
+            .where(SubstancePhyschem.substance_id.in_(chunk))
+            .order_by(SubstancePhyschem.computed_at.desc(), SubstancePhyschem.id.desc())
+        ).all()
+        for row in rows:
+            sid = int(row[0])
+            if sid in result:
+                continue
+            result[sid] = {
+                col_name: row[idx + 1]
+                for idx, col_name in enumerate(PHYSCHEM_EXPORT_COLUMNS)
+            }
+    return result
+
+
+def bulk_fetch_latest_admet(
+    session: Session,
+    substance_ids: Sequence[int],
+) -> dict[int, dict[str, float | None]]:
+    """Fetches latest `SubstanceAdmet` 104-column float dicts keyed by `substance_id`."""
+    if not substance_ids:
+        return {}
+    unique_ids = sorted(set(substance_ids))
+    result: dict[int, dict[str, float | None]] = {}
+    sql_names = [sql_col for _, sql_col in ADMET_AI_ALL_COLUMNS]
+    admet_cols = [getattr(SubstanceAdmet, name) for name in sql_names]
+    for lo, hi in _chunk_ranges(len(unique_ids)):
+        chunk = unique_ids[lo:hi]
+        rows = session.execute(
+            select(SubstanceAdmet.substance_id, *admet_cols)
+            .where(SubstanceAdmet.substance_id.in_(chunk))
+            .order_by(SubstanceAdmet.computed_at.desc(), SubstanceAdmet.id.desc())
+        ).all()
+        for row in rows:
+            sid = int(row[0])
+            if sid in result:
+                continue
+            result[sid] = {
+                sql_name: (float(row[idx + 1]) if row[idx + 1] is not None else None)
+                for idx, sql_name in enumerate(sql_names)
+            }
+    return result

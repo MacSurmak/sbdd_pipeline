@@ -7,7 +7,7 @@ import hashlib
 import logging
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +37,8 @@ from sbdd.db import (
     SubstanceState,
     Target,
     bulk_fetch_cached_docking_artifacts,
+    bulk_fetch_latest_admet,
+    bulk_fetch_latest_physchem,
     bulk_link_docking_run_poses,
     bulk_register_artifacts,
     bulk_replace_docked_poses,
@@ -47,6 +49,12 @@ from sbdd.db import (
     upsert_config_snapshot,
 )
 from sbdd.domain.chem.box import cgo_box_lines, compute_autobox_geometry, parse_box_dims
+from sbdd.domain.chem.descriptors import (
+    ADMET_AI_EXPORT_COLUMNS,
+    PHYSCHEM_EXPORT_COLUMNS,
+    compute_heavy_atom_count,
+    compute_ligand_efficiency,
+)
 from sbdd.domain.chem.identity import get_microstate_identity
 from sbdd.domain.chem.sdf import read_all_sdf_mols, write_v2000_sdf
 from sbdd.domain.errors import OrchestrationError
@@ -168,6 +176,9 @@ class DockingTableRow:
     best_mode_index: int
     n_modes: int
     artifact_key: str
+    ligand_efficiency: float | None = None
+    physchem: Mapping[str, float | int | bool | str | None] | None = None
+    admet: Mapping[str, float | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -725,6 +736,8 @@ def _upsert_pose_set_for_substance(
         reference_ligand_sdf=ref_local,
     )
 
+    sub_obj = session.get(Substance, substance_id)
+    heavy_atoms = compute_heavy_atom_count(sub_obj.smiles) if sub_obj is not None else 0
     state_ids_by_mode = _resolve_pose_state_ids(states_by_hash, local_sdf)
     pose_ids: list[int] = []
     for rec in pose_set.poses:
@@ -740,6 +753,9 @@ def _upsert_pose_set_for_substance(
             )
         )
         rounded_aff = round(rec.vina_affinity, _FLOAT_ROUND_DIGITS)
+        le_val = (
+            compute_ligand_efficiency(rounded_aff, heavy_atoms) if heavy_atoms > 0 else None
+        )
         if existing is None:
             existing = DockingPose(
                 receptor_frame_id=receptor_frame_id,
@@ -749,6 +765,7 @@ def _upsert_pose_set_for_substance(
                 param_hash=param_hash,
                 mode_index=rec.mode_index,
                 vina_affinity=rounded_aff,
+                ligand_efficiency=le_val,
                 insitu_rmsd=rec.insitu_rmsd,
                 artifact_key=artifact_key,
             )
@@ -756,6 +773,7 @@ def _upsert_pose_set_for_substance(
             session.flush()
         elif force:
             existing.vina_affinity = rounded_aff
+            existing.ligand_efficiency = le_val
             existing.insitu_rmsd = rec.insitu_rmsd
             existing.artifact_key = artifact_key
             session.flush()
@@ -800,6 +818,20 @@ def _fetch_substance_states_map(
     return result
 
 
+def _fetch_substance_heavy_atoms(
+    session: Session, substance_ids: Sequence[int]
+) -> dict[int, int]:
+    unique_ids = sorted(set(substance_ids))
+    result: dict[int, int] = {}
+    for start in range(0, len(unique_ids), SQLITE_IN_BATCH_SIZE):
+        chunk = unique_ids[start : start + SQLITE_IN_BATCH_SIZE]
+        for sid, smi in session.execute(
+            select(Substance.id, Substance.smiles).where(Substance.id.in_(chunk))
+        ).all():
+            result[int(sid)] = compute_heavy_atom_count(str(smi))
+    return result
+
+
 def _ingest_batch_docking_task(
     session: Session,
     store: ArtifactStore,
@@ -821,9 +853,9 @@ def _ingest_batch_docking_task(
             ref_local = tmp_root / "ref_ligand.sdf"
             store.get_file(entry.ref_ligand_key, ref_local)
 
-        states_by_sub = _fetch_substance_states_map(
-            session, [m.substance_id for m in entry.batch_members]
-        )
+        member_sub_ids = [m.substance_id for m in entry.batch_members]
+        states_by_sub = _fetch_substance_states_map(session, member_sub_ids)
+        heavy_by_sub = _fetch_substance_heavy_atoms(session, member_sub_ids)
         sub_refs: list[ArtifactRef] = []
         pose_rows: list[DockedPoseBulkRow] = []
         ingested = 0
@@ -857,15 +889,23 @@ def _ingest_batch_docking_task(
             )
             sub_states = states_by_sub.get(member.substance_id, {})
             state_ids_by_mode = _resolve_pose_state_ids(sub_states, sub_local)
+            member_heavy = heavy_by_sub.get(member.substance_id, 0)
             for rec in pose_set.poses:
                 st_id = state_ids_by_mode.get(rec.mode_index)
+                rounded_aff = round(rec.vina_affinity, _FLOAT_ROUND_DIGITS)
+                le_val = (
+                    compute_ligand_efficiency(rounded_aff, member_heavy)
+                    if member_heavy > 0
+                    else None
+                )
                 pose_rows.append(
                     DockedPoseBulkRow(
                         substance_id=member.substance_id,
                         substance_state_id=st_id,
                         param_hash=member.param_hash,
                         mode_index=rec.mode_index,
-                        vina_affinity=round(rec.vina_affinity, _FLOAT_ROUND_DIGITS),
+                        vina_affinity=rounded_aff,
+                        ligand_efficiency=le_val,
                         insitu_rmsd=rec.insitu_rmsd,
                         artifact_key=sub_ref.key,
                     )
@@ -999,14 +1039,148 @@ def query_docking_table_rows(
                     engine=eng,
                     param_hash=p_hash,
                     best_vina_affinity=best.vina_affinity,
+                    ligand_efficiency=best.ligand_efficiency,
                     insitu_rmsd=best.insitu_rmsd,
                     best_mode_index=best.mode_index,
                     n_modes=len(grp),
                     artifact_key=best.artifact_key,
                 )
             )
+    rows = _attach_profiles_to_rows(session, rows)
     rows.sort(key=lambda r: (r.best_vina_affinity, r.frame_name, r.substance_name))
     return rows
+
+
+def _attach_profiles_to_rows(
+    session: Session, rows: list[DockingTableRow]
+) -> list[DockingTableRow]:
+    if not rows:
+        return rows
+    iks = sorted({r.inchikey for r in rows})
+    ik_to_sub_id: dict[str, int] = {}
+    for start in range(0, len(iks), SQLITE_IN_BATCH_SIZE):
+        chunk = iks[start : start + SQLITE_IN_BATCH_SIZE]
+        for sid, ik in session.execute(
+            select(Substance.id, Substance.inchikey).where(Substance.inchikey.in_(chunk))
+        ).all():
+            ik_to_sub_id[str(ik)] = int(sid)
+    sub_ids = list(ik_to_sub_id.values())
+    physchem_map = bulk_fetch_latest_physchem(session, sub_ids)
+    admet_map = bulk_fetch_latest_admet(session, sub_ids)
+    if not physchem_map and not admet_map:
+        return rows
+    return [
+        DockingTableRow(
+            run_name=r.run_name,
+            mode=r.mode,
+            target_name=r.target_name,
+            frame_name=r.frame_name,
+            substance_name=r.substance_name,
+            inchikey=r.inchikey,
+            engine=r.engine,
+            param_hash=r.param_hash,
+            best_vina_affinity=r.best_vina_affinity,
+            ligand_efficiency=r.ligand_efficiency,
+            insitu_rmsd=r.insitu_rmsd,
+            best_mode_index=r.best_mode_index,
+            n_modes=r.n_modes,
+            artifact_key=r.artifact_key,
+            physchem=physchem_map.get(ik_to_sub_id[r.inchikey])
+            if r.inchikey in ik_to_sub_id
+            else None,
+            admet=admet_map.get(ik_to_sub_id[r.inchikey])
+            if r.inchikey in ik_to_sub_id
+            else None,
+        )
+        for r in rows
+    ]
+
+
+def _format_export_scalar(val: float | int | bool | str | None) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, float):
+        return f"{val:.4f}"
+    return str(val)
+
+
+def _write_docking_table_csv(
+    rows: Sequence[DockingTableRow],
+    dest: Path,
+    *,
+    fmt: Literal["csv", "tsv"],
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    delim = "\t" if fmt == "tsv" else ","
+    has_le = any(r.ligand_efficiency is not None for r in rows)
+    has_physchem = any(r.physchem is not None for r in rows)
+    has_admet = any(r.admet is not None for r in rows)
+    headers = [
+        "run_name",
+        "mode",
+        "target",
+        "frame",
+        "substance",
+        "inchikey",
+        "engine",
+        "param_hash",
+        "vina_affinity_kcal_mol",
+    ]
+    if has_le:
+        headers.append("ligand_efficiency")
+    headers.extend(
+        [
+            "insitu_rmsd_angstrom",
+            "best_mode_index",
+            "n_modes",
+            "artifact_key",
+        ]
+    )
+    if has_physchem:
+        headers.extend(PHYSCHEM_EXPORT_COLUMNS)
+    if has_admet:
+        headers.extend(csv_col for csv_col, _ in ADMET_AI_EXPORT_COLUMNS)
+
+    with dest.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter=delim)
+        writer.writerow(headers)
+        for r in rows:
+            row_vals: list[str | int] = [
+                r.run_name,
+                r.mode,
+                r.target_name,
+                r.frame_name,
+                r.substance_name,
+                r.inchikey,
+                r.engine,
+                r.param_hash[:12],
+                f"{r.best_vina_affinity:.4f}",
+            ]
+            if has_le:
+                row_vals.append(_format_export_scalar(r.ligand_efficiency))
+            row_vals.extend(
+                [
+                    "" if r.insitu_rmsd is None else f"{r.insitu_rmsd:.3f}",
+                    r.best_mode_index,
+                    r.n_modes,
+                    r.artifact_key,
+                ]
+            )
+            if has_physchem:
+                phy = r.physchem
+                row_vals.extend(
+                    "" if phy is None else _format_export_scalar(phy.get(col))
+                    for col in PHYSCHEM_EXPORT_COLUMNS
+                )
+            if has_admet:
+                adm = r.admet
+                row_vals.extend(
+                    "" if adm is None else _format_export_scalar(adm.get(sql_col))
+                    for _, sql_col in ADMET_AI_EXPORT_COLUMNS
+                )
+            writer.writerow(row_vals)
 
 
 def export_docking_tables(
@@ -1024,45 +1198,7 @@ def export_docking_tables(
         rows = query_docking_table_rows(session, run_name=run_name, mode=mode)
 
     if out_path is not None:
-        dest = out_path.expanduser().resolve()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        delim = "\t" if fmt == "tsv" else ","
-        headers = [
-            "run_name",
-            "mode",
-            "target",
-            "frame",
-            "substance",
-            "inchikey",
-            "engine",
-            "param_hash",
-            "vina_affinity_kcal_mol",
-            "insitu_rmsd_angstrom",
-            "best_mode_index",
-            "n_modes",
-            "artifact_key",
-        ]
-        with dest.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle, delimiter=delim)
-            writer.writerow(headers)
-            for r in rows:
-                writer.writerow(
-                    [
-                        r.run_name,
-                        r.mode,
-                        r.target_name,
-                        r.frame_name,
-                        r.substance_name,
-                        r.inchikey,
-                        r.engine,
-                        r.param_hash[:12],
-                        f"{r.best_vina_affinity:.4f}",
-                        "" if r.insitu_rmsd is None else f"{r.insitu_rmsd:.3f}",
-                        r.best_mode_index,
-                        r.n_modes,
-                        r.artifact_key,
-                    ]
-                )
+        _write_docking_table_csv(rows, out_path.expanduser().resolve(), fmt=fmt)
     return rows
 
 

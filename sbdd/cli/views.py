@@ -479,6 +479,60 @@ def render_redocking_table(
     out.print(table)
 
 
+
+def _format_physchem_cells(
+    phy: dict[str, float | int | bool | str | None] | None,
+) -> list[str]:
+    if phy is None:
+        return ["-", "-", "-"]
+    qed_v = phy.get("qed")
+    sa_v = phy.get("sa_score")
+    pains_ok = phy.get("pains_passed")
+    return [
+        f"{float(qed_v):.2f}" if isinstance(qed_v, (int, float)) else "-",
+        f"{float(sa_v):.2f}" if isinstance(sa_v, (int, float)) else "-",
+        "[green]OK[/green]" if pains_ok else "[red]ALERT[/red]",
+    ]
+
+
+def _build_screening_top_table(
+    shown: Sequence[DockingTableRow],
+    *,
+    title: str,
+    multi_run: bool,
+) -> Table:
+    has_le = any(r.ligand_efficiency is not None for r in shown)
+    has_phy = any(r.physchem is not None for r in shown)
+    top_tbl = Table(title=title, show_header=True)
+    top_tbl.add_column("Rank", justify="right", style="bold")
+    if multi_run:
+        top_tbl.add_column("Run", style="dim")
+    top_tbl.add_column("Best Frame", style="cyan")
+    top_tbl.add_column("Substance", style="bold green")
+    top_tbl.add_column("UniDock Vina (kcal/mol)", justify="right", style="bold magenta")
+    if has_le:
+        top_tbl.add_column("LE", justify="right", style="cyan")
+    if has_phy:
+        top_tbl.add_column("QED", justify="right")
+        top_tbl.add_column("SA", justify="right")
+        top_tbl.add_column("PAINS", justify="center")
+    top_tbl.add_column("Hash", style="dim")
+
+    for rank_idx, r in enumerate(shown, start=1):
+        row_cells: list[str] = [str(rank_idx)]
+        if multi_run:
+            row_cells.append(r.run_name)
+        row_cells.extend([r.frame_name, r.substance_name, f"{r.best_vina_affinity:.2f}"])
+        if has_le:
+            row_cells.append(
+                f"{r.ligand_efficiency:.3f}" if r.ligand_efficiency is not None else "-"
+            )
+        if has_phy:
+            row_cells.extend(_format_physchem_cells(dict(r.physchem) if r.physchem is not None else None))
+        row_cells.append(r.param_hash[:12])
+        top_tbl.add_row(*row_cells)
+    return top_tbl
+
 def render_screening_tables(
     rows: Sequence[DockingTableRow],
     *,
@@ -549,28 +603,7 @@ def render_screening_tables(
         else f"Top-{len(shown)} Unique Substances in Best Frame ({run_label})"
     )
 
-    top_tbl = Table(title=top_title, show_header=True)
-    top_tbl.add_column("Rank", justify="right", style="bold")
-    if multi_run:
-        top_tbl.add_column("Run", style="dim")
-    top_tbl.add_column("Best Frame", style="cyan")
-    top_tbl.add_column("Substance", style="bold green")
-    top_tbl.add_column("UniDock Vina (kcal/mol)", justify="right", style="bold magenta")
-    top_tbl.add_column("Hash", style="dim")
-
-    for rank_idx, r in enumerate(shown, start=1):
-        row_cells: list[str] = [str(rank_idx)]
-        if multi_run:
-            row_cells.append(r.run_name)
-        row_cells.extend(
-            [
-                r.frame_name,
-                r.substance_name,
-                f"{r.best_vina_affinity:.2f}",
-                r.param_hash[:12],
-            ]
-        )
-        top_tbl.add_row(*row_cells)
+    top_tbl = _build_screening_top_table(shown, title=top_title, multi_run=multi_run)
 
     out.print(overview)
     out.print(top_tbl)
