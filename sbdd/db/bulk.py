@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
@@ -659,6 +659,94 @@ def bulk_upsert_substance_physchem(
         session.execute(
             update(SubstancePhyschem)
             .where(SubstancePhyschem.id == row_id)
+            .values(**payload)
+        )
+
+    if to_insert or to_update:
+        session.flush()
+    return len(to_insert) + len(to_update)
+
+
+@dataclass(frozen=True, slots=True)
+class SubstanceAdmetBulkRow:
+    """Validated payload for bulk upserting one 104-column 3NF `SubstanceAdmet` row."""
+
+    substance_id: int
+    engine: str
+    model_version: str
+    param_hash: str
+    artifact_key: str | None
+    values: Mapping[str, float]
+
+
+def bulk_upsert_substance_admet(
+    session: Session,
+    rows: Sequence[SubstanceAdmetBulkRow],
+    *,
+    force: bool = False,
+) -> int:
+    """
+    Bulk-inserts (or replaces when `force=True`) 104-column `SubstanceAdmet` rows
+    via chunked SQLAlchemy Core statements. Returns the count of written rows.
+    """
+    if not rows:
+        return 0
+
+    sql_names = tuple(sql_col for _, sql_col in ADMET_AI_ALL_COLUMNS)
+    dedup: dict[tuple[int, str, str, str], SubstanceAdmetBulkRow] = {}
+    for row in rows:
+        key = (row.substance_id, row.engine, row.model_version, row.param_hash)
+        dedup[key] = row
+
+    unique_sub_ids = sorted({k[0] for k in dedup})
+    existing_ids: dict[tuple[int, str, str, str], int] = {}
+    for lo, hi in _chunk_ranges(len(unique_sub_ids)):
+        found = session.execute(
+            select(
+                SubstanceAdmet.id,
+                SubstanceAdmet.substance_id,
+                SubstanceAdmet.engine,
+                SubstanceAdmet.model_version,
+                SubstanceAdmet.param_hash,
+            ).where(SubstanceAdmet.substance_id.in_(unique_sub_ids[lo:hi]))
+        ).all()
+        for row_id, sub_id, eng, ver, p_hash in found:
+            existing_ids[(int(sub_id), str(eng), str(ver), str(p_hash))] = int(row_id)
+
+    now_dt = datetime.now(UTC)
+    to_insert: list[dict[str, str | int | float | datetime | None]] = []
+    to_update: list[tuple[int, dict[str, str | int | float | datetime | None]]] = []
+
+    for key, row in dedup.items():
+        payload: dict[str, str | int | float | datetime | None] = {
+            "artifact_key": row.artifact_key,
+            "computed_at": now_dt,
+        }
+        for sql_col in sql_names:
+            if sql_col not in row.values:
+                raise ValueError(
+                    f"SubstanceAdmetBulkRow for substance_id={row.substance_id} "
+                    f"missing required endpoint column {sql_col!r}."
+                )
+            payload[sql_col] = float(row.values[sql_col])
+
+        prev_id = existing_ids.get(key)
+        if prev_id is None:
+            payload["substance_id"] = row.substance_id
+            payload["engine"] = row.engine
+            payload["model_version"] = row.model_version
+            payload["param_hash"] = row.param_hash
+            to_insert.append(payload)
+        elif force:
+            to_update.append((prev_id, payload))
+
+    for lo, hi in _chunk_ranges(len(to_insert)):
+        session.execute(insert(SubstanceAdmet), to_insert[lo:hi])
+
+    for row_id, payload in to_update:
+        session.execute(
+            update(SubstanceAdmet)
+            .where(SubstanceAdmet.id == row_id)
             .values(**payload)
         )
 

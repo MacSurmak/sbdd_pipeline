@@ -62,7 +62,12 @@ from sbdd.orchestration.docking_service import (
     run_dock,
     run_redock,
 )
-from sbdd.orchestration.profile_service import run_profile
+from sbdd.orchestration.profile_service import (
+    DEFAULT_ADMET_BATCH_SIZE,
+    PROFILE_MANIFEST_FILENAME,
+    reconcile_profile_manifest,
+    run_profile,
+)
 
 
 PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
@@ -139,7 +144,7 @@ def _register_docking_subcommands(
 
     p_profile = subparsers.add_parser(
         "profile",
-        help="Compute 2D RDKit physchem/drug-likeness/SA/alert profiles and backfill LE",
+        help="Compute 2D RDKit physchem/SA/alerts, backfill LE, and run CPU ADMET-AI 2.0.1",
     )
     p_profile.add_argument(
         "--library", default=None, help="Profile only substances from comma-separated Library name(s)"
@@ -156,10 +161,31 @@ def _register_docking_subcommands(
     p_profile.add_argument(
         "--physchem-only",
         action="store_true",
-        help="Run deterministic RDKit physchem/QED/SA/alert profiling only",
+        help="Run deterministic RDKit physchem/QED/SA/alert profiling only (skip ADMET-AI)",
+    )
+    p_profile.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_ADMET_BATCH_SIZE,
+        help="Molecules per CPU ADMET-AI Slurm batch (default: 500)",
     )
     p_profile.add_argument(
         "--force", action="store_true", help="Recompute and overwrite cached profiles"
+    )
+    p_profile.add_argument(
+        "--local", action="store_true", help="Execute ADMET-AI locally via NodeRunner"
+    )
+    p_profile.add_argument(
+        "--urgent", action="store_true", help="Submit ADMET-AI Slurm jobs to urgent partition"
+    )
+    p_profile.add_argument(
+        "--nodelist", default=None, help="Pin ADMET-AI Slurm jobs to specific node(s)"
+    )
+    p_profile.add_argument(
+        "--exclude", default=None, help="Exclude specific Slurm node(s) from ADMET-AI jobs"
+    )
+    p_profile.add_argument(
+        "--config", type=Path, default=None, help="Explicit pipeline.yaml path"
     )
 
 
@@ -278,7 +304,7 @@ def register_project_subcommands(
     p_rec.add_argument(
         "--stage",
         default="auto",
-        choices=("auto", "prep", "docking"),
+        choices=("auto", "prep", "docking", "profile"),
         help="Stage manifest to reconcile (default: auto-detect)",
     )
     p_rec.add_argument("--manifest", type=Path, default=None, help="Explicit manifest JSON path")
@@ -649,22 +675,39 @@ def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> 
 
     stage = args.stage
     if stage == "auto":
-        has_dock = (proj_dir / DOCKING_MANIFEST_FILENAME).is_file()
-        has_prep = (proj_dir / PREP_MANIFEST_FILENAME).is_file()
+        candidates: list[tuple[float, str]] = []
         if args.manifest is not None:
-            stage = "docking" if "dock" in args.manifest.name.lower() else "prep"
-        elif has_dock and not has_prep:
-            stage = "docking"
-        elif has_prep and not has_dock:
-            stage = "prep"
-        elif has_dock and has_prep:
-            dock_mtime = (proj_dir / DOCKING_MANIFEST_FILENAME).stat().st_mtime
-            prep_mtime = (proj_dir / PREP_MANIFEST_FILENAME).stat().st_mtime
-            stage = "docking" if dock_mtime >= prep_mtime else "prep"
+            m_low = args.manifest.name.lower()
+            if "profile" in m_low or "admet" in m_low:
+                stage = "profile"
+            elif "dock" in m_low:
+                stage = "docking"
+            else:
+                stage = "prep"
         else:
-            raise FileNotFoundError(
-                f"FATAL: Neither {PREP_MANIFEST_FILENAME} nor {DOCKING_MANIFEST_FILENAME} found in {proj_dir}."
-            )
+            for fname, st_name in (
+                (PREP_MANIFEST_FILENAME, "prep"),
+                (DOCKING_MANIFEST_FILENAME, "docking"),
+                (PROFILE_MANIFEST_FILENAME, "profile"),
+            ):
+                p_file = proj_dir / fname
+                if p_file.is_file():
+                    candidates.append((p_file.stat().st_mtime, st_name))
+            if not candidates:
+                raise FileNotFoundError(
+                    f"FATAL: No manifest ({PREP_MANIFEST_FILENAME}, {DOCKING_MANIFEST_FILENAME}, "
+                    f"or {PROFILE_MANIFEST_FILENAME}) found in {proj_dir}."
+                )
+            stage = max(candidates, key=lambda item: item[0])[1]
+
+    if stage == "profile":
+        p_rec = reconcile_profile_manifest(proj_dir, store, manifest_path=args.manifest)
+        console.print(
+            f"[green]Reconciled ADMET-AI profile[/green]: "
+            f"ingested={p_rec.admet_ingested}, "
+            f"pending={len(p_rec.pending_tasks)}, failed={len(p_rec.failed_tasks)}"
+        )
+        return 1 if p_rec.failed_tasks else 0
 
     if stage == "docking":
         d_rec = reconcile_docking_manifest(proj_dir, store, manifest_path=args.manifest)
@@ -706,14 +749,35 @@ def _handle_tables_command(args: argparse.Namespace, *, console: Console) -> int
 
 
 def _handle_profile_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    physchem_only = bool(args.physchem_only)
+    pipeline_cfg = None
+    store = None
+    slurm_engine = None
+    if not physchem_only:
+        pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+        store = open_store_from_pipeline(pipeline_cfg)
+        slurm_engine = SlurmEngine(
+            cluster_config=pipeline_cfg.slurm,
+            nodelist=args.nodelist,
+            exclude=args.exclude,
+        )
+
     res = run_profile(
-        Path.cwd().resolve(),
+        proj_dir,
         library=args.library,
         run_name=args.run,
         top_k=args.top,
         ligands=args.ligands,
-        physchem_only=bool(args.physchem_only),
+        physchem_only=physchem_only,
         force=bool(args.force),
+        batch_size=int(args.batch_size),
+        local=bool(args.local),
+        urgent=bool(args.urgent),
+        pipeline_cfg=pipeline_cfg,
+        store=store,
+        pipeline_config_path=args.config,
+        slurm_engine=slurm_engine,
     )
     console.print(
         f"[green]Profiled {res.total_substances} substance(s)[/green]: "
@@ -722,6 +786,50 @@ def _handle_profile_command(args: argparse.Namespace, *, console: Console) -> in
         f"le_backfilled={res.le_backfilled} "
         f"[dim](hash={res.param_hash[:12]})[/dim]"
     )
+    if res.admet_execution_mode == "skipped":
+        return 0
+    if res.admet_execution_mode == "cache_hit":
+        console.print(
+            f"[bold green]100% SQLite ADMET-AI cache hit[/bold green] "
+            f"({res.admet_cached} substance(s))."
+        )
+        return 0
+    if res.admet_execution_mode == "local":
+        console.print(
+            f"[green]Completed local ADMET-AI profiling[/green]: "
+            f"new={res.admet_computed}, cached={res.admet_cached}."
+        )
+        return 0
+
+    assert slurm_engine is not None and store is not None
+    job_ids = [s.slurm_job_id for s in res.submitted_jobs]
+    console.print(
+        f"[cyan]Submitted {len(job_ids)} ADMET-AI CPU Slurm job(s)[/cyan] "
+        f"(cached={res.admet_cached}, jobs={format_job_id_ranges(job_ids)}, "
+        f"logs={res.slurm_log_dir})."
+    )
+    _wait_for_slurm_jobs_live(
+        slurm_engine,
+        job_ids,
+        cwd=proj_dir,
+        label="admet:profile",
+        console=console,
+    )
+    p_rec = reconcile_profile_manifest(proj_dir, store, manifest_path=res.manifest_path)
+    console.print(
+        f"[green]Reconciled ADMET-AI profile[/green]: "
+        f"new={p_rec.admet_ingested}, cached={res.admet_cached}, "
+        f"pending={len(p_rec.pending_tasks)}, failed={len(p_rec.failed_tasks)}"
+    )
+    bad_ids = set(p_rec.failed_tasks) | set(p_rec.pending_tasks)
+    if bad_ids:
+        _print_slurm_failure_logs(
+            res.submitted_jobs,
+            failed_or_pending_ids=bad_ids,
+            log_dir=res.slurm_log_dir,
+            console=console,
+        )
+        return 1
     return 0
 
 

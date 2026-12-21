@@ -18,7 +18,7 @@ _SLURM_JOB_NAME_MAX_LEN: Final[int] = 32
 _TRAILING_HASH_RE: Final[re.Pattern[str]] = re.compile(r"_[0-9a-f]{10,16}$")
 _BATCH_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"_batch(\d+)")
 _REDUNDANT_TASK_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:sbdd_)?(?:docking_|prep_|dock_|ligprep_|prepwizard_|epik_|prime_)+"
+    r"^(?:sbdd_)?(?:docking_|prep_|profiling_|dock_|ligprep_|prepwizard_|epik_|prime_|admet_)+"
 )
 _ENGINE_SHORT_TAGS: Final[tuple[tuple[str, str], ...]] = (
     ("unidock", "ud"),
@@ -28,6 +28,7 @@ _ENGINE_SHORT_TAGS: Final[tuple[tuple[str, str], ...]] = (
     ("prime_mmgbsa", "pm"),
     ("ppm_immers", "ppm"),
     ("transfer_heterogens", "th"),
+    ("admet_ai", "admet"),
 )
 
 

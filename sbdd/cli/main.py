@@ -18,6 +18,7 @@ from sbdd.cli.project_cmds import (
     register_project_subcommands,
 )
 from sbdd.config import ConfigRepository
+from sbdd.engines.admet import register_admet_adapters
 from sbdd.engines.docking import register_docking_adapters
 from sbdd.engines.prep.adapters import register_prep_adapters
 from sbdd.orchestration import EngineRegistry, run_worker_spec_file, run_worker_spec_key
@@ -103,6 +104,7 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
             immers_bin=pipeline_cfg.tools.immers_bin,
         )
         register_docking_adapters(registry, unidock_bin=pipeline_cfg.tools.unidock_bin)
+        register_admet_adapters(registry)
         if args.spec_ref.startswith("store://"):
             result = run_worker_spec_key(
                 spec_key=args.spec_ref.removeprefix("store://"),

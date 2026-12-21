@@ -118,9 +118,23 @@ ADMET_AI_ALL_COLUMNS: Final[tuple[tuple[str, str], ...]] = ADMET_AI_BASE_ENDPOIN
     for csv_col, sql_col in ADMET_AI_BASE_ENDPOINTS
 )
 
+ADMET_AI_ENGINE_NAME: Final[str] = "admet_ai"
+ADMET_AI_MODEL_VERSION: Final[str] = "2.0.1"
+
 ADMET_AI_EXPORT_COLUMNS: Final[tuple[tuple[str, str], ...]] = tuple(
     (f"admet_{csv_col}", sql_col) for csv_col, sql_col in ADMET_AI_ALL_COLUMNS
 )
+
+
+def compute_admet_ai_param_hash(*, model_version: str = ADMET_AI_MODEL_VERSION) -> str:
+    """Computes deterministic SHA-256 cache key for ADMET-AI 104-endpoint inference."""
+    payload = {
+        "engine": ADMET_AI_ENGINE_NAME,
+        "model_version": model_version,
+        "columns": [sql_col for _, sql_col in ADMET_AI_ALL_COLUMNS],
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)

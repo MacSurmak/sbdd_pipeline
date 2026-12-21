@@ -44,6 +44,7 @@ CPU_ONLY_TOOLS: Final[frozenset[str]] = frozenset(
         "mmpbsa",
         "packmol",
         "declash",
+        "admet_ai",
     }
 )
 
@@ -79,6 +80,7 @@ _TOOL_SHORT_TAGS: Final[tuple[tuple[str, str], ...]] = (
     ("epik_states", "EP"),
     ("prime_mmgbsa", "PM"),
     ("ppm_immers", "PPM"),
+    ("admet_ai", "ADMET"),
 )
 
 

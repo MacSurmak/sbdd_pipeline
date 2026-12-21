@@ -11,6 +11,7 @@ from sbdd.storage.protocol import validate_artifact_key
 StageName: TypeAlias = Literal[
     "prep",
     "docking",
+    "profiling",
     "param",
     "md_setup",
     "md_run",

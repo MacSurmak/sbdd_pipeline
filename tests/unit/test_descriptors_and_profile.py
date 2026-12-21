@@ -301,5 +301,5 @@ def test_cli_dispatch_profile_and_subcommand_ssot(
 
     _seed_docked_project(tmp_path)
     monkeypatch.chdir(tmp_path)
-    rc = dispatch(["profile", "--library", "comb"])
+    rc = dispatch(["profile", "--library", "comb", "--physchem-only"])
     assert rc == 0

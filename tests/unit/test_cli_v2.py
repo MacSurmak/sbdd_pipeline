@@ -167,14 +167,27 @@ def test_doctor_passes_on_healthy_config_and_fails_on_missing_or_readonly_resour
         encoding="utf-8",
     )
 
+    fake_spec = type("_FakeSpec", (), {"origin": "/opt/miniforge3/envs/sbdd_cluster_env/lib/admet_ai/__init__.py"})()
     with (
         patch("sbdd.cli.doctor.shutil.which", return_value="/usr/bin/slurm_mock"),
         patch("sbdd.cli.doctor.sys.version_info", (3, 14, 0, "final", 0)),
+        patch("sbdd.cli.doctor.importlib.util.find_spec", return_value=fake_spec),
     ):
         checks = collect_doctor_checks(config_path=cfg_path)
         assert all(item.passed for item in checks), checks
+        by_name = {item.name: item for item in checks}
+        assert by_name["pkg:admet_ai"].passed is True
         code = run_doctor(config_path=cfg_path, console=Console(record=True))
         assert code == 0
+
+    with (
+        patch("sbdd.cli.doctor.shutil.which", return_value="/usr/bin/slurm_mock"),
+        patch("sbdd.cli.doctor.sys.version_info", (3, 14, 0, "final", 0)),
+        patch("sbdd.cli.doctor.importlib.util.find_spec", return_value=None),
+    ):
+        missing_pkg = {item.name: item for item in collect_doctor_checks(config_path=cfg_path)}
+        assert missing_pkg["pkg:admet_ai"].passed is False
+        assert "NOT IMPORTABLE" in missing_pkg["pkg:admet_ai"].detail
 
     # Read-only artifact store and non-executable binary MUST fail doctor
     store_dir.chmod(0o555)

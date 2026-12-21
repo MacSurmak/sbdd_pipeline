@@ -4,6 +4,7 @@ from sbdd.db.bulk import (
     SQLITE_IN_BATCH_SIZE,
     BulkLibraryUpsertStats,
     DockedPoseBulkRow,
+    SubstanceAdmetBulkRow,
     SubstanceBulkRow,
     SubstancePhyschemBulkRow,
     SubstanceStateReadyRow,
@@ -16,6 +17,7 @@ from sbdd.db.bulk import (
     bulk_register_artifacts,
     bulk_replace_docked_poses,
     bulk_upsert_library_substances,
+    bulk_upsert_substance_admet,
     bulk_upsert_substance_physchem,
 )
 from sbdd.db.models import (
@@ -108,6 +110,7 @@ __all__ = [
     "SQLITE_IN_BATCH_SIZE",
     "BulkLibraryUpsertStats",
     "DockedPoseBulkRow",
+    "SubstanceAdmetBulkRow",
     "SubstanceBulkRow",
     "SubstancePhyschemBulkRow",
     "SubstanceStateReadyRow",
@@ -166,6 +169,7 @@ __all__ = [
     "bulk_register_artifacts",
     "bulk_replace_docked_poses",
     "bulk_upsert_library_substances",
+    "bulk_upsert_substance_admet",
     "bulk_upsert_substance_physchem",
     "create_db_engine",
     "create_docking_run",

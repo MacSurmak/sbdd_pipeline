@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -89,6 +90,18 @@ def _check_binary_or_path(
     )
 
 
+def _check_python_package(name: str, module_name: str) -> DoctorCheck:
+    spec = importlib.util.find_spec(module_name)
+    if spec is None:
+        return DoctorCheck(
+            name=name,
+            passed=False,
+            detail=f"NOT IMPORTABLE: {module_name} (expected in sbdd_cluster_env)",
+        )
+    origin = spec.origin if spec.origin is not None else module_name
+    return DoctorCheck(name=name, passed=True, detail=origin)
+
+
 def _check_project_db_schema(project_dir: Path) -> DoctorCheck | None:
     project_yaml = (project_dir / _PROJECT_YAML_FILENAME).resolve()
     db_path = (project_dir / _PROJECT_DB_FILENAME).resolve()
@@ -166,6 +179,7 @@ def collect_doctor_checks(
             )
         )
 
+    checks.append(_check_python_package(name="pkg:admet_ai", module_name="admet_ai"))
     db_check = _check_project_db_schema(
         project_dir if project_dir is not None else Path.cwd()
     )
