@@ -73,6 +73,11 @@ from sbdd.orchestration.md_setup_service import (
     reconcile_md_setup_manifest,
     run_md_setup,
 )
+from sbdd.orchestration.dynamics_service import (
+    DYNAMICS_MANIFEST_FILENAME,
+    reconcile_dynamics_manifest,
+    run_dynamics,
+)
 from sbdd.orchestration.param_service import (
     PARAM_MANIFEST_FILENAME,
     reconcile_param_manifest,
@@ -94,6 +99,7 @@ PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
         "profile",
         "param",
         "md-setup",
+        "dynamics",
         "reconcile",
         "rm",
         "clean",
@@ -312,6 +318,60 @@ def _register_md_setup_subcommand(
     p_md_setup.add_argument("--config", type=Path, default=None, help="Path to pipeline.yaml")
 
 
+def _register_dynamics_subcommand(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    p_dyn = subparsers.add_parser(
+        "dynamics",
+        help="Run GPU GROMACS equilibration and chained production MD chunks (afterok)",
+    )
+    p_dyn.add_argument(
+        "--systems",
+        nargs="*",
+        default=None,
+        help="Simulate only named ready MdSystem(s)",
+    )
+    p_dyn.add_argument(
+        "--target",
+        default=None,
+        help="Simulate only ready MdSystem(s) belonging to this Target",
+    )
+    p_dyn.add_argument(
+        "--maxwarn",
+        default=None,
+        help="Explicit grompp maxwarn override per system (e.g. 'sysA=1,sysB=2')",
+    )
+    p_dyn.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-run equilibration and all production chunks even if already completed",
+    )
+    p_dyn.add_argument(
+        "--local",
+        action="store_true",
+        help="Execute MD chains locally via NodeRunner instead of Slurm",
+    )
+    p_dyn.add_argument(
+        "--urgent",
+        action="store_true",
+        help="Submit GPU Slurm jobs to urgent partition",
+    )
+    p_dyn.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="Inspect pending replicates and chunks without launching GPU jobs",
+    )
+    p_dyn.add_argument(
+        "--wait",
+        action="store_true",
+        help="Wait for chained Slurm jobs and reconcile automatically",
+    )
+    p_dyn.add_argument("--nodelist", default=None, help="Slurm --nodelist constraint")
+    p_dyn.add_argument("--exclude", default=None, help="Slurm --exclude constraint")
+    p_dyn.add_argument("--config", type=Path, default=None, help="Path to pipeline.yaml")
+
+
 def _register_config_subcommands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
@@ -421,6 +481,7 @@ def register_project_subcommands(
 
     _register_docking_subcommands(subparsers)
     _register_md_setup_subcommand(subparsers)
+    _register_dynamics_subcommand(subparsers)
 
     p_rec = subparsers.add_parser(
         "reconcile", help="Commit completed Slurm prep or docking receipts into 3NF SQLite"
@@ -428,7 +489,7 @@ def register_project_subcommands(
     p_rec.add_argument(
         "--stage",
         default="auto",
-        choices=("auto", "prep", "docking", "profile", "param", "md_setup"),
+        choices=("auto", "prep", "docking", "profile", "param", "md_setup", "dynamics"),
         help="Stage manifest to reconcile (default: auto-detect)",
     )
     p_rec.add_argument("--manifest", type=Path, default=None, help="Explicit manifest JSON path")
@@ -799,6 +860,7 @@ def _resolve_reconcile_stage(args: argparse.Namespace, proj_dir: Path) -> str:
     if args.manifest is not None:
         m_low = args.manifest.name.lower()
         for token, st_name in (
+            ("dynamics", "dynamics"),
             ("md_setup", "md_setup"),
             ("param", "param"),
             ("profile", "profile"),
@@ -815,6 +877,7 @@ def _resolve_reconcile_stage(args: argparse.Namespace, proj_dir: Path) -> str:
         (PROFILE_MANIFEST_FILENAME, "profile"),
         (PARAM_MANIFEST_FILENAME, "param"),
         (MD_SETUP_MANIFEST_FILENAME, "md_setup"),
+        (DYNAMICS_MANIFEST_FILENAME, "dynamics"),
     ):
         p_file = proj_dir / fname
         if p_file.is_file():
@@ -834,6 +897,16 @@ def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> 
     proj_dir = Path.cwd().resolve()
 
     stage = _resolve_reconcile_stage(args, proj_dir)
+
+    if stage == "dynamics":
+        dyn_rec = reconcile_dynamics_manifest(proj_dir, store, manifest_path=args.manifest)
+        console.print(
+            f"[green]Reconciled MD dynamics[/green]: "
+            f"equilibrated={dyn_rec.equilibrated_replicates}, "
+            f"completed_chunks={dyn_rec.completed_chunks}, "
+            f"pending={len(dyn_rec.pending_tasks)}, failed={len(dyn_rec.failed_tasks)}"
+        )
+        return 1 if dyn_rec.failed_tasks else 0
 
     if stage == "md_setup":
         md_rec = reconcile_md_setup_manifest(proj_dir, store, manifest_path=args.manifest)
@@ -1322,6 +1395,82 @@ def _handle_md_setup_command(args: argparse.Namespace, *, console: Console) -> i
     return 0
 
 
+def _handle_dynamics_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    slurm_engine = SlurmEngine(
+        cluster_config=pipeline_cfg.slurm,
+        nodelist=args.nodelist,
+        exclude=args.exclude,
+    )
+    res = run_dynamics(
+        proj_dir,
+        store,
+        pipeline_cfg,
+        systems=args.systems,
+        target=args.target,
+        maxwarn=args.maxwarn,
+        force=bool(args.force),
+        local=bool(args.local),
+        urgent=bool(args.urgent),
+        dry_run=bool(args.dry_run),
+        pipeline_config_path=args.config,
+        slurm_engine=slurm_engine,
+    )
+    if res.execution_mode == "cache_hit":
+        console.print(
+            "[green]All ready MdSystems already have completed trajectories. Nothing to do![/green]"
+        )
+        return 0
+    if res.execution_mode == "dry_run":
+        console.print(
+            f"[cyan]Dry-run dynamics[/cyan]: systems={res.total_systems}, "
+            f"replicates={res.total_replicates_dispatched}, "
+            f"equil_tasks={res.total_equil_tasks}, chunk_tasks={res.total_chunk_tasks}."
+        )
+        return 0
+    if res.execution_mode == "local":
+        console.print(
+            f"[green]MD dynamics completed locally[/green]: "
+            f"replicates={res.total_replicates_dispatched}, completed_chunks={res.completed_chunks}."
+        )
+        return 0
+
+    job_ids = [sub.slurm_job_id for sub in res.submitted_jobs]
+    console.print(
+        f"[cyan]Submitted {len(job_ids)} chained GPU dynamics Slurm job(s)[/cyan] "
+        f"(replicates={res.total_replicates_dispatched}, equil={res.total_equil_tasks}, "
+        f"chunks={res.total_chunk_tasks}, jobs={format_job_id_ranges(job_ids)}, "
+        f"logs={res.slurm_log_dir})."
+    )
+    if args.wait and job_ids:
+        _wait_for_slurm_jobs_live(
+            slurm_engine,
+            job_ids,
+            cwd=proj_dir,
+            label="dynamics",
+            console=console,
+        )
+        rec = reconcile_dynamics_manifest(proj_dir, store, manifest_path=res.manifest_path)
+        console.print(
+            f"[green]Reconciled MD dynamics[/green]: "
+            f"equilibrated={rec.equilibrated_replicates}, "
+            f"completed_chunks={rec.completed_chunks}, "
+            f"pending={len(rec.pending_tasks)}, failed={len(rec.failed_tasks)}"
+        )
+        bad_ids = set(rec.failed_tasks) | set(rec.pending_tasks)
+        if bad_ids:
+            _print_slurm_failure_logs(
+                res.submitted_jobs,
+                failed_or_pending_ids=bad_ids,
+                log_dir=res.slurm_log_dir,
+                console=console,
+            )
+            return 1
+    return 0
+
+
 def _handle_tree_command(args: argparse.Namespace, *, console: Console) -> int:
     proj_dir = Path.cwd().resolve()
     if args.substance:
@@ -1377,6 +1526,7 @@ def handle_project_command(
         "profile": _handle_profile_command,
         "param": _handle_param_command,
         "md-setup": _handle_md_setup_command,
+        "dynamics": _handle_dynamics_command,
         "tree": _handle_tree_command,
         "rm": _handle_rm_command,
         "clean": _handle_clean_command,

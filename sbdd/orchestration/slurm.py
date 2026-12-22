@@ -29,6 +29,8 @@ _ENGINE_SHORT_TAGS: Final[tuple[tuple[str, str], ...]] = (
     ("ppm_immers", "ppm"),
     ("transfer_heterogens", "th"),
     ("admet_ai", "admet"),
+    ("gromacs_equil", "eq"),
+    ("gromacs_prod", "md"),
 )
 
 
