@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Final
 
@@ -52,6 +55,8 @@ from sbdd.orchestration import (
     TaskResult,
     TaskSpec,
     init_project,
+)
+from sbdd.orchestration.md_setup_service import (
     reconcile_md_setup_manifest,
     run_md_setup,
 )
@@ -619,3 +624,26 @@ def test_run_md_setup_membrane_missing_preset_fails_fast(tmp_path: Path) -> None
         run_md_setup(
             proj_dir, store, cfg, local=False, slurm_engine=_FakeSlurmEngine(cfg.slurm)
         )
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "sbdd.engines.param.worker",
+        "sbdd.engines.md_setup.worker",
+        "sbdd.engines.gromacs.equilibrate",
+        "sbdd.engines.gromacs.prod_chunk",
+    ],
+)
+def test_engine_worker_modules_launch_without_circular_imports(module_name: str) -> None:
+    """Verifies every engine CLI worker starts cleanly via `python -m` with zero circular imports."""
+    res = subprocess.run(
+        [sys.executable, "-m", module_name, "--help"],
+        capture_output=True,
+        text=True,
+        env=os.environ.copy(),
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode == 0, f"{module_name} failed: {res.stderr}"
+    assert "usage:" in res.stdout.lower()
