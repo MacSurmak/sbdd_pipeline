@@ -78,6 +78,7 @@ from sbdd.orchestration.dynamics_service import (
     reconcile_dynamics_manifest,
     run_dynamics,
 )
+from sbdd.orchestration.promote_service import run_promote
 from sbdd.orchestration.param_service import (
     PARAM_MANIFEST_FILENAME,
     reconcile_param_manifest,
@@ -99,6 +100,7 @@ PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
         "profile",
         "param",
         "md-setup",
+        "promote",
         "dynamics",
         "reconcile",
         "rm",
@@ -372,6 +374,54 @@ def _register_dynamics_subcommand(
     p_dyn.add_argument("--config", type=Path, default=None, help="Path to pipeline.yaml")
 
 
+def _register_promote_subcommand(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    p_prom = subparsers.add_parser(
+        "promote",
+        help="Promote docked pose(s) into raw 3NF MdSystem records ready for sbdd md-setup",
+    )
+    p_prom.add_argument(
+        "--file",
+        dest="manifest_file",
+        type=Path,
+        default=None,
+        help="Batch CSV/TSV manifest with columns substance,frame,mode[,name]",
+    )
+    p_prom.add_argument(
+        "--substance",
+        default=None,
+        help="Substance name or InChIKey (single-pose promotion)",
+    )
+    p_prom.add_argument(
+        "--frame",
+        default=None,
+        help="Ready ReceptorFrame name (single-pose promotion)",
+    )
+    p_prom.add_argument(
+        "--mode",
+        type=int,
+        default=None,
+        help="1-based Uni-Dock mode index (single-pose promotion)",
+    )
+    p_prom.add_argument(
+        "--run",
+        default=None,
+        help="Optional DockingRun name to disambiguate multiple cached param_hashes",
+    )
+    p_prom.add_argument(
+        "--name",
+        default=None,
+        help="Custom MdSystem name (default: <frame>_<substance>)",
+    )
+    p_prom.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace an existing MdSystem with the same name",
+    )
+    p_prom.add_argument("--config", type=Path, default=None, help="Path to pipeline.yaml")
+
+
 def _register_config_subcommands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
@@ -481,6 +531,7 @@ def register_project_subcommands(
 
     _register_docking_subcommands(subparsers)
     _register_md_setup_subcommand(subparsers)
+    _register_promote_subcommand(subparsers)
     _register_dynamics_subcommand(subparsers)
 
     p_rec = subparsers.add_parser(
@@ -1471,6 +1522,37 @@ def _handle_dynamics_command(args: argparse.Namespace, *, console: Console) -> i
     return 0
 
 
+def _handle_promote_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    res = run_promote(
+        proj_dir,
+        store,
+        manifest_file=args.manifest_file,
+        substance=args.substance,
+        frame=args.frame,
+        mode=args.mode,
+        run_name=args.run,
+        name=args.name,
+        force=bool(args.force),
+    )
+    console.print(
+        f"[bold green]Promoted {len(res.promoted)} docked pose(s) to raw MdSystem(s):[/bold green]"
+    )
+    for item in res.promoted:
+        vina_str = f"{item.vina_affinity:.3f}" if item.vina_affinity is not None else "N/A"
+        env_tag = "membrane" if item.membrane else "soluble"
+        console.print(
+            f"  * [cyan]{item.system_name}[/cyan] "
+            f"(state={item.state_hash}, charge={item.formal_charge:+d}, "
+            f"Vina={vina_str}, {env_tag}, cofactors={item.cofactor_count})"
+        )
+    sys_list = " ".join(item.system_name for item in res.promoted)
+    console.print(f"[dim]Next step: sbdd md-setup --systems {sys_list}[/dim]")
+    return 0
+
+
 def _handle_tree_command(args: argparse.Namespace, *, console: Console) -> int:
     proj_dir = Path.cwd().resolve()
     if args.substance:
@@ -1526,6 +1608,7 @@ def handle_project_command(
         "profile": _handle_profile_command,
         "param": _handle_param_command,
         "md-setup": _handle_md_setup_command,
+        "promote": _handle_promote_command,
         "dynamics": _handle_dynamics_command,
         "tree": _handle_tree_command,
         "rm": _handle_rm_command,
