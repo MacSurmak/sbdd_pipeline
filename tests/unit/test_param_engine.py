@@ -43,7 +43,7 @@ from sbdd.engines.param.openff_param import (
     load_external_crg_charges,
 )
 from sbdd.engines.param import worker as param_worker
-from sbdd.engines.param.orca import _resolve_orca_binary
+from sbdd.orchestration.runner import resolve_binary
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, StageName
 from sbdd.orchestration.import_service import init_project
 from sbdd.orchestration.param_service import (
@@ -640,7 +640,7 @@ def test_worker_sets_isolated_xdg_cache_for_openff_and_orca_prefers_container(
     path_orca.chmod(0o755)
 
     monkeypatch.setenv("PATH", str(path_dir))
-    assert _resolve_orca_binary("orca", container_dir) == str(container_orca.resolve())
+    assert str(resolve_binary("orca", containers_bin_dir=container_dir, prefer_containers=True)) == str(container_orca.resolve())
 
     work_dir = tmp_path / "worker_run"
     work_dir.mkdir()

@@ -10,32 +10,17 @@ ARCHITECTURAL ROLE:
 """
 
 import argparse
-import os
 from pathlib import Path
 from typing import Final
 
 from sbdd.orchestration.contracts import CommandSpec
-from sbdd.orchestration.runner import ProcessRunner, resolve_binary
+from sbdd.orchestration.runner import (
+    DEFAULT_CONTAINERS_BIN_DIR,
+    ProcessRunner,
+    resolve_binary,
+)
 
 _PACKMOL_TIMEOUT_S: Final[int] = 7200
-_DEFAULT_CONTAINERS_BIN_DIR: Final[Path] = Path("/opt/containers/bin")
-
-
-def _resolve_packmol_binary(
-    binary_name: str,
-    *,
-    containers_bin_dir: Path = _DEFAULT_CONTAINERS_BIN_DIR,
-) -> str:
-    """Resolves packmol-memgen with container-first precedence for bare executable names."""
-    if "/" not in binary_name and os.sep not in binary_name:
-        container_candidate = containers_bin_dir.expanduser().resolve() / binary_name
-        if (
-            container_candidate.exists()
-            and container_candidate.is_file()
-            and os.access(container_candidate, os.X_OK)
-        ):
-            return str(container_candidate)
-    return str(resolve_binary(binary_name, containers_bin_dir=containers_bin_dir))
 
 
 def main() -> None:
@@ -56,7 +41,13 @@ def main() -> None:
     args = parser.parse_args()
 
     cmd = (
-        _resolve_packmol_binary("packmol-memgen"),
+        str(
+            resolve_binary(
+                "packmol-memgen",
+                containers_bin_dir=DEFAULT_CONTAINERS_BIN_DIR,
+                prefer_containers=True,
+            )
+        ),
         "--pdb",
         str(args.pdb),
         "--lipids",

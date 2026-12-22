@@ -30,13 +30,8 @@ import subprocess
 from typing import Final
 from rdkit import Chem
 
-from sbdd.config.pipeline import ToolRuntimeConfig
 from sbdd.domain.chem.sdf import read_first_sdf_mol, write_v2000_sdf
-from sbdd.orchestration.runner import resolve_binary
-
-_DEFAULT_CONTAINERS_BIN_DIR: Final[Path] = Path(
-    ToolRuntimeConfig().schrodinger_bin
-).parent
+from sbdd.orchestration.runner import DEFAULT_CONTAINERS_BIN_DIR, resolve_binary
 _MIN_XYZ_LINES: Final[int] = 3
 _MIN_XYZ_FIELDS: Final[int] = 4
 
@@ -60,19 +55,6 @@ def setup_orca_environment(nprocs: int) -> dict[str, str]:
     return env
 
 
-def _resolve_orca_binary(orca_bin: str, containers_bin_dir: Path) -> str:
-    """Resolves ORCA wrapper with container-first precedence for bare names."""
-    if "/" not in orca_bin and os.sep not in orca_bin:
-        container_candidate = containers_bin_dir.expanduser().resolve() / orca_bin
-        if (
-            container_candidate.exists()
-            and container_candidate.is_file()
-            and os.access(container_candidate, os.X_OK)
-        ):
-            return str(container_candidate)
-    return str(resolve_binary(orca_bin, containers_bin_dir=containers_bin_dir))
-
-
 def execute_orca_job(
     inp_file: Path,
     out_file: Path,
@@ -81,7 +63,13 @@ def execute_orca_job(
     orca_bin: str = "orca",
 ) -> None:
     """Executes ORCA binary with strict process isolation and normal termination check."""
-    resolved_orca = _resolve_orca_binary(orca_bin, _DEFAULT_CONTAINERS_BIN_DIR)
+    resolved_orca = str(
+        resolve_binary(
+            orca_bin,
+            containers_bin_dir=DEFAULT_CONTAINERS_BIN_DIR,
+            prefer_containers=True,
+        )
+    )
     env = setup_orca_environment(nprocs)
 
     print(f"Exec: {resolved_orca} {inp_file.name}", flush=True)

@@ -18,7 +18,6 @@ import time
 from typing import Final
 from rdkit import Chem
 
-from sbdd.config.pipeline import ToolRuntimeConfig
 from sbdd.domain.chem.box import compute_autobox_geometry, parse_box_dims
 from sbdd.domain.chem.isomorphism import (
     extract_unidock_energy_from_mol,
@@ -30,7 +29,11 @@ from sbdd.domain.chem.pdbqt import (
     convert_receptor_pdb_to_pdbqt,
 )
 from sbdd.domain.chem.sdf import extract_mol_title, read_all_sdf_mols
-from sbdd.orchestration.runner import resolve_binary, resolve_node_scratch_dir
+from sbdd.orchestration.runner import (
+    DEFAULT_CONTAINERS_BIN_DIR,
+    resolve_binary,
+    resolve_node_scratch_dir,
+)
 from sbdd.orchestration.telemetry import (
     TELEMETRY_TASK_ID_ENV,
     NullTelemetrySink,
@@ -38,7 +41,6 @@ from sbdd.orchestration.telemetry import (
     sample_hardware,
 )
 
-_DEFAULT_CONTAINERS_BIN_DIR: Final[Path] = Path(ToolRuntimeConfig().schrodinger_bin).parent
 _LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 _MIN_PDBQT_CHARGE_COL: Final[int] = 76
 _MIN_AD4_CHARGE_ABS: Final[float] = 1e-6
@@ -331,7 +333,7 @@ def main() -> None:
         ligand_index_file.write_text("\n".join(index_paths) + "\n", encoding="utf-8")
 
         unidock_bin = str(
-            resolve_binary(str(args.unidock_bin).strip() or "unidock", containers_bin_dir=_DEFAULT_CONTAINERS_BIN_DIR)
+            resolve_binary(str(args.unidock_bin).strip() or "unidock", containers_bin_dir=DEFAULT_CONTAINERS_BIN_DIR)
         )
         cmd = [
             unidock_bin,

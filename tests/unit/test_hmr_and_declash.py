@@ -510,6 +510,11 @@ def test_pbc_declash_sequential_preserves_rigid_bonds_fixed_protein_and_xy_const
     wrapped = wrap_molecules(coords, box, [slice(m.start, m.end) for m in mol_ranges])
     assert wrapped.shape == coords.shape
 
+    progress_events: list[tuple[int, int, str]] = []
+
+    def _record_progress(step: int, total: int, event: str) -> None:
+        progress_events.append((step, total, event))
+
     new_coords, stats = declash_sequential(
         coords=coords,
         box=box,
@@ -528,8 +533,11 @@ def test_pbc_declash_sequential_preserves_rigid_bonds_fixed_protein_and_xy_const
         heavy_only=True,
         seed=7,
         verbose=False,
+        progress_callback=_record_progress,
     )
     assert stats["final_clashes"] == pytest.approx(0.0)
+    assert progress_events
+    assert progress_events[-1][2] == "exit"
     # Fixed protein untouched
     assert np.allclose(new_coords[0], coords[0], atol=1e-12)
     # Rigid lipid internal C1-C2 bond strictly conserved

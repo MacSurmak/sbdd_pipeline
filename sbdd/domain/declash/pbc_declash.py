@@ -21,6 +21,7 @@ WHY WHOLE-MOLECULE DE-CLASHING IS REQUIRED:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
 import importlib
 import json
@@ -352,8 +353,8 @@ def _resolve_declash_telemetry_context() -> tuple[str, int, str, str]:
     else:
         node_name = socket.gethostname().split(".")[0]
 
-    if "NXF_TASK_NAME" in os.environ and os.environ["NXF_TASK_NAME"].strip():
-        task_id = os.environ["NXF_TASK_NAME"].strip()
+    if "SBDD_TASK_ID" in os.environ and os.environ["SBDD_TASK_ID"].strip():
+        task_id = os.environ["SBDD_TASK_ID"].strip()
     elif "SLURM_JOB_NAME" in os.environ and os.environ["SLURM_JOB_NAME"].strip():
         j_id = (
             os.environ["SLURM_JOB_ID"].strip()
@@ -503,85 +504,80 @@ def declash_sequential(
     heavy_only: bool,
     seed: int,
     verbose: bool,
+    *,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
-    """Iterative Gauss-Seidel rigid-body molecular overlap resolver."""
+    """Pure iterative Gauss-Seidel rigid-body molecular overlap resolver."""
     rng = np.random.default_rng(seed if seed >= 0 else None)
     L = box.astype(np.float64)
     nmol = len(mol_ranges)
     mol_slices = [slice(m.start, m.end) for m in mol_ranges]
     coords = wrap_molecules(coords.astype(np.float64), L, mol_slices)
 
-    master_ip, udp_port, node_name, task_id = _resolve_declash_telemetry_context()
-    t_start = time.monotonic()
+    for it in range(niter):
+        clashes = find_clashes(
+            coords,
+            L,
+            atom_molid,
+            atomname,
+            cutoff,
+            max_pairs=max_pairs,
+            heavy_only=heavy_only,
+        )
+        if progress_callback is not None:
+            progress_callback(it + 1, len(clashes), "update")
+        if not clashes:
+            if progress_callback is not None:
+                progress_callback(niter, 0, "exit")
+            if verbose:
+                print(f"iter {it:3d}: clashes=0")
+            return coords, {
+                "cutoff_nm": float(cutoff),
+                "iterations": float(it),
+                "final_clashes": 0.0,
+            }
 
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
-        for it in range(niter):
-            clashes = find_clashes(
-                coords,
-                L,
-                atom_molid,
-                atomname,
-                cutoff,
-                max_pairs=max_pairs,
-                heavy_only=heavy_only,
-            )
-            _emit_declash_udp(
-                udp_sock, master_ip, udp_port, node_name, task_id, t_start, niter, it + 1, len(clashes), "update"
-            )
-            if not clashes:
-                _emit_declash_udp(
-                    udp_sock, master_ip, udp_port, node_name, task_id, t_start, niter, niter, 0, "exit"
-                )
-                if verbose:
-                    print(f"iter {it:3d}: clashes=0")
-                return coords, {
-                    "cutoff_nm": float(cutoff),
-                    "iterations": float(it),
-                    "final_clashes": 0.0,
-                }
+        clashes.sort(key=lambda x: x[3])
+        worst_r = clashes[0][3]
+        applied = _apply_clash_iteration(
+            coords,
+            clashes,
+            mol_slices,
+            atom_molid,
+            mobile_mol,
+            restrict_xy_mol,
+            cutoff,
+            damping,
+            max_move,
+            tolerance,
+            rng,
+        )
+        coords = wrap_molecules(coords, L, mol_slices)
 
-            clashes.sort(key=lambda x: x[3])
-            worst_r = clashes[0][3]
-            applied = _apply_clash_iteration(
-                coords,
-                clashes,
-                mol_slices,
-                atom_molid,
-                mobile_mol,
-                restrict_xy_mol,
-                cutoff,
-                damping,
-                max_move,
-                tolerance,
-                rng,
+        if verbose:
+            print(
+                f"iter {it:3d}: clashes={len(clashes):6d} applied={applied:6d} worst={worst_r:8.4f} nm"
             )
+
+        if applied == 0:
+            jitter = rng.normal(size=(nmol, 3)) * jitter_val
+            jitter[~mobile_mol] = 0.0
+            jitter[restrict_xy_mol, 2] = 0.0
+            for mid in range(nmol):
+                if mobile_mol[mid]:
+                    coords[mol_slices[mid]] += jitter[mid]
             coords = wrap_molecules(coords, L, mol_slices)
 
-            if verbose:
-                print(
-                    f"iter {it:3d}: clashes={len(clashes):6d} applied={applied:6d} worst={worst_r:8.4f} nm"
-                )
-
-            if applied == 0:
-                jitter = rng.normal(size=(nmol, 3)) * jitter_val
-                jitter[~mobile_mol] = 0.0
-                jitter[restrict_xy_mol, 2] = 0.0
-                for mid in range(nmol):
-                    if mobile_mol[mid]:
-                        coords[mol_slices[mid]] += jitter[mid]
-                coords = wrap_molecules(coords, L, mol_slices)
-
-        final = find_clashes(
-            coords, L, atom_molid, atomname, cutoff, max_pairs=500000, heavy_only=heavy_only
-        )
-        _emit_declash_udp(
-            udp_sock, master_ip, udp_port, node_name, task_id, t_start, niter, niter, len(final), "exit"
-        )
-        return coords, {
-            "cutoff_nm": float(cutoff),
-            "iterations": float(niter),
-            "final_clashes": float(len(final)),
-        }
+    final = find_clashes(
+        coords, L, atom_molid, atomname, cutoff, max_pairs=500000, heavy_only=heavy_only
+    )
+    if progress_callback is not None:
+        progress_callback(niter, len(final), "exit")
+    return coords, {
+        "cutoff_nm": float(cutoff),
+        "iterations": float(niter),
+        "final_clashes": float(len(final)),
+    }
 
 def _count_dry_topology_atoms(dry_top: Path) -> int:
     if not dry_top.exists() or dry_top.stat().st_size == 0:
@@ -665,25 +661,47 @@ def main() -> None:
 
     heavy_only = not args.no_heavy_only
 
-    new_coords, stats = declash_sequential(
-        coords,
-        box,
-        mol_ranges,
-        atom_molid,
-        atomname,
-        mobile,
-        restrict_xy,
-        args.cutoff,
-        args.niter,
-        args.damping,
-        args.max_move,
-        args.jitter,
-        args.tolerance,
-        args.max_pairs,
-        heavy_only,
-        args.seed,
-        args.verbose,
-    )
+    master_ip, udp_port, node_name, task_id = _resolve_declash_telemetry_context()
+    t_start = time.monotonic()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
+        cb: Callable[[int, int, str], None] | None = (
+            (
+                lambda step_i, n_clashes, event: _emit_declash_udp(
+                    udp_sock,
+                    master_ip,
+                    udp_port,
+                    node_name,
+                    task_id,
+                    t_start,
+                    args.niter,
+                    step_i,
+                    n_clashes,
+                    event,
+                )
+            )
+            if (master_ip and udp_port > 0)
+            else None
+        )
+        new_coords, stats = declash_sequential(
+            coords,
+            box,
+            mol_ranges,
+            atom_molid,
+            atomname,
+            mobile,
+            restrict_xy,
+            args.cutoff,
+            args.niter,
+            args.damping,
+            args.max_move,
+            args.jitter,
+            args.tolerance,
+            args.max_pairs,
+            heavy_only,
+            args.seed,
+            args.verbose,
+            progress_callback=cb,
+        )
 
     write_gro(
         args.out, title + " (declashed)", new_coords, resid, resname, atomname, box

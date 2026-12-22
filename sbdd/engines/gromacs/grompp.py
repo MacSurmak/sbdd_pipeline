@@ -4,7 +4,7 @@ MODULE: sbdd.engines.gromacs.grompp
 =========================================================================================
 ARCHITECTURAL ROLE:
   Provides strict, auditable execution of `gmx grompp` using explicit per-system
-  `-maxwarn` values passed through the immutable JSON execution plan (`md_plan.json`)
+  `-maxwarn` values passed explicitly from the orchestration layer
   and mandatory verbatim capture of every `WARNING` and `NOTE` emitted by GROMACS
   into a structured JSONL receipt (`grompp_audit.jsonl`).
 =========================================================================================

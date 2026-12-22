@@ -14,13 +14,16 @@ ARCHITECTURAL ROLE:
 import argparse
 from dataclasses import dataclass
 import importlib
-import os
 from pathlib import Path
 from typing import Final, TextIO
 
 from sbdd.domain.chem.constants import STANDARD_BACKBONE_NAMES
 from sbdd.orchestration.contracts import CommandSpec
-from sbdd.orchestration.runner import ProcessRunner, resolve_binary
+from sbdd.orchestration.runner import (
+    DEFAULT_CONTAINERS_BIN_DIR,
+    ProcessRunner,
+    resolve_binary,
+)
 
 _NDX_COLS_PER_LINE: Final[int] = 15
 _MIN_ATOM_COLS: Final[int] = 8
@@ -31,7 +34,6 @@ _WATER_OXYGEN_MASS_MIN: Final[float] = 9.5
 _WATER_OXYGEN_MASS_MAX: Final[float] = 18.0
 _WATER_HYDROGEN_COUNT: Final[int] = 2
 _MAKE_NDX_TIMEOUT_S: Final[int] = 600
-_DEFAULT_CONTAINERS_BIN_DIR: Final[Path] = Path("/opt/containers/bin")
 
 
 @dataclass(frozen=True)
@@ -46,23 +48,6 @@ class MolTypeTopology:
     ca_atom_nrs: list[str]
     is_water: bool
     is_monoatomic_ion: bool
-
-
-def _resolve_gmx_binary(
-    binary_name: str,
-    *,
-    containers_bin_dir: Path = _DEFAULT_CONTAINERS_BIN_DIR,
-) -> str:
-    """Resolves GROMACS binary with container-first precedence for bare names."""
-    if "/" not in binary_name and os.sep not in binary_name:
-        container_candidate = containers_bin_dir.expanduser().resolve() / binary_name
-        if (
-            container_candidate.exists()
-            and container_candidate.is_file()
-            and os.access(container_candidate, os.X_OK)
-        ):
-            return str(container_candidate)
-    return str(resolve_binary(binary_name, containers_bin_dir=containers_bin_dir))
 
 
 def parse_ndx(ndx_path: Path) -> dict[str, list[int]]:
@@ -498,7 +483,13 @@ def main() -> None:
     dry_prmtop_p = Path(args.dry_prmtop).resolve()
     n_dry_atoms = count_dry_top_atoms(dry_prmtop_p)
 
-    gmx_bin = _resolve_gmx_binary("gmx")
+    gmx_bin = str(
+        resolve_binary(
+            "gmx",
+            containers_bin_dir=DEFAULT_CONTAINERS_BIN_DIR,
+            prefer_containers=True,
+        )
+    )
     ProcessRunner().run(
         CommandSpec(
             argv=(gmx_bin, "make_ndx", "-f", str(args.input_gro), "-o", "index.ndx"),

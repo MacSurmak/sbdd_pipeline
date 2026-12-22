@@ -29,9 +29,8 @@ from sbdd.engines.amber.parmed_gmx import (
     _verify_update_groups_contiguity,
 )
 from sbdd.engines.membrane import packmol
-from sbdd.engines.membrane.packmol import _resolve_packmol_binary
 from sbdd.orchestration.contracts import CommandSpec
-from sbdd.orchestration.runner import ProcessResult, ProcessRunner
+from sbdd.orchestration.runner import ProcessResult, ProcessRunner, resolve_binary
 
 if TYPE_CHECKING:
     import parmed as pmd
@@ -599,9 +598,14 @@ def test_packmol_command_cache_isolation_and_mempack_rename(
     fake_bin.parent.mkdir(parents=True)
     fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     fake_bin.chmod(0o755)
-    assert _resolve_packmol_binary(
-        "packmol-memgen", containers_bin_dir=fake_bin.parent
-    ) == str(fake_bin.resolve())
+    assert (
+        resolve_binary(
+            "packmol-memgen",
+            containers_bin_dir=fake_bin.parent,
+            prefer_containers=True,
+        )
+        == fake_bin.resolve()
+    )
 
     captured_cmd: list[CommandSpec] = []
 
@@ -619,7 +623,7 @@ def test_packmol_command_cache_isolation_and_mempack_rename(
         return ProcessResult(command.argv, 0, "", "", 0.01)
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(packmol, "_resolve_packmol_binary", lambda _name: str(fake_bin))
+    monkeypatch.setattr(packmol, "resolve_binary", lambda _name, **_kw: fake_bin)
     monkeypatch.setattr(ProcessRunner, "run", _fake_run)
     monkeypatch.setattr(
         "sys.argv",

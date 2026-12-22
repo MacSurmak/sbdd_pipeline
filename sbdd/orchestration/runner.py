@@ -58,13 +58,26 @@ def resolve_node_scratch_dir(*, explicit_scratch: Path | None = None) -> Path:
     return scratch_dir
 
 
+DEFAULT_CONTAINERS_BIN_DIR: Final[Path] = Path("/opt/containers/bin")
+
+
 def resolve_binary(
-    binary_name: str, *, containers_bin_dir: Path | None = None
+    binary_name: str,
+    *,
+    containers_bin_dir: Path | None = None,
+    prefer_containers: bool = False,
 ) -> Path:
     """
     Deterministically resolves an executable from PATH or configured `containers_bin_dir`.
-    Raises OrchestrationError immediately if unavailable.
+    When `prefer_containers=True` and `binary_name` is a bare name, checks
+    `containers_bin_dir` before PATH. Raises OrchestrationError if unavailable.
     """
+    is_bare_name = "/" not in binary_name and os.sep not in binary_name
+    if prefer_containers and is_bare_name and containers_bin_dir is not None:
+        candidate = containers_bin_dir.expanduser().resolve() / binary_name
+        if candidate.exists() and candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+
     found = shutil.which(binary_name)
     if found is not None:
         return Path(found).resolve()
