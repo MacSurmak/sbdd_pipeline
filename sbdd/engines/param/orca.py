@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-MODULE: workers.param.orca
+MODULE: sbdd.engines.param.orca
 =========================================================================================
 ARCHITECTURAL ROLE & DRY CONSOLIDATION:
   Unified quantum chemistry driver for ORCA 6 calculations, replacing the formerly
@@ -27,9 +27,18 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from typing import Final
 from rdkit import Chem
-from core.chem.formats.sdf import read_first_sdf_mol, write_v2000_sdf
-from core.runtime.executor import resolve_container_binary
+
+from sbdd.config.pipeline import ToolRuntimeConfig
+from sbdd.domain.chem.sdf import read_first_sdf_mol, write_v2000_sdf
+from sbdd.orchestration.runner import resolve_binary
+
+_DEFAULT_CONTAINERS_BIN_DIR: Final[Path] = Path(
+    ToolRuntimeConfig().schrodinger_bin
+).parent
+_MIN_XYZ_LINES: Final[int] = 3
+_MIN_XYZ_FIELDS: Final[int] = 4
 
 
 def setup_orca_environment(nprocs: int) -> dict[str, str]:
@@ -51,14 +60,23 @@ def setup_orca_environment(nprocs: int) -> dict[str, str]:
     return env
 
 
-def execute_orca_job(inp_file: Path, out_file: Path, nprocs: int) -> None:
+def execute_orca_job(
+    inp_file: Path,
+    out_file: Path,
+    nprocs: int,
+    *,
+    orca_bin: str = "orca",
+) -> None:
     """Executes ORCA binary with strict process isolation and normal termination check."""
-    orca_bin = resolve_container_binary("orca", "/opt/containers/bin/orca")
+    resolved_orca = str(
+        resolve_binary(orca_bin, containers_bin_dir=_DEFAULT_CONTAINERS_BIN_DIR)
+    )
     env = setup_orca_environment(nprocs)
 
-    print(f"Exec: {orca_bin} {inp_file.name}", flush=True)
+    print(f"Exec: {resolved_orca} {inp_file.name}", flush=True)
     res = subprocess.run(
-        [orca_bin, inp_file.name],
+        [resolved_orca, inp_file.name],
+        cwd=inp_file.parent,
         capture_output=True,
         text=True,
         env=env,
@@ -128,7 +146,7 @@ def _format_orca_input(
 def _parse_xyz_coords(xyz_path: Path) -> list[tuple[str, float, float, float]]:
     """Parses standard XYZ coordinates preserving empty or '#'-prefixed line 2 comments."""
     raw_lines = xyz_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    if len(raw_lines) < 3:
+    if len(raw_lines) < _MIN_XYZ_LINES:
         raise ValueError(f"FATAL: Truncated XYZ file (< 3 lines): {xyz_path}")
     count_str = raw_lines[0].strip()
     if not count_str.isdigit():
@@ -136,7 +154,7 @@ def _parse_xyz_coords(xyz_path: Path) -> list[tuple[str, float, float, float]]:
             f"FATAL: Invalid atom count header '{count_str}' in XYZ file: {xyz_path}"
         )
     expected_n = int(count_str)
-    coord_lines = [l.strip() for l in raw_lines[2:] if l.strip()]
+    coord_lines = [line.strip() for line in raw_lines[2:] if line.strip()]
     if len(coord_lines) != expected_n:
         raise ValueError(
             f"FATAL: XYZ atom count mismatch in {xyz_path}: header declares {expected_n}, found {len(coord_lines)}!"
@@ -144,7 +162,7 @@ def _parse_xyz_coords(xyz_path: Path) -> list[tuple[str, float, float, float]]:
     parsed: list[tuple[str, float, float, float]] = []
     for idx, line in enumerate(coord_lines, start=1):
         parts = line.split()
-        if len(parts) < 4:
+        if len(parts) < _MIN_XYZ_FIELDS:
             raise ValueError(
                 f"FATAL: Malformed coordinate line {idx} in {xyz_path}: '{line}'"
             )
@@ -192,7 +210,7 @@ def cmd_opt(args: argparse.Namespace) -> None:
     inp_file.write_text(inp_content, encoding="utf-8")
     out_file = Path(args.out_log).resolve()
 
-    execute_orca_job(inp_file, out_file, int(args.nprocs))
+    execute_orca_job(inp_file, out_file, int(args.nprocs), orca_bin=args.orca_bin)
 
     orca_xyz = Path("orca_opt.xyz")
     if not orca_xyz.exists() or orca_xyz.stat().st_size == 0:
@@ -244,7 +262,7 @@ def cmd_esp(args: argparse.Namespace) -> None:
     inp_file.write_text(inp_content, encoding="utf-8")
     out_file = Path(args.out_log).resolve()
 
-    execute_orca_job(inp_file, out_file, int(args.nprocs))
+    execute_orca_job(inp_file, out_file, int(args.nprocs), orca_bin=args.orca_bin)
     print(
         f"✓ Successfully calculated ORCA ESP grid ({tmpl_path.stem}): {out_file.name}",
         flush=True,
@@ -268,6 +286,7 @@ def main() -> None:
     p_opt.add_argument("--out_xyz", default="")
     p_opt.add_argument("--out_sdf", default="")
     p_opt.add_argument("--out_log", default="orca_opt.out")
+    p_opt.add_argument("--orca_bin", default="orca")
 
     p_esp = subparsers.add_parser("esp")
     p_esp.add_argument("--template", required=True)
@@ -278,6 +297,7 @@ def main() -> None:
     p_esp.add_argument("--nprocs", type=int, required=True)
     p_esp.add_argument("--maxcore_mb", type=int, required=True)
     p_esp.add_argument("--out_log", default="orca_esp.out")
+    p_esp.add_argument("--orca_bin", default="orca")
 
     args = parser.parse_args()
     if args.subcommand == "opt":

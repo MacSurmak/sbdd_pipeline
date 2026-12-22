@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-MODULE: workers.param.resp
+MODULE: sbdd.engines.param.resp
 =========================================================================================
 ARCHITECTURAL ROLE:
   Extracts Merz-Kollman Electrostatic Potential (ESP) atomic charges from ORCA output,
@@ -12,8 +12,13 @@ ARCHITECTURAL ROLE:
 
 import argparse
 from pathlib import Path
+from typing import Final
 from rdkit import Chem
-from core.chem.formats.sdf import read_first_sdf_mol, write_v2000_sdf
+
+from sbdd.domain.chem.sdf import read_first_sdf_mol, write_v2000_sdf
+
+_MIN_RESP_LINE_PARTS: Final[int] = 3
+_CHARGE_SUM_TOLERANCE: Final[float] = 1e-5
 
 
 def parse_orca_resp_charges(orca_out_path: Path, expected_atoms: int) -> list[float]:
@@ -44,7 +49,7 @@ def parse_orca_resp_charges(orca_out_path: Path, expected_atoms: int) -> list[fl
                     continue
                 clean_line = line_str.replace(":", " ")
                 parts = clean_line.split()
-                if len(parts) >= 3 and parts[0].isdigit():
+                if len(parts) >= _MIN_RESP_LINE_PARTS and parts[0].isdigit():
                     idx = int(parts[0])
                     val = float(parts[2])
                     charges_dict[idx] = val
@@ -93,7 +98,7 @@ def symmetrize_charges(
     final_charges = [q + correction_per_atom for q in symmetrized]
     final_sum = sum(final_charges)
 
-    if abs(final_sum - float(formal_charge)) > 1e-5:
+    if abs(final_sum - float(formal_charge)) > _CHARGE_SUM_TOLERANCE:
         raise ValueError(
             f"FATAL: Symmetrized charge sum ({final_sum:.6f}) deviates from "
             f"formal charge ({formal_charge}) beyond physical tolerance!"

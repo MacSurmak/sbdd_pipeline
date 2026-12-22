@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-MODULE: workers.param.validate
+MODULE: sbdd.engines.param.validate
 =========================================================================================
 ARCHITECTURAL ROLE:
   Pre-flight physical geometry validator and spin-multiplicity calculator for small
@@ -19,8 +19,14 @@ import argparse
 import json
 import math
 from pathlib import Path
+from typing import Final
 from rdkit import Chem
-from core.chem.formats.sdf import read_first_sdf_mol, write_v2000_sdf
+
+from sbdd.domain.chem.sdf import read_first_sdf_mol, write_v2000_sdf
+
+_ORIGIN_TOLERANCE_A: Final[float] = 1e-4
+_MIN_BOND_DISTANCE_A: Final[float] = 0.6
+_MAX_HYDROGEN_BOND_A: Final[float] = 1.8
 
 
 def validate_geometry(mol: Chem.Mol, mol_id: str, source_path: Path) -> None:
@@ -35,7 +41,11 @@ def validate_geometry(mol: Chem.Mol, mol_id: str, source_path: Path) -> None:
     conf = mol.GetConformer()
     for idx, atom in enumerate(mol.GetAtoms()):
         pos = conf.GetAtomPosition(idx)
-        if abs(pos.x) < 1e-4 and abs(pos.y) < 1e-4 and abs(pos.z) < 1e-4:
+        if (
+            abs(pos.x) < _ORIGIN_TOLERANCE_A
+            and abs(pos.y) < _ORIGIN_TOLERANCE_A
+            and abs(pos.z) < _ORIGIN_TOLERANCE_A
+        ):
             raise ValueError(
                 f"FATAL: Atom {atom.GetSymbol()}{idx + 1} in molecule '{mol_id}' has degenerate "
                 f"coordinates (0, 0, 0) in {source_path}."
@@ -49,12 +59,14 @@ def validate_geometry(mol: Chem.Mol, mol_id: str, source_path: Path) -> None:
         dist = math.sqrt(
             (p1.x - p2.x) ** 2 + (p1.y - p2.y) ** 2 + (p1.z - p2.z) ** 2
         )
-        if dist < 0.6:
+        if dist < _MIN_BOND_DISTANCE_A:
             raise ValueError(
                 f"FATAL: Unphysical steric clash between {a1.GetSymbol()}{a1.GetIdx() + 1} and "
                 f"{a2.GetSymbol()}{a2.GetIdx() + 1}: {dist:.3f} A < 0.6 A in {source_path}"
             )
-        if (a1.GetAtomicNum() == 1 or a2.GetAtomicNum() == 1) and dist > 1.8:
+        if (a1.GetAtomicNum() == 1 or a2.GetAtomicNum() == 1) and (
+            dist > _MAX_HYDROGEN_BOND_A
+        ):
             raise ValueError(
                 f"FATAL: Severed hydrogen bond between {a1.GetSymbol()}{a1.GetIdx() + 1} and "
                 f"{a2.GetSymbol()}{a2.GetIdx() + 1}: {dist:.3f} A > 1.8 A in {source_path}"
