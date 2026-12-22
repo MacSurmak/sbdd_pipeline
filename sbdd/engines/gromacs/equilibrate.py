@@ -14,18 +14,20 @@ ARCHITECTURAL ROLE:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 from typing import Final
 
-from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.gromacs.grompp import run_grompp_audited
-from sbdd.engines.gromacs.mdp import generate_mdp_protocol
+from sbdd.engines.gromacs.runtime import (
+    DEFAULT_MDP_TEMPLATES_DIR,
+    GROMPP_TIMEOUT_S,
+    dereference_posre_symlinks,
+    materialize_mdp_protocol_if_requested,
+    run_mdrun_live,
+)
 from sbdd.orchestration.runner import DEFAULT_CONTAINERS_BIN_DIR, resolve_binary
 from sbdd.orchestration.telemetry import (
     TELEMETRY_TASK_ID_ENV,
@@ -34,11 +36,6 @@ from sbdd.orchestration.telemetry import (
     sample_hardware,
 )
 
-_DEFAULT_MDP_TEMPLATES_DIR: Final[Path] = (
-    Path(__file__).resolve().parent.parent.parent / "assets" / "mdp"
-)
-_MDRUN_TIMEOUT_S: Final[int] = 864000
-_GROMPP_TIMEOUT_S: Final[int] = 1800
 _PROTOCOL_FIELDS: Final[int] = 2
 
 
@@ -57,47 +54,7 @@ class EquilibrationRequest:
     maxwarn: int
     gmx_bin: str = "gmx"
     mdp_params_json: str | None = None
-    templates_dir: Path = _DEFAULT_MDP_TEMPLATES_DIR
-
-
-def _dereference_posre_symlinks(posre_files: Sequence[Path]) -> None:
-    for pp in posre_files:
-        if pp.is_symlink():
-            real = pp.resolve()
-            pp.unlink()
-            shutil.copy2(real, pp)
-
-
-def _materialize_protocol_if_requested(
-    work_dir: Path,
-    mdp_params_json: str | None,
-    templates_dir: Path,
-) -> None:
-    if not mdp_params_json:
-        return
-    raw = json.loads(mdp_params_json)
-    if not isinstance(raw, dict):
-        raise ValueError("FATAL: mdp_params_json must deserialize to a JSON object.")
-    raw_forces = raw.get("restraint_forces", [])
-    forces = [int(x) for x in raw_forces] if isinstance(raw_forces, list) else []
-    generate_mdp_protocol(
-        templates_dir=templates_dir,
-        outdir=work_dir,
-        is_membrane=bool(raw["is_membrane"]),
-        temperature=float(raw["temperature"]),
-        chunk_ns=float(raw["chunk_ns"]),
-        dt_ps=str(raw["dt_ps"]),
-        nstlist=int(raw["nstlist"]),
-        verlet_buffer_tol=str(raw["verlet_buffer_tol"]),
-        tau_t=str(raw["tau_t"]),
-        compressibility_val=str(raw["compressibility_val"]),
-        tau_p=str(raw["tau_p"]),
-        disp_corr_val=str(raw["disp_corr_val"]),
-        lincs_order=int(raw["lincs_order"]),
-        lincs_iter=int(raw["lincs_iter"]),
-        restraint_forces=forces,
-        prod_restraints_fc=str(raw.get("prod_restraints_fc", "0")),
-    )
+    templates_dir: Path = DEFAULT_MDP_TEMPLATES_DIR
 
 
 def _parse_protocol_stages(protocol_p: Path) -> list[tuple[str, str]]:
@@ -117,24 +74,6 @@ def _parse_protocol_stages(protocol_p: Path) -> list[tuple[str, str]]:
     if not stages:
         raise ValueError("FATAL: protocol.txt is empty!")
     return stages
-
-
-def _run_mdrun_live(cmd: list[str], *, cwd: Path) -> None:
-    full_cmd = list(cmd)
-    if "-v" not in full_cmd:
-        full_cmd.append("-v")
-    print(f"Exec: {' '.join(full_cmd)}", flush=True)
-    res = subprocess.run(
-        full_cmd,
-        cwd=cwd,
-        env=os.environ.copy(),
-        timeout=_MDRUN_TIMEOUT_S,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise OrchestrationError(
-            f"FATAL: gmx mdrun failed with exit code {res.returncode}: {' '.join(full_cmd)}"
-        )
 
 
 def _emit_equil_telemetry(
@@ -176,8 +115,8 @@ def run_equilibration(
     )
     task_id = raw_task_id if raw_task_id else f"equil_{req.sys_name}"
 
-    _dereference_posre_symlinks(req.posre_files)
-    _materialize_protocol_if_requested(cwd, req.mdp_params_json, req.templates_dir)
+    dereference_posre_symlinks(req.posre_files)
+    materialize_mdp_protocol_if_requested(cwd, req.mdp_params_json, req.templates_dir)
 
     stages = _parse_protocol_stages(cwd / "protocol.txt")
     audit_jsonl = cwd / "grompp_audit.jsonl"
@@ -234,7 +173,8 @@ def run_equilibration(
             stage=stage,
             maxwarn=req.maxwarn,
             audit_jsonl_path=audit_jsonl,
-            timeout_s=_GROMPP_TIMEOUT_S,
+            timeout_s=GROMPP_TIMEOUT_S,
+            cwd=cwd,
         )
 
         exec_flags = req.minim_flags if p_type == "minim" else req.eq_flags
@@ -247,7 +187,7 @@ def run_equilibration(
             "-ntomp",
             str(req.cpus),
         ]
-        _run_mdrun_live(mdrun_cmd, cwd=cwd)
+        run_mdrun_live(mdrun_cmd, cwd=cwd)
 
         out_gro = cwd / f"{stage}.gro"
         if not out_gro.exists():

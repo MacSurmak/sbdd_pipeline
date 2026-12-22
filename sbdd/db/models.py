@@ -579,6 +579,9 @@ class MdSystem(Base):
     ligand_state_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("substance_states.id", ondelete="SET NULL"), nullable=True
     )
+    ligand_pose_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("structural_poses.id", ondelete="SET NULL"), nullable=True
+    )
     config_snapshot_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("config_snapshots.id", ondelete="SET NULL"), nullable=True
     )

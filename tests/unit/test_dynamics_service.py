@@ -391,8 +391,10 @@ def test_run_dynamics_local_e2e_cache_hit_and_extension(tmp_path: Path) -> None:
         scratch_root=tmp_path / "scratch",
     )
     expected_initial_chunks = 2
+    expected_initial_audits = 3
     assert res.execution_mode == "local"
     assert res.completed_chunks == expected_initial_chunks
+    assert len(res.grompp_audit_keys) == expected_initial_audits
 
     # Second run with identical config -> 100% cache hit
     cached = run_dynamics(
@@ -491,3 +493,36 @@ def test_cli_dynamics_and_reconcile_stage_parsing() -> None:
     rec_args = parser.parse_args(["reconcile", "--stage", "dynamics"])
     assert rec_args.subcommand == "reconcile"
     assert rec_args.stage == "dynamics"
+
+
+def test_md_config_custom_cpus_and_prod_restraints_propagate(tmp_path: Path) -> None:
+    """Verifies `md.cpus` and `md.prod_restraints_fc` propagate from project.yaml into specs."""
+    proj_dir, store, pipeline_cfg = _seed_ready_project(
+        tmp_path, replicates=1, total_time_ns=10.0, chunk_size_ns=10.0, membrane=False
+    )
+    cfg_path = proj_dir / "project.yaml"
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    cfg_path.write_text(
+        cfg_text.replace(
+            "  replicates: 1\n",
+            "  replicates: 1\n  cpus: 16\n  prod_restraints_fc: \"50\"\n",
+        ),
+        encoding="utf-8",
+    )
+
+    fake_runner = _FakeSbatchRunner()
+    slurm = SlurmEngine(process_runner=fake_runner, cluster_config=pipeline_cfg.slurm)
+    res = run_dynamics(proj_dir, store, pipeline_cfg, slurm_engine=slurm)
+    expected_jobs = 2
+    assert len(res.submitted_jobs) == expected_jobs
+    assert len(fake_runner.submitted_argvs) == expected_jobs
+    for argv in fake_runner.submitted_argvs:
+        assert "--cpus-per-task=16" in argv
+    for sub in res.submitted_jobs:
+        spec_key = f"specs/dynamics/{sub.task_id}.json"
+        spec_file = tmp_path / f"{sub.task_id}.json"
+        store.get_file(spec_key, spec_file)
+        spec_data = json.loads(spec_file.read_text(encoding="utf-8"))
+        cmd_argv = spec_data["command"]["argv"]
+        mdp_json = json.loads(cmd_argv[cmd_argv.index("--mdp_params_json") + 1])
+        assert mdp_json["prod_restraints_fc"] == "50"

@@ -7,6 +7,7 @@ import json
 import os
 from collections.abc import Sequence
 from pathlib import Path
+import tempfile
 from typing import Final
 
 from rich.console import Console, Group, RenderableType
@@ -33,6 +34,7 @@ from sbdd.config import (
     unset_config_override,
 )
 from sbdd.db import init_project_db, session_scope
+from sbdd.engines.gromacs import print_grompp_audit_jsonl
 from sbdd.orchestration import (
     PREP_MANIFEST_FILENAME,
     PROJECT_CONFIG_FILENAME,
@@ -84,6 +86,7 @@ from sbdd.orchestration.param_service import (
     reconcile_param_manifest,
     run_param,
 )
+from sbdd.storage import ArtifactStore
 
 
 PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
@@ -638,6 +641,24 @@ def _handle_add_command(args: argparse.Namespace, *, console: Console) -> int:
 
 
 
+def _print_store_grompp_audits(
+    store: ArtifactStore,
+    audit_keys: Sequence[str],
+    *,
+    console: Console,
+) -> None:
+    if not audit_keys:
+        return
+    with tempfile.TemporaryDirectory(prefix="sbdd_grompp_audit_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for idx, key in enumerate(audit_keys):
+            if not store.exists(key):
+                continue
+            local_audit = tmp_root / f"audit_{idx}.jsonl"
+            store.get_file(key, local_audit)
+            print_grompp_audit_jsonl(local_audit, console)
+
+
 def _print_slurm_failure_logs(
     submitted_jobs: Sequence[SlurmJobSubmission],
     *,
@@ -951,6 +972,7 @@ def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> 
 
     if stage == "dynamics":
         dyn_rec = reconcile_dynamics_manifest(proj_dir, store, manifest_path=args.manifest)
+        _print_store_grompp_audits(store, dyn_rec.grompp_audit_keys, console=console)
         console.print(
             f"[green]Reconciled MD dynamics[/green]: "
             f"equilibrated={dyn_rec.equilibrated_replicates}, "
@@ -1482,6 +1504,7 @@ def _handle_dynamics_command(args: argparse.Namespace, *, console: Console) -> i
         )
         return 0
     if res.execution_mode == "local":
+        _print_store_grompp_audits(store, res.grompp_audit_keys, console=console)
         console.print(
             f"[green]MD dynamics completed locally[/green]: "
             f"replicates={res.total_replicates_dispatched}, completed_chunks={res.completed_chunks}."
@@ -1504,6 +1527,7 @@ def _handle_dynamics_command(args: argparse.Namespace, *, console: Console) -> i
             console=console,
         )
         rec = reconcile_dynamics_manifest(proj_dir, store, manifest_path=res.manifest_path)
+        _print_store_grompp_audits(store, rec.grompp_audit_keys, console=console)
         console.print(
             f"[green]Reconciled MD dynamics[/green]: "
             f"equilibrated={rec.equilibrated_replicates}, "

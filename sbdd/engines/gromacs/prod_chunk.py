@@ -13,19 +13,23 @@ ARCHITECTURAL ROLE:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 from typing import Final
 
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.gromacs.grompp import run_grompp_audited
-from sbdd.engines.gromacs.mdp import generate_mdp_protocol
+from sbdd.engines.gromacs.runtime import (
+    DEFAULT_MDP_TEMPLATES_DIR,
+    GROMPP_TIMEOUT_S,
+    dereference_posre_symlinks,
+    materialize_mdp_protocol_if_requested,
+    run_mdrun_live,
+)
 from sbdd.orchestration.contracts import CommandSpec
 from sbdd.orchestration.runner import (
     DEFAULT_CONTAINERS_BIN_DIR,
@@ -39,11 +43,6 @@ from sbdd.orchestration.telemetry import (
     sample_hardware,
 )
 
-_DEFAULT_MDP_TEMPLATES_DIR: Final[Path] = (
-    Path(__file__).resolve().parent.parent.parent / "assets" / "mdp"
-)
-_MDRUN_TIMEOUT_S: Final[int] = 864000
-_GROMPP_TIMEOUT_S: Final[int] = 1800
 _CONVERT_TPR_TIMEOUT_S: Final[int] = 600
 _PS_PER_NS: Final[float] = 1000.0
 _PERF_RE: Final[re.Pattern[str]] = re.compile(
@@ -70,65 +69,7 @@ class ProdChunkRequest:
     gmx_bin: str = "gmx"
     mdp_params_json: str | None = None
     out_meta: str = "prod_chunk_meta.json"
-    templates_dir: Path = _DEFAULT_MDP_TEMPLATES_DIR
-
-
-def _dereference_posre_symlinks(posre_files: Sequence[Path]) -> None:
-    for pp in posre_files:
-        if pp.is_symlink():
-            real = pp.resolve()
-            pp.unlink()
-            shutil.copy2(real, pp)
-
-
-def _materialize_prod_mdp_if_requested(
-    work_dir: Path,
-    mdp_params_json: str | None,
-    templates_dir: Path,
-) -> None:
-    if not mdp_params_json:
-        return
-    raw = json.loads(mdp_params_json)
-    if not isinstance(raw, dict):
-        raise ValueError("FATAL: mdp_params_json must deserialize to a JSON object.")
-    raw_forces = raw.get("restraint_forces", [])
-    forces = [int(x) for x in raw_forces] if isinstance(raw_forces, list) else []
-    generate_mdp_protocol(
-        templates_dir=templates_dir,
-        outdir=work_dir,
-        is_membrane=bool(raw["is_membrane"]),
-        temperature=float(raw["temperature"]),
-        chunk_ns=float(raw["chunk_ns"]),
-        dt_ps=str(raw["dt_ps"]),
-        nstlist=int(raw["nstlist"]),
-        verlet_buffer_tol=str(raw["verlet_buffer_tol"]),
-        tau_t=str(raw["tau_t"]),
-        compressibility_val=str(raw["compressibility_val"]),
-        tau_p=str(raw["tau_p"]),
-        disp_corr_val=str(raw["disp_corr_val"]),
-        lincs_order=int(raw["lincs_order"]),
-        lincs_iter=int(raw["lincs_iter"]),
-        restraint_forces=forces,
-        prod_restraints_fc=str(raw.get("prod_restraints_fc", "0")),
-    )
-
-
-def _run_mdrun_live(cmd: list[str], *, cwd: Path) -> None:
-    full_cmd = list(cmd)
-    if "-v" not in full_cmd:
-        full_cmd.append("-v")
-    print(f"Exec: {' '.join(full_cmd)}", flush=True)
-    res = subprocess.run(
-        full_cmd,
-        cwd=cwd,
-        env=os.environ.copy(),
-        timeout=_MDRUN_TIMEOUT_S,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise OrchestrationError(
-            f"FATAL: gmx mdrun failed with exit code {res.returncode}: {' '.join(full_cmd)}"
-        )
+    templates_dir: Path = DEFAULT_MDP_TEMPLATES_DIR
 
 
 def parse_ns_per_day_from_log(log_path: Path) -> float | None:
@@ -188,8 +129,8 @@ def run_prod_chunk(
     )
     task_id = raw_task_id if raw_task_id else f"prod_{req.sys_name}"
 
-    _dereference_posre_symlinks(req.posre_files)
-    _materialize_prod_mdp_if_requested(cwd, req.mdp_params_json, req.templates_dir)
+    dereference_posre_symlinks(req.posre_files)
+    materialize_mdp_protocol_if_requested(cwd, req.mdp_params_json, req.templates_dir)
 
     mdp_template = (
         cwd / "prod.mdp" if (cwd / "prod.mdp").exists() else cwd / "md.mdp"
@@ -255,7 +196,8 @@ def run_prod_chunk(
             stage="prod_chunk_1",
             maxwarn=req.maxwarn,
             audit_jsonl_path=audit_jsonl,
-            timeout_s=_GROMPP_TIMEOUT_S,
+            timeout_s=GROMPP_TIMEOUT_S,
+            cwd=cwd,
         )
         run_cmd = [
             gmx_bin,
@@ -268,7 +210,7 @@ def run_prod_chunk(
             "-ntomp",
             str(req.cpus),
         ]
-        _run_mdrun_live(run_cmd, cwd=cwd)
+        run_mdrun_live(run_cmd, cwd=cwd)
         shutil.copy2(cwd / "out.tpr", cwd / "sys_ref.tpr")
     else:
         convert_spec = CommandSpec(
@@ -304,7 +246,7 @@ def run_prod_chunk(
             "-ntomp",
             str(req.cpus),
         ]
-        _run_mdrun_live(run_cmd, cwd=cwd)
+        run_mdrun_live(run_cmd, cwd=cwd)
         shutil.copy2(cwd / "out.tpr", cwd / "sys_ref.tpr")
 
     _normalize_part_outputs(cwd, req.chunk_idx)

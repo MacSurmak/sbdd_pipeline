@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 from typing import Literal
 from unittest.mock import patch
 
@@ -25,6 +26,7 @@ from sbdd.engines.gromacs.equilibrate import (
     EquilibrationRequest,
     run_equilibration,
 )
+from sbdd.engines.gromacs.grompp import run_grompp_audited
 from sbdd.engines.gromacs.prod_chunk import (
     ProdChunkRequest,
     parse_ns_per_day_from_log,
@@ -303,8 +305,11 @@ def test_run_equilibration_preserves_anchor_restraints_and_symlinks(tmp_path: Pa
         maxwarn: int,
         audit_jsonl_path: Path,
         timeout_s: int,
+        *,
+        cwd: Path | None = None,
     ) -> None:
         del sys_name, maxwarn, timeout_s
+        assert cwd == work_dir
         grompp_calls.append(list(cmd_without_maxwarn))
         (work_dir / f"{stage}.tpr").write_text(f"tpr_{stage}", encoding="utf-8")
         with audit_jsonl_path.open("a", encoding="utf-8") as fh:
@@ -334,7 +339,7 @@ def test_run_equilibration_preserves_anchor_restraints_and_symlinks(tmp_path: Pa
     with (
         patch("sbdd.engines.gromacs.equilibrate.resolve_binary", return_value=Path("/usr/bin/gmx")),
         patch("sbdd.engines.gromacs.equilibrate.run_grompp_audited", side_effect=_fake_grompp),
-        patch("sbdd.engines.gromacs.equilibrate._run_mdrun_live", side_effect=_fake_mdrun),
+        patch("sbdd.engines.gromacs.equilibrate.run_mdrun_live", side_effect=_fake_mdrun),
     ):
         final_gro, final_cpt, final_tpr = run_equilibration(
             req, work_dir=work_dir, telemetry_sink=sink
@@ -406,8 +411,11 @@ def test_run_prod_chunk_first_chunk_computes_exact_nsteps_and_meta(tmp_path: Pat
         maxwarn: int,
         audit_jsonl_path: Path,
         timeout_s: int,
+        *,
+        cwd: Path | None = None,
     ) -> None:
         del cmd_without_maxwarn, sys_name, maxwarn, timeout_s
+        assert cwd == work_dir
         grompp_stages.append(stage)
         (work_dir / "out.tpr").write_text("tpr_chunk_1", encoding="utf-8")
         audit_jsonl_path.write_text(json.dumps({"stage": stage}) + "\n", encoding="utf-8")
@@ -442,7 +450,7 @@ def test_run_prod_chunk_first_chunk_computes_exact_nsteps_and_meta(tmp_path: Pat
     with (
         patch("sbdd.engines.gromacs.prod_chunk.resolve_binary", return_value=Path("/usr/bin/gmx")),
         patch("sbdd.engines.gromacs.prod_chunk.run_grompp_audited", side_effect=_fake_grompp),
-        patch("sbdd.engines.gromacs.prod_chunk._run_mdrun_live", side_effect=_fake_mdrun),
+        patch("sbdd.engines.gromacs.prod_chunk.run_mdrun_live", side_effect=_fake_mdrun),
     ):
         meta_path = run_prod_chunk(req, work_dir=work_dir, telemetry_sink=sink)
 
@@ -501,7 +509,7 @@ def test_run_prod_chunk_extension_normalizes_part_files(tmp_path: Path) -> None:
     )
     with (
         patch("sbdd.engines.gromacs.prod_chunk.resolve_binary", return_value=Path("/usr/bin/gmx")),
-        patch("sbdd.engines.gromacs.prod_chunk._run_mdrun_live", side_effect=_fake_mdrun),
+        patch("sbdd.engines.gromacs.prod_chunk.run_mdrun_live", side_effect=_fake_mdrun),
     ):
         meta_path = run_prod_chunk(
             req,
@@ -573,3 +581,26 @@ def test_parse_ns_per_day_from_log(
         assert result is None
     else:
         assert result == pytest.approx(expected)
+
+
+def test_run_grompp_audited_executes_in_explicit_cwd(tmp_path: Path) -> None:
+    """Verifies `run_grompp_audited(..., cwd=...)` runs the child process inside `cwd`."""
+    custom_dir = tmp_path / "isolated_work"
+    custom_dir.mkdir()
+    audit_file = custom_dir / "grompp_audit.jsonl"
+    res = run_grompp_audited(
+        cmd_without_maxwarn=[
+            sys.executable,
+            "-c",
+            "import os; print(os.getcwd())",
+        ],
+        sys_name="cwd_test",
+        stage="em_steep",
+        maxwarn=0,
+        audit_jsonl_path=audit_file,
+        timeout_s=30,
+        cwd=custom_dir,
+    )
+    assert res.returncode == 0
+    assert Path(res.stdout.strip()).resolve() == custom_dir.resolve()
+    assert audit_file.is_file()

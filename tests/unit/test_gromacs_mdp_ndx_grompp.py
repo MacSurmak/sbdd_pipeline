@@ -350,13 +350,14 @@ def test_grompp_maxwarn_diagnostics_and_audited_runner(
     def _fake_subprocess_run(
         cmd: list[str],
         *,
+        cwd: Path | None = None,
         capture_output: bool,
         text: bool,
         env: dict[str, str],
         timeout: int,
         check: bool,
     ) -> subprocess.CompletedProcess[str]:
-        _ = (capture_output, text, env, timeout, check)
+        _ = (cwd, capture_output, text, env, timeout, check)
         return subprocess.CompletedProcess(
             args=cmd, returncode=0, stdout="", stderr=sample_out
         )
@@ -389,13 +390,14 @@ def test_grompp_maxwarn_diagnostics_and_audited_runner(
     def _fake_subprocess_fail(
         cmd: list[str],
         *,
+        cwd: Path | None = None,
         capture_output: bool,
         text: bool,
         env: dict[str, str],
         timeout: int,
         check: bool,
     ) -> subprocess.CompletedProcess[str]:
-        _ = (capture_output, text, env, timeout, check)
+        _ = (cwd, capture_output, text, env, timeout, check)
         return subprocess.CompletedProcess(
             args=cmd, returncode=1, stdout="", stderr="WARNING 1:\n  fatal\n"
         )

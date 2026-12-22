@@ -27,6 +27,7 @@ from sbdd.db import (
 from sbdd.domain.chem.sdf import write_v2000_sdf
 from sbdd.domain.errors import OrchestrationError
 from sbdd.orchestration.import_service import init_project
+from sbdd.orchestration.md_setup_service import _resolve_active_ligand_pose
 from sbdd.orchestration.promote_service import parse_promote_csv, run_promote
 from sbdd.storage import NfsArtifactStore
 
@@ -350,3 +351,39 @@ def test_cli_promote_parser() -> None:
     assert args.run == "screen_v1"
     assert args.name == "sys1"
     assert args.force is True
+
+
+def test_promote_two_modes_pins_distinct_ligand_pose_ids_for_md_setup(tmp_path: Path) -> None:
+    """Verifies promoting mode 1 and mode 2 of the same ligand pins distinct poses in md_setup."""
+    proj_dir, store = _seed_docking_project(tmp_path, membrane_preset=None)
+
+    run_promote(proj_dir, store, substance="ligA", frame="ryr2_f1", mode=1, name="sys_m1")
+    run_promote(proj_dir, store, substance="ligA", frame="ryr2_f1", mode=2, name="sys_m2")
+
+    db_engine, factory = init_project_db(proj_dir / "sbdd_state.db", create_if_missing=False)
+    try:
+        with session_scope(factory) as session:
+            sys_m1 = session.scalar(select(MdSystem).where(MdSystem.name == "sys_m1"))
+            sys_m2 = session.scalar(select(MdSystem).where(MdSystem.name == "sys_m2"))
+            assert sys_m1 is not None and sys_m2 is not None
+            assert sys_m1.ligand_pose_id is not None
+            assert sys_m2.ligand_pose_id is not None
+            assert sys_m1.ligand_pose_id != sys_m2.ligand_pose_id
+            assert sys_m1.ligand_state_id == sys_m2.ligand_state_id
+
+            assert sys_m1.ligand_state_id is not None
+            lig_state = session.get(SubstanceState, sys_m1.ligand_state_id)
+            assert lig_state is not None
+
+            key1, res1 = _resolve_active_ligand_pose(
+                session, store, sys_obj=sys_m1, frame=sys_m1.receptor_frame, lig_state=lig_state
+            )
+            key2, res2 = _resolve_active_ligand_pose(
+                session, store, sys_obj=sys_m2, frame=sys_m2.receptor_frame, lig_state=lig_state
+            )
+            assert res1 == "LIG" and res2 == "LIG"
+            assert key1 != key2
+            assert "m1_docked" in key1
+            assert "m2_docked" in key2
+    finally:
+        db_engine.dispose()

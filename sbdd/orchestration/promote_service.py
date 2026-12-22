@@ -358,6 +358,7 @@ def _promote_single_spec(
         target_id=frame.target_id,
         receptor_frame_id=frame.id,
         ligand_state_id=st_obj.id,
+        ligand_pose_id=pose_obj.id,
         name=sys_name,
         state="raw",
         membrane=is_membrane,

@@ -40,7 +40,7 @@ from sbdd.engines.gromacs import (
     parse_maxwarn_spec,
     register_gromacs_adapters,
 )
-from sbdd.orchestration.contracts import TaskInputArtifact, TaskSpec
+from sbdd.orchestration.contracts import TaskInputArtifact, TaskResult, TaskSpec
 from sbdd.orchestration.import_service import (
     PROJECT_CONFIG_FILENAME,
     PROJECT_DB_FILENAME,
@@ -53,7 +53,6 @@ from sbdd.storage import ArtifactStore
 
 DYNAMICS_MANIFEST_FILENAME: Final[str] = "dynamics_manifest.json"
 _CHUNK_EPSILON_NS: Final[float] = 1e-6
-_DEFAULT_MD_CPUS: Final[int] = 8
 
 
 class ManifestDynamicsEquilTask(BaseModel):
@@ -102,6 +101,7 @@ class DynamicsReconcileResult:
     completed_chunks: int
     pending_tasks: tuple[str, ...]
     failed_tasks: tuple[str, ...]
+    grompp_audit_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +114,7 @@ class DynamicsRunResult:
     total_equil_tasks: int
     total_chunk_tasks: int
     completed_chunks: int = 0
+    grompp_audit_keys: tuple[str, ...] = ()
     submitted_jobs: tuple[SlurmJobSubmission, ...] = ()
     manifest_path: Path | None = None
     slurm_log_dir: Path | None = None
@@ -276,7 +277,7 @@ def _build_mdp_params(
         lincs_order=md_cfg.lincs_order,
         lincs_iter=md_cfg.lincs_iter,
         restraint_forces=restraint_forces,
-        prod_restraints_fc="0",
+        prod_restraints_fc=md_cfg.prod_restraints_fc,
     )
 
 
@@ -345,7 +346,7 @@ def _build_equil_spec(
     eq_cfg = GromacsEquilTaskConfig(
         sys_name=f"{sys_obj.name}_rep{replicate}",
         water=effective_cfg.conditions.water,
-        cpus=_DEFAULT_MD_CPUS,
+        cpus=effective_cfg.md.cpus,
         posre_count=len(posre_pairs),
         minim_flags=minim_flags,
         eq_flags=eq_flags,
@@ -444,7 +445,7 @@ def _build_chunk_spec(
         water=effective_cfg.conditions.water,
         chunk_ns=duration_ns,
         chunk_idx=chunk_idx,
-        cpus=_DEFAULT_MD_CPUS,
+        cpus=effective_cfg.md.cpus,
         posre_count=len(posre_pairs),
         prod_flags=prod_flags,
         maxwarn=maxwarn,
@@ -667,6 +668,17 @@ def _upsert_chunk_row(
         existing.cpt_artifact_key = cpt_key
 
 
+def _collect_grompp_audit_keys(results: Sequence[TaskResult]) -> tuple[str, ...]:
+    audit_keys: list[str] = []
+    seen: set[str] = set()
+    for res in results:
+        for out in res.outputs:
+            if out.logical_name == "grompp_audit" and out.artifact_key not in seen:
+                seen.add(out.artifact_key)
+                audit_keys.append(out.artifact_key)
+    return tuple(audit_keys)
+
+
 def reconcile_dynamics_manifest(
     project_dir: Path,
     store: ArtifactStore,
@@ -731,11 +743,15 @@ def reconcile_dynamics_manifest(
     finally:
         db_engine.dispose()
 
+    audit_keys = _collect_grompp_audit_keys(
+        (*summary.succeeded_results, *summary.failed_results)
+    )
     return DynamicsReconcileResult(
         equilibrated_replicates=eq_done,
         completed_chunks=chunks_done,
         pending_tasks=summary.pending_task_ids,
         failed_tasks=tuple(r.task_id for r in summary.failed_results),
+        grompp_audit_keys=audit_keys,
     )
 
 
@@ -905,6 +921,7 @@ def run_dynamics(
             total_equil_tasks=len(equil_entries),
             total_chunk_tasks=len(chunk_entries),
             completed_chunks=rec.completed_chunks,
+            grompp_audit_keys=rec.grompp_audit_keys,
             manifest_path=manifest_path,
         )
 

@@ -196,6 +196,11 @@ class MdConfig(BaseModel):
     total_time_ns: float = Field(default=100.0, gt=0.0)
     chunk_size_ns: float = Field(default=10.0, gt=0.0)
     replicates: int = Field(default=3, ge=1, le=50)
+    cpus: int = Field(default=8, ge=1, le=64)
+    restraint_forces: tuple[float, ...] = Field(
+        default=EQUIL_RESTRAINT_LADDER_KJ, min_length=1
+    )
+    prod_restraints_fc: str = Field(default="0", min_length=1)
     ligand_charges: Literal["resp", "ashgc", "bcc"] = "resp"
 
     protein_forcefield: str = Field(default="leaprc.protein.ff19SB", min_length=1)
@@ -241,6 +246,10 @@ class MdConfig(BaseModel):
         if self.chunk_size_ns > self.total_time_ns:
             raise ValueError(
                 f"chunk_size_ns ({self.chunk_size_ns}) cannot exceed total_time_ns ({self.total_time_ns})"
+            )
+        if any(fc <= 0.0 for fc in self.restraint_forces):
+            raise ValueError(
+                f"restraint_forces must contain strictly positive force constants, got {self.restraint_forces}"
             )
         return self
 

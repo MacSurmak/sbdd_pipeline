@@ -21,7 +21,6 @@ from sbdd.config import (
     load_membrane_preset,
     resolve_effective_config,
 )
-from sbdd.config.project import EQUIL_RESTRAINT_LADDER_KJ
 from sbdd.config.resolver import JsonNode
 from sbdd.db import (
     DockingPose,
@@ -153,6 +152,19 @@ def _resolve_active_ligand_pose(
     frame: ReceptorFrame,
     lig_state: SubstanceState,
 ) -> tuple[str, str]:
+    if sys_obj.ligand_pose_id is not None:
+        pinned_pose = session.get(StructuralPose, sys_obj.ligand_pose_id)
+        if pinned_pose is None:
+            raise OrchestrationError(
+                f"MdSystem '{sys_obj.name}' points to missing ligand_pose_id={sys_obj.ligand_pose_id}."
+            )
+        key = _require_store_artifact(
+            store,
+            pinned_pose.artifact_key,
+            f"StructuralPose '{pinned_pose.name}'",
+        )
+        return key, pinned_pose.res_name
+
     struct_pose = session.scalar(
         select(StructuralPose)
         .where(
@@ -477,7 +489,7 @@ def _build_md_setup_task_for_system(
         declash_max_move=dec_cfg.max_move,
         declash_jitter=dec_cfg.jitter,
         declash_tol=dec_cfg.tolerance,
-        restraints_fc=EQUIL_RESTRAINT_LADDER_KJ,
+        restraints_fc=md_cfg.restraint_forces,
     )
 
     cfg_hash = compute_param_hash(task_cfg)

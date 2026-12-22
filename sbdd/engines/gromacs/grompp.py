@@ -127,6 +127,8 @@ def run_grompp_audited(
     maxwarn: int,
     audit_jsonl_path: Path,
     timeout_s: int,
+    *,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """
     Executes `gmx grompp` with an explicit integer `-maxwarn`, captures every WARNING
@@ -141,6 +143,7 @@ def run_grompp_audited(
     print(f"[gmx grompp [{stage}] maxwarn={maxwarn}] Exec: {' '.join(cmd)}", flush=True)
     res = subprocess.run(
         cmd,
+        cwd=cwd,
         capture_output=True,
         text=True,
         env=os.environ.copy(),
