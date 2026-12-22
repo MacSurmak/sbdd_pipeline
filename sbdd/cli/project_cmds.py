@@ -68,6 +68,11 @@ from sbdd.orchestration.profile_service import (
     reconcile_profile_manifest,
     run_profile,
 )
+from sbdd.orchestration.md_setup_service import (
+    MD_SETUP_MANIFEST_FILENAME,
+    reconcile_md_setup_manifest,
+    run_md_setup,
+)
 from sbdd.orchestration.param_service import (
     PARAM_MANIFEST_FILENAME,
     reconcile_param_manifest,
@@ -88,6 +93,7 @@ PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
         "tables",
         "profile",
         "param",
+        "md-setup",
         "reconcile",
         "rm",
         "clean",
@@ -252,6 +258,60 @@ def _register_docking_subcommands(
     )
 
 
+def _register_md_setup_subcommand(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    p_md_setup = subparsers.add_parser(
+        "md-setup",
+        help="Build solvated/membrane GROMACS topologies with lazy parametrization and Spectral HMR",
+    )
+    p_md_setup.add_argument(
+        "--systems",
+        nargs="*",
+        default=None,
+        help="Assemble only named MdSystem(s)",
+    )
+    p_md_setup.add_argument(
+        "--target",
+        default=None,
+        help="Assemble only MdSystem(s) belonging to this Target",
+    )
+    p_md_setup.add_argument(
+        "--force",
+        action="store_true",
+        help="Rebuild MdSystem(s) even if already in state='ready'",
+    )
+    p_md_setup.add_argument(
+        "--reparametrize",
+        action="store_true",
+        help="Force recomputation of ligand/cofactor mol2/frcmod topologies",
+    )
+    p_md_setup.add_argument(
+        "--local",
+        action="store_true",
+        help="Execute MD setup locally via NodeRunner instead of Slurm",
+    )
+    p_md_setup.add_argument(
+        "--urgent",
+        action="store_true",
+        help="Submit Slurm jobs to urgent partition",
+    )
+    p_md_setup.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="Inspect pending systems and missing ligand states without launching jobs",
+    )
+    p_md_setup.add_argument(
+        "--wait",
+        action="store_true",
+        help="Wait for Slurm jobs and reconcile automatically",
+    )
+    p_md_setup.add_argument("--nodelist", default=None, help="Slurm --nodelist constraint")
+    p_md_setup.add_argument("--exclude", default=None, help="Slurm --exclude constraint")
+    p_md_setup.add_argument("--config", type=Path, default=None, help="Path to pipeline.yaml")
+
+
 def _register_config_subcommands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
@@ -360,6 +420,7 @@ def register_project_subcommands(
     p_prep.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
     _register_docking_subcommands(subparsers)
+    _register_md_setup_subcommand(subparsers)
 
     p_rec = subparsers.add_parser(
         "reconcile", help="Commit completed Slurm prep or docking receipts into 3NF SQLite"
@@ -367,7 +428,7 @@ def register_project_subcommands(
     p_rec.add_argument(
         "--stage",
         default="auto",
-        choices=("auto", "prep", "docking", "profile", "param"),
+        choices=("auto", "prep", "docking", "profile", "param", "md_setup"),
         help="Stage manifest to reconcile (default: auto-detect)",
     )
     p_rec.add_argument("--manifest", type=Path, default=None, help="Explicit manifest JSON path")
@@ -731,40 +792,57 @@ def _handle_dock_or_redock(
     return 0
 
 
+def _resolve_reconcile_stage(args: argparse.Namespace, proj_dir: Path) -> str:
+    stage = str(args.stage)
+    if stage != "auto":
+        return stage
+    if args.manifest is not None:
+        m_low = args.manifest.name.lower()
+        for token, st_name in (
+            ("md_setup", "md_setup"),
+            ("param", "param"),
+            ("profile", "profile"),
+            ("admet", "profile"),
+            ("dock", "docking"),
+        ):
+            if token in m_low:
+                return st_name
+        return "prep"
+    candidates: list[tuple[float, str]] = []
+    for fname, st_name in (
+        (PREP_MANIFEST_FILENAME, "prep"),
+        (DOCKING_MANIFEST_FILENAME, "docking"),
+        (PROFILE_MANIFEST_FILENAME, "profile"),
+        (PARAM_MANIFEST_FILENAME, "param"),
+        (MD_SETUP_MANIFEST_FILENAME, "md_setup"),
+    ):
+        p_file = proj_dir / fname
+        if p_file.is_file():
+            candidates.append((p_file.stat().st_mtime, st_name))
+    if not candidates:
+        raise FileNotFoundError(
+            f"FATAL: No manifest ({PREP_MANIFEST_FILENAME}, {DOCKING_MANIFEST_FILENAME}, "
+            f"{PROFILE_MANIFEST_FILENAME}, {PARAM_MANIFEST_FILENAME}, or "
+            f"{MD_SETUP_MANIFEST_FILENAME}) found in {proj_dir}."
+        )
+    return max(candidates, key=lambda item: item[0])[1]
+
+
 def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> int:
     pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
     store = open_store_from_pipeline(pipeline_cfg)
     proj_dir = Path.cwd().resolve()
 
-    stage = args.stage
-    if stage == "auto":
-        candidates: list[tuple[float, str]] = []
-        if args.manifest is not None:
-            m_low = args.manifest.name.lower()
-            if "param" in m_low:
-                stage = "param"
-            elif "profile" in m_low or "admet" in m_low:
-                stage = "profile"
-            elif "dock" in m_low:
-                stage = "docking"
-            else:
-                stage = "prep"
-        else:
-            for fname, st_name in (
-                (PREP_MANIFEST_FILENAME, "prep"),
-                (DOCKING_MANIFEST_FILENAME, "docking"),
-                (PROFILE_MANIFEST_FILENAME, "profile"),
-                (PARAM_MANIFEST_FILENAME, "param"),
-            ):
-                p_file = proj_dir / fname
-                if p_file.is_file():
-                    candidates.append((p_file.stat().st_mtime, st_name))
-            if not candidates:
-                raise FileNotFoundError(
-                    f"FATAL: No manifest ({PREP_MANIFEST_FILENAME}, {DOCKING_MANIFEST_FILENAME}, "
-                    f"or {PROFILE_MANIFEST_FILENAME}) found in {proj_dir}."
-                )
-            stage = max(candidates, key=lambda item: item[0])[1]
+    stage = _resolve_reconcile_stage(args, proj_dir)
+
+    if stage == "md_setup":
+        md_rec = reconcile_md_setup_manifest(proj_dir, store, manifest_path=args.manifest)
+        console.print(
+            f"[green]Reconciled MD system setup[/green]: "
+            f"ready={md_rec.ready_systems}, "
+            f"pending={len(md_rec.pending_tasks)}, failed={len(md_rec.failed_tasks)}"
+        )
+        return 1 if md_rec.failed_tasks else 0
 
     if stage == "param":
         pm_rec = reconcile_param_manifest(proj_dir, store, manifest_path=args.manifest)
@@ -1130,6 +1208,120 @@ def _handle_param_command(args: argparse.Namespace, *, console: Console) -> int:
     return 0
 
 
+def _handle_md_setup_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    slurm_engine = SlurmEngine(
+        cluster_config=pipeline_cfg.slurm,
+        nodelist=args.nodelist,
+        exclude=args.exclude,
+    )
+    res = run_md_setup(
+        proj_dir,
+        store,
+        pipeline_cfg,
+        systems=args.systems,
+        target=args.target,
+        force=bool(args.force),
+        reparametrize=bool(args.reparametrize),
+        local=bool(args.local),
+        urgent=bool(args.urgent),
+        dry_run=bool(args.dry_run),
+        pipeline_config_path=args.config,
+        slurm_engine=slurm_engine,
+    )
+    if res.execution_mode == "cache_hit":
+        console.print("[green]No raw MdSystems found to setup. Topologies are up to date![/green]")
+        return 0
+    if res.execution_mode == "dry_run":
+        console.print(
+            f"[cyan]Dry-run md-setup[/cyan]: systems={res.total_systems}, "
+            f"missing_param_states={res.missing_param_states}."
+        )
+        return 0
+    if res.execution_mode == "param_pending" and res.param_result is not None:
+        p_jobs = [sub.slurm_job_id for sub in res.param_result.submitted_jobs]
+        console.print(
+            f"[cyan]Submitted {len(p_jobs)} lazy parametrization Slurm job(s)[/cyan] "
+            f"(jobs={format_job_id_ranges(p_jobs)}, logs={res.param_result.slurm_log_dir})."
+        )
+        if not args.wait or not p_jobs:
+            console.print(
+                "[dim]Re-run 'sbdd md-setup' after 'sbdd reconcile --stage param' completes.[/dim]"
+            )
+            return 0
+        _wait_for_slurm_jobs_live(
+            slurm_engine,
+            p_jobs,
+            cwd=proj_dir,
+            label=f"param:{res.param_result.forcefield}/{res.param_result.charge_method}",
+            console=console,
+        )
+        p_rec = reconcile_param_manifest(
+            proj_dir, store, manifest_path=res.param_result.manifest_path
+        )
+        bad_p = set(p_rec.failed_tasks) | set(p_rec.pending_tasks)
+        if bad_p:
+            _print_slurm_failure_logs(
+                res.param_result.submitted_jobs,
+                failed_or_pending_ids=bad_p,
+                log_dir=res.param_result.slurm_log_dir,
+                console=console,
+            )
+            return 1
+        res = run_md_setup(
+            proj_dir,
+            store,
+            pipeline_cfg,
+            systems=args.systems,
+            target=args.target,
+            force=bool(args.force),
+            reparametrize=False,
+            local=False,
+            urgent=bool(args.urgent),
+            dry_run=False,
+            pipeline_config_path=args.config,
+            slurm_engine=slurm_engine,
+        )
+    if res.execution_mode == "local":
+        console.print(
+            f"[green]MD setup completed locally[/green]: {res.reconciled_systems} system(s) ready."
+        )
+        return 0
+
+    job_ids = [sub.slurm_job_id for sub in res.submitted_jobs]
+    console.print(
+        f"[cyan]Submitted {len(job_ids)} md-setup Slurm job(s)[/cyan] "
+        f"(systems={res.total_systems}, jobs={format_job_id_ranges(job_ids)}, "
+        f"logs={res.slurm_log_dir})."
+    )
+    if args.wait and job_ids:
+        _wait_for_slurm_jobs_live(
+            slurm_engine,
+            job_ids,
+            cwd=proj_dir,
+            label="md-setup",
+            console=console,
+        )
+        rec = reconcile_md_setup_manifest(proj_dir, store, manifest_path=res.manifest_path)
+        console.print(
+            f"[green]Reconciled MD system setup[/green]: "
+            f"ready={rec.ready_systems}, "
+            f"pending={len(rec.pending_tasks)}, failed={len(rec.failed_tasks)}"
+        )
+        bad_ids = set(rec.failed_tasks) | set(rec.pending_tasks)
+        if bad_ids:
+            _print_slurm_failure_logs(
+                res.submitted_jobs,
+                failed_or_pending_ids=bad_ids,
+                log_dir=res.slurm_log_dir,
+                console=console,
+            )
+            return 1
+    return 0
+
+
 def _handle_tree_command(args: argparse.Namespace, *, console: Console) -> int:
     proj_dir = Path.cwd().resolve()
     if args.substance:
@@ -1150,44 +1342,47 @@ def _handle_tree_command(args: argparse.Namespace, *, console: Console) -> int:
     )
     return 0
 
+def _handle_init_command(args: argparse.Namespace, *, console: Console) -> int:
+    res = init_project(args.directory, project_id=args.name, force=args.force)
+    console.print(
+        f"[green]Initialized SBDD v2 project[/green] '{res.project_id}' at {res.project_dir}"
+    )
+    return 0
+
+
+def _handle_status_command(args: argparse.Namespace, *, console: Console) -> int:
+    del args
+    proj_dir = Path.cwd().resolve()
+    snap = get_project_tree_snapshot(proj_dir)
+    render_project_status(snap, project_name=proj_dir.name, console=console)
+    render_slurm_queue_status(query_slurm_queue(), console=console)
+    return 0
+
+
 def handle_project_command(
     args: argparse.Namespace, *, console: Console
 ) -> int:
     """Dispatches v2 project lifecycle, import, prep, dock, redock, reconcile, and tables CLI commands."""
-    if args.subcommand == "init":
-        res = init_project(args.directory, project_id=args.name, force=args.force)
-        console.print(
-            f"[green]Initialized SBDD v2 project[/green] '{res.project_id}' at {res.project_dir}"
-        )
-        return 0
-    if args.subcommand == "add":
-        return _handle_add_command(args, console=console)
-    if args.subcommand == "prep":
-        return _handle_prep_command(args, console=console)
     if args.subcommand in ("dock", "redock"):
         return _handle_dock_or_redock(
             args, is_redock=(args.subcommand == "redock"), console=console
         )
-    if args.subcommand == "reconcile":
-        return _handle_reconcile_command(args, console=console)
-    if args.subcommand == "config":
-        return _handle_config_command(args, console=console)
-    if args.subcommand == "tables":
-        return _handle_tables_command(args, console=console)
-    if args.subcommand == "profile":
-        return _handle_profile_command(args, console=console)
-    if args.subcommand == "param":
-        return _handle_param_command(args, console=console)
-    if args.subcommand == "tree":
-        return _handle_tree_command(args, console=console)
-    if args.subcommand == "rm":
-        return _handle_rm_command(args, console=console)
-    if args.subcommand == "clean":
-        return _handle_clean_command(args, console=console)
-    if args.subcommand == "status":
-        proj_dir = Path.cwd().resolve()
-        snap = get_project_tree_snapshot(proj_dir)
-        render_project_status(snap, project_name=proj_dir.name, console=console)
-        render_slurm_queue_status(query_slurm_queue(), console=console)
-        return 0
-    raise RuntimeError(f"Unhandled subcommand: {args.subcommand!r}")
+    handlers = {
+        "init": _handle_init_command,
+        "add": _handle_add_command,
+        "prep": _handle_prep_command,
+        "reconcile": _handle_reconcile_command,
+        "config": _handle_config_command,
+        "tables": _handle_tables_command,
+        "profile": _handle_profile_command,
+        "param": _handle_param_command,
+        "md-setup": _handle_md_setup_command,
+        "tree": _handle_tree_command,
+        "rm": _handle_rm_command,
+        "clean": _handle_clean_command,
+        "status": _handle_status_command,
+    }
+    handler = handlers.get(str(args.subcommand))
+    if handler is None:
+        raise RuntimeError(f"Unhandled subcommand: {args.subcommand!r}")
+    return handler(args, console=console)
