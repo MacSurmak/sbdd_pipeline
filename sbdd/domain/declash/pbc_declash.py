@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-MODULE: workers.membrane.declash
+MODULE: sbdd.domain.declash.pbc_declash
 =========================================================================================
 ARCHITECTURAL ROLE & PHYSICAL INVARIANT:
   Rigid-body molecular de-clasher for GROMACS membrane/solvent systems that prevents
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import importlib
 import json
 import math
 import os
@@ -29,10 +30,16 @@ from pathlib import Path
 import re
 import socket
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, Final, List, Tuple
 
 import numpy as np
-import parmed as pmd
+
+_MIN_GRO_LINES: Final[int] = 3
+_MIN_MOLECULE_PARTS: Final[int] = 2
+_MIN_DIST_SQ_TOL: Final[float] = 1e-16
+_MIN_UNIT_DIST_TOL: Final[float] = 1e-6
+_MIN_MOVE_NORM_TOL: Final[float] = 1e-12
+_SCALE_EPS: Final[float] = 1e-8
 
 
 def read_text_with_includes(path: Path, max_depth: int) -> str:
@@ -69,7 +76,7 @@ def read_gro(
 ) -> Tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Reads a GROMACS `.gro` file into `(title, coords[n,3], resid[n], resname[n], atomname[n], box[3])`."""
     lines = path.read_text(errors="ignore").splitlines()
-    if len(lines) < 3:
+    if len(lines) < _MIN_GRO_LINES:
         raise ValueError(f"{path} does not look like a .gro file.")
     title = lines[0].rstrip("\n")
     nat = int(lines[1].strip())
@@ -180,7 +187,7 @@ def parse_molecules(top_text: str) -> List[Tuple[str, int]]:
         s = l_str.strip()
         if s and (not s.startswith(";")) and (not s.startswith("#")):
             parts = s.split()
-            if len(parts) >= 2:
+            if len(parts) >= _MIN_MOLECULE_PARTS:
                 out.append((parts[0], int(float(parts[1]))))
         i += 1
     if not out:
@@ -315,16 +322,167 @@ def find_clashes(
                     d = min_image(pos[jj] - pos[ii], L)
                     r2 = float(d.dot(d))
                     if r2 < c2:
-                        r = math.sqrt(r2) if r2 > 1e-16 else 0.0
+                        r = math.sqrt(r2) if r2 > _MIN_DIST_SQ_TOL else 0.0
                         uvec = (
                             d / r
-                            if r > 1e-6
+                            if r > _MIN_UNIT_DIST_TOL
                             else np.array([1.0, 0.0, 0.0], dtype=np.float64)
                         )
                         out.append((int(idxs[ii]), int(idxs[jj]), uvec, float(r)))
                         if len(out) >= max_pairs:
                             return out
     return out
+
+
+def _resolve_declash_telemetry_context() -> tuple[str, int, str, str]:
+    master_ip = (
+        os.environ["MASTER_IP"].strip()
+        if ("MASTER_IP" in os.environ and os.environ["MASTER_IP"].strip())
+        else ""
+    )
+    udp_port = (
+        int(os.environ["UDP_PORT"].strip())
+        if ("UDP_PORT" in os.environ and os.environ["UDP_PORT"].strip().isdigit())
+        else 0
+    )
+    if "SLURM_NODENAME" in os.environ and os.environ["SLURM_NODENAME"].strip():
+        node_name = os.environ["SLURM_NODENAME"].strip()
+    elif "SLURMD_NODENAME" in os.environ and os.environ["SLURMD_NODENAME"].strip():
+        node_name = os.environ["SLURMD_NODENAME"].strip()
+    else:
+        node_name = socket.gethostname().split(".")[0]
+
+    if "NXF_TASK_NAME" in os.environ and os.environ["NXF_TASK_NAME"].strip():
+        task_id = os.environ["NXF_TASK_NAME"].strip()
+    elif "SLURM_JOB_NAME" in os.environ and os.environ["SLURM_JOB_NAME"].strip():
+        j_id = (
+            os.environ["SLURM_JOB_ID"].strip()
+            if "SLURM_JOB_ID" in os.environ
+            else "0"
+        )
+        task_id = f"{os.environ['SLURM_JOB_NAME'].strip()} (#{j_id})"
+    else:
+        task_id = f"declash_{os.getpid()}"
+    return master_ip, udp_port, node_name, task_id
+
+
+def _emit_declash_udp(
+    udp_sock: socket.socket,
+    master_ip: str,
+    udp_port: int,
+    node_name: str,
+    task_id: str,
+    t_start: float,
+    niter: int,
+    step_i: int,
+    n_clashes: int,
+    event: str,
+) -> None:
+    if not (master_ip and udp_port > 0):
+        return
+    elapsed = max(0.001, time.monotonic() - t_start)
+    rate = step_i / elapsed if step_i > 0 else 0.0
+    payload = {
+        "tool": "declash",
+        "task": task_id,
+        "session_id": f"declash_{task_id}",
+        "stage": f"clashes:{n_clashes}",
+        "node": node_name,
+        "event": event,
+        "step": step_i,
+        "total": niter,
+        "dt_ps": None,
+        "unit": "it",
+        "hardware": {"cpu": {"allocated_cores": 1}},
+        "performance": {"elapsed_s": round(elapsed, 1)},
+        "display_step": step_i,
+        "display_total": niter,
+        "step_info": f"[cyan]{step_i}/{niter} it[/cyan] [dim](clashes: {n_clashes})[/dim]",
+        "speed": f"{rate:>5.1f} it/s" if rate > 0 else "-- it/s",
+        "eta": (
+            f"{int((niter - step_i) / rate)}s"
+            if rate > 0 and step_i < niter
+            else "done"
+        ),
+    }
+    udp_sock.sendto(json.dumps(payload).encode("utf-8"), (master_ip, udp_port))
+
+
+def _cap_displacement(
+    mid: int,
+    d: np.ndarray,
+    moved: np.ndarray,
+    mobile_mol: np.ndarray,
+    max_move: float,
+) -> np.ndarray:
+    if not mobile_mol[mid]:
+        return np.zeros(3, dtype=np.float64)
+    trial = moved[mid] + d
+    if np.linalg.norm(trial) <= max_move:
+        return d
+    rem = max_move - float(np.linalg.norm(moved[mid]))
+    if rem <= 0:
+        return np.zeros(3, dtype=np.float64)
+    dn = float(np.linalg.norm(d))
+    if dn < _MIN_MOVE_NORM_TOL:
+        return np.zeros(3, dtype=np.float64)
+    return d * (rem / dn)
+
+
+def _apply_clash_iteration(
+    coords: np.ndarray,
+    clashes: List[Tuple[int, int, np.ndarray, float]],
+    mol_slices: List[slice],
+    atom_molid: np.ndarray,
+    mobile_mol: np.ndarray,
+    restrict_xy_mol: np.ndarray,
+    cutoff: float,
+    damping: float,
+    max_move: float,
+    tolerance: float,
+    rng: np.random.Generator,
+) -> int:
+    moved = np.zeros((len(mol_slices), 3), dtype=np.float64)
+    applied = 0
+    for ai, aj, uvec, r in clashes:
+        mi = int(atom_molid[ai])
+        mj = int(atom_molid[aj])
+        if (not mobile_mol[mi]) and (not mobile_mol[mj]):
+            continue
+        if r < tolerance:
+            uvec = rng.normal(size=3)
+            uvec /= np.linalg.norm(uvec) + _MIN_MOVE_NORM_TOL
+
+        push = (cutoff - r) * damping
+        if push <= 0:
+            continue
+
+        if mobile_mol[mi] and mobile_mol[mj]:
+            di = -0.5 * push * uvec
+            dj = +0.5 * push * uvec
+        elif mobile_mol[mi]:
+            di = -push * uvec
+            dj = np.zeros(3, dtype=np.float64)
+        else:
+            di = np.zeros(3, dtype=np.float64)
+            dj = +push * uvec
+
+        di = _cap_displacement(mi, di, moved, mobile_mol, max_move)
+        dj = _cap_displacement(mj, dj, moved, mobile_mol, max_move)
+        if restrict_xy_mol[mi]:
+            di[2] = 0.0
+        if restrict_xy_mol[mj]:
+            dj[2] = 0.0
+
+        if np.any(di):
+            coords[mol_slices[mi]] += di
+            moved[mi] += di
+            applied += 1
+        if np.any(dj):
+            coords[mol_slices[mj]] += dj
+            moved[mj] += dj
+            applied += 1
+    return applied
 
 
 def declash_sequential(
@@ -353,177 +511,91 @@ def declash_sequential(
     mol_slices = [slice(m.start, m.end) for m in mol_ranges]
     coords = wrap_molecules(coords.astype(np.float64), L, mol_slices)
 
-    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    master_ip = (
-        os.environ["MASTER_IP"].strip()
-        if ("MASTER_IP" in os.environ and os.environ["MASTER_IP"].strip())
-        else ""
-    )
-    udp_port = (
-        int(os.environ["UDP_PORT"].strip())
-        if ("UDP_PORT" in os.environ and os.environ["UDP_PORT"].strip().isdigit())
-        else 0
-    )
-
-    if "SLURM_NODENAME" in os.environ and os.environ["SLURM_NODENAME"].strip():
-        node_name = os.environ["SLURM_NODENAME"].strip()
-    elif "SLURMD_NODENAME" in os.environ and os.environ["SLURMD_NODENAME"].strip():
-        node_name = os.environ["SLURMD_NODENAME"].strip()
-    else:
-        node_name = socket.gethostname().split(".")[0]
-
-    if "NXF_TASK_NAME" in os.environ and os.environ["NXF_TASK_NAME"].strip():
-        task_id = os.environ["NXF_TASK_NAME"].strip()
-    elif "SLURM_JOB_NAME" in os.environ and os.environ["SLURM_JOB_NAME"].strip():
-        j_id = (
-            os.environ["SLURM_JOB_ID"].strip()
-            if "SLURM_JOB_ID" in os.environ
-            else "0"
-        )
-        task_id = f"{os.environ['SLURM_JOB_NAME'].strip()} (#{j_id})"
-    else:
-        task_id = f"declash_{os.getpid()}"
-
+    master_ip, udp_port, node_name, task_id = _resolve_declash_telemetry_context()
     t_start = time.monotonic()
 
-    def _emit_declash_udp(step_i: int, n_clashes: int, event: str) -> None:
-        elapsed = max(0.001, time.monotonic() - t_start)
-        rate = step_i / elapsed if step_i > 0 else 0.0
-        payload = {
-            "tool": "declash",
-            "task": task_id,
-            "session_id": f"declash_{task_id}",
-            "stage": f"clashes:{n_clashes}",
-            "node": node_name,
-            "event": event,
-            "step": step_i,
-            "total": niter,
-            "dt_ps": None,
-            "unit": "it",
-            "hardware": {"cpu": {"allocated_cores": 1}},
-            "performance": {"elapsed_s": round(elapsed, 1)},
-            "display_step": step_i,
-            "display_total": niter,
-            "step_info": f"[cyan]{step_i}/{niter} it[/cyan] [dim](clashes: {n_clashes})[/dim]",
-            "speed": f"{rate:>5.1f} it/s" if rate > 0 else "-- it/s",
-            "eta": (
-                f"{int((niter - step_i) / rate)}s"
-                if rate > 0 and step_i < niter
-                else "done"
-            ),
-        }
-        if master_ip and udp_port > 0:
-            udp_sock.sendto(
-                json.dumps(payload).encode("utf-8"), (master_ip, udp_port)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
+        for it in range(niter):
+            clashes = find_clashes(
+                coords,
+                L,
+                atom_molid,
+                atomname,
+                cutoff,
+                max_pairs=max_pairs,
+                heavy_only=heavy_only,
             )
-
-    for it in range(niter):
-        clashes = find_clashes(
-            coords,
-            L,
-            atom_molid,
-            atomname,
-            cutoff,
-            max_pairs=max_pairs,
-            heavy_only=heavy_only,
-        )
-        _emit_declash_udp(it + 1, len(clashes), "update")
-        if not clashes:
-            _emit_declash_udp(niter, 0, "exit")
-            if verbose:
-                print(f"iter {it:3d}: clashes=0")
-            return coords, {
-                "cutoff_nm": float(cutoff),
-                "iterations": float(it),
-                "final_clashes": 0.0,
-            }
-
-        clashes.sort(key=lambda x: x[3])
-        worst_r = clashes[0][3]
-        moved = np.zeros((nmol, 3), dtype=np.float64)
-        applied = 0
-
-        def cap(mid: int, d: np.ndarray) -> np.ndarray:
-            if not mobile_mol[mid]:
-                return np.zeros(3, dtype=np.float64)
-            trial = moved[mid] + d
-            if np.linalg.norm(trial) <= max_move:
-                return d
-            rem = max_move - float(np.linalg.norm(moved[mid]))
-            if rem <= 0:
-                return np.zeros(3, dtype=np.float64)
-            dn = float(np.linalg.norm(d))
-            if dn < 1e-12:
-                return np.zeros(3, dtype=np.float64)
-            return d * (rem / dn)
-
-        for ai, aj, uvec, r in clashes:
-            mi = int(atom_molid[ai])
-            mj = int(atom_molid[aj])
-            if (not mobile_mol[mi]) and (not mobile_mol[mj]):
-                continue
-            if r < tolerance:
-                uvec = rng.normal(size=3)
-                uvec /= np.linalg.norm(uvec) + 1e-12
-
-            push = (cutoff - r) * damping
-            if push <= 0:
-                continue
-
-            if mobile_mol[mi] and mobile_mol[mj]:
-                di = -0.5 * push * uvec
-                dj = +0.5 * push * uvec
-            elif mobile_mol[mi]:
-                di = -push * uvec
-                dj = np.zeros(3, dtype=np.float64)
-            else:
-                di = np.zeros(3, dtype=np.float64)
-                dj = +push * uvec
-
-            di = cap(mi, di)
-            dj = cap(mj, dj)
-            if restrict_xy_mol[mi]:
-                di[2] = 0.0
-            if restrict_xy_mol[mj]:
-                dj[2] = 0.0
-
-            if np.any(di):
-                coords[mol_slices[mi]] += di
-                moved[mi] += di
-                applied += 1
-            if np.any(dj):
-                coords[mol_slices[mj]] += dj
-                moved[mj] += dj
-                applied += 1
-
-        coords = wrap_molecules(coords, L, mol_slices)
-
-        if verbose:
-            print(
-                f"iter {it:3d}: clashes={len(clashes):6d} applied={applied:6d} worst={worst_r:8.4f} nm"
+            _emit_declash_udp(
+                udp_sock, master_ip, udp_port, node_name, task_id, t_start, niter, it + 1, len(clashes), "update"
             )
+            if not clashes:
+                _emit_declash_udp(
+                    udp_sock, master_ip, udp_port, node_name, task_id, t_start, niter, niter, 0, "exit"
+                )
+                if verbose:
+                    print(f"iter {it:3d}: clashes=0")
+                return coords, {
+                    "cutoff_nm": float(cutoff),
+                    "iterations": float(it),
+                    "final_clashes": 0.0,
+                }
 
-        if applied == 0:
-            jitter = rng.normal(size=(nmol, 3)) * jitter_val
-            jitter[~mobile_mol] = 0.0
-            jitter[restrict_xy_mol, 2] = 0.0
-            for mid in range(nmol):
-                if mobile_mol[mid]:
-                    coords[mol_slices[mid]] += jitter[mid]
+            clashes.sort(key=lambda x: x[3])
+            worst_r = clashes[0][3]
+            applied = _apply_clash_iteration(
+                coords,
+                clashes,
+                mol_slices,
+                atom_molid,
+                mobile_mol,
+                restrict_xy_mol,
+                cutoff,
+                damping,
+                max_move,
+                tolerance,
+                rng,
+            )
             coords = wrap_molecules(coords, L, mol_slices)
 
-    final = find_clashes(
-        coords, L, atom_molid, atomname, cutoff, max_pairs=500000, heavy_only=heavy_only
-    )
-    _emit_declash_udp(niter, len(final), "exit")
-    return coords, {
-        "cutoff_nm": float(cutoff),
-        "iterations": float(niter),
-        "final_clashes": float(len(final)),
-    }
+            if verbose:
+                print(
+                    f"iter {it:3d}: clashes={len(clashes):6d} applied={applied:6d} worst={worst_r:8.4f} nm"
+                )
+
+            if applied == 0:
+                jitter = rng.normal(size=(nmol, 3)) * jitter_val
+                jitter[~mobile_mol] = 0.0
+                jitter[restrict_xy_mol, 2] = 0.0
+                for mid in range(nmol):
+                    if mobile_mol[mid]:
+                        coords[mol_slices[mid]] += jitter[mid]
+                coords = wrap_molecules(coords, L, mol_slices)
+
+        final = find_clashes(
+            coords, L, atom_molid, atomname, cutoff, max_pairs=500000, heavy_only=heavy_only
+        )
+        _emit_declash_udp(
+            udp_sock, master_ip, udp_port, node_name, task_id, t_start, niter, niter, len(final), "exit"
+        )
+        return coords, {
+            "cutoff_nm": float(cutoff),
+            "iterations": float(niter),
+            "final_clashes": float(len(final)),
+        }
+
+def _count_dry_topology_atoms(dry_top: Path) -> int:
+    if not dry_top.exists() or dry_top.stat().st_size == 0:
+        raise FileNotFoundError(
+            f"FATAL: Dry topology file missing or empty: {dry_top}"
+        )
+    pmd_mod = importlib.import_module("parmed")
+    n_dry_atoms = len(pmd_mod.load_file(str(dry_top)).atoms)
+    if n_dry_atoms <= 0:
+        raise ValueError(f"FATAL: Dry topology {dry_top} resolved to 0 atoms!")
+    return int(n_dry_atoms)
 
 
-def main() -> None:
+def _build_declash_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("-f", "--gro", required=True, type=Path)
     ap.add_argument("-p", "--top", required=True, type=Path)
@@ -544,7 +616,11 @@ def main() -> None:
     ap.add_argument("--restrict-xy-moltype", action="append", default=[])
     ap.add_argument("--report", type=Path, default=None)
     ap.add_argument("-v", "--verbose", action="store_true")
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> None:
+    args = _build_declash_parser().parse_args()
 
     title, coords, resid, resname, atomname, box = read_gro(args.gro)
 
@@ -557,7 +633,7 @@ def main() -> None:
     bbox_center = 0.5 * (coords.min(axis=0) + coords.max(axis=0))
     coords = coords + (0.5 * box - bbox_center)
 
-    if args.scale and abs(args.scale - 1.0) > 1e-8:
+    if args.scale and abs(args.scale - 1.0) > _SCALE_EPS:
         sc = float(args.scale)
         center = box / 2.0
         coords = wrap_molecules(coords, box, mol_slices)
@@ -574,13 +650,7 @@ def main() -> None:
 
     mobile = np.ones(len(mol_ranges), dtype=bool)
     if args.dry_top is not None:
-        if not args.dry_top.exists() or args.dry_top.stat().st_size == 0:
-            raise FileNotFoundError(
-                f"FATAL: Dry topology file missing or empty: {args.dry_top}"
-            )
-        n_dry_atoms = len(pmd.load_file(str(args.dry_top)).atoms)
-        if n_dry_atoms <= 0:
-            raise ValueError(f"FATAL: Dry topology {args.dry_top} resolved to 0 atoms!")
+        n_dry_atoms = _count_dry_topology_atoms(args.dry_top)
         for mid, m in enumerate(mol_ranges):
             if m.end <= n_dry_atoms:
                 mobile[mid] = False

@@ -1,6 +1,6 @@
 """
 =========================================================================================
-MODULE: workers.amber.spectral_hmr
+MODULE: sbdd.domain.hmr.spectral_hmr
 =========================================================================================
 ARCHITECTURAL ROLE:
   Implements Spectral Constrained-Hessian Minimax Hydrogen Mass Repartitioning
@@ -21,19 +21,25 @@ PHYSICAL INVARIANTS:
 =========================================================================================
 """
 
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
 import hashlib
 import json
 import math
-from collections import defaultdict
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, TypeAlias
+from typing import TYPE_CHECKING, Final, TypeAlias
 
 import numpy as np
-import parmed as pmd
-from core.chem.constants import WATER_RESIDUES
 from numpy.typing import NDArray
 from scipy.optimize import minimize
+
+from sbdd.domain.chem.constants import WATER_RESIDUES
+
+if TYPE_CHECKING:
+    import parmed as pmd
 
 # GROMACS internal units: nm, ps, kJ/mol, Da (1 kJ/mol == 1 Da * nm^2 / ps^2).
 KB_KJ_MOL_K: Final[float] = 0.00831446261815324
@@ -47,6 +53,21 @@ QUANT_EPS: Final[float] = 1.0e-9
 LSE_BETA_ALPHA: Final[float] = 400.0
 MASS_CONSERVATION_TOL_DA: Final[float] = 1.0e-4
 MASS_BOUND_TOL_DA: Final[float] = 1.0e-6
+_MIN_PHYSICAL_H_MASS_DA: Final[float] = 1.008
+_MIN_HEAVY_MASS_FLOOR_DA: Final[float] = 4.5
+_MAX_LINCS_THETA_DEG: Final[float] = 30.0
+_MIN_DIHEDRAL_K_KJ: Final[float] = 1.0e-12
+_MIN_RESIDUE_ATOMS: Final[int] = 2
+_MAX_LABEL_PREVIEW_ATOMS: Final[int] = 3
+_MIN_XH_BOND_NORM_NM: Final[float] = 1.0e-6
+_MIN_EIGENVALUE_TOL: Final[float] = 1.0e-6
+_MIN_ALPHA_TOL: Final[float] = 1.0e-12
+_LEAPFROG_STABILITY_LIMIT: Final[float] = 2.0
+_MIN_ANHARMONIC_ALPHA: Final[float] = 1.0e-6
+_BOTTLENECK_AMP_THRESHOLD: Final[float] = 0.05
+_MIN_OMEGA_CERT_TOL: Final[float] = 1.0e-9
+_HYDROGEN_MASS_CEILING_DA: Final[float] = 1.5
+_COORDS_NDIM: Final[int] = 2
 
 FloatArray: TypeAlias = NDArray[np.float64]
 IntArray: TypeAlias = NDArray[np.int32]
@@ -95,12 +116,12 @@ class SpectralHmrConfig:
             raise ValueError(
                 f"FATAL: SpectralHmrConfig.temperature_k must be > 0, got {self.temperature_k}!"
             )
-        if self.min_h_mass < 1.008 or self.min_h_mass >= self.max_h_mass:
+        if self.min_h_mass < _MIN_PHYSICAL_H_MASS_DA or self.min_h_mass >= self.max_h_mass:
             raise ValueError(
                 f"FATAL: SpectralHmrConfig.min_h_mass ({self.min_h_mass}) must satisfy "
                 f"1.008 <= min_h_mass < max_h_mass ({self.max_h_mass})!"
             )
-        if self.heavy_mass_floor < 4.5:
+        if self.heavy_mass_floor < _MIN_HEAVY_MASS_FLOOR_DA:
             raise ValueError(
                 f"FATAL: SpectralHmrConfig.heavy_mass_floor ({self.heavy_mass_floor}) must be >= 4.5 Da!"
             )
@@ -108,7 +129,7 @@ class SpectralHmrConfig:
             raise ValueError(
                 f"FATAL: SpectralHmrConfig.rayleigh_c_tail ({self.rayleigh_c_tail}) must be > 0!"
             )
-        if self.lincs_theta_crit_deg <= 0.0 or self.lincs_theta_crit_deg >= 30.0:
+        if self.lincs_theta_crit_deg <= 0.0 or self.lincs_theta_crit_deg >= _MAX_LINCS_THETA_DEG:
             raise ValueError(
                 f"FATAL: SpectralHmrConfig.lincs_theta_crit_deg ({self.lincs_theta_crit_deg}) "
                 "must lie strictly within (0, 30) degrees!"
@@ -223,21 +244,26 @@ def _extract_dihedral_terms(
 ) -> list[tuple[float, int, float]]:
     """Extracts (k_kj, periodicity, phase_rad) tuples from a ParmEd dihedral type."""
     terms: list[pmd.DihedralType] = (
-        list(dtype) if isinstance(dtype, pmd.DihedralTypeList) else [dtype]
+        list(dtype) if isinstance(dtype, Sequence) else [dtype]
     )
     out: list[tuple[float, int, float]] = []
     for dt in terms:
         k_kj = float(dt.phi_k) * KCAL_TO_KJ
-        if abs(k_kj) > 1.0e-12:
+        if abs(k_kj) > _MIN_DIHEDRAL_K_KJ:
             out.append((k_kj, round(float(dt.per)), math.radians(float(dt.phase))))
     return out
 
 
-def _extract_unique_templates(
-    struct: pmd.Structure,
-    coords_nm_all: FloatArray,
-) -> list[FragmentTemplate]:
-    """Partitions a ParmEd Structure into unique non-water, H-bearing residue templates."""
+@dataclass(frozen=True)
+class _TopologyIndex:
+    adj: list[list[int]]
+    bonds_by_atom: dict[int, list[tuple[int, int, float, float]]]
+    angles_by_atom: dict[int, list[tuple[int, int, int, float, float]]]
+    dih_by_atom: dict[int, list[tuple[int, int, int, int, float, int, float]]]
+    res_atoms: dict[int, list[int]]
+
+
+def _index_structure_topology(struct: pmd.Structure) -> _TopologyIndex:
     n_atoms = len(struct.atoms)
     adj: list[list[int]] = [[] for _ in range(n_atoms)]
     bonds_by_atom: dict[int, list[tuple[int, int, float, float]]] = defaultdict(list)
@@ -289,27 +315,178 @@ def _extract_unique_templates(
             raise ValueError(f"FATAL: Atom {a.idx + 1} ({a.name}) has no parent residue!")
         res_atoms[int(a.residue.idx)].append(int(a.idx))
 
+    return _TopologyIndex(
+        adj=adj,
+        bonds_by_atom=bonds_by_atom,
+        angles_by_atom=angles_by_atom,
+        dih_by_atom=dih_by_atom,
+        res_atoms=res_atoms,
+    )
+
+
+def _collect_fragment_bonds(
+    struct: pmd.Structure,
+    topo: _TopologyIndex,
+    frag_globals: list[int],
+    frag_set: set[int],
+    g2l: dict[int, int],
+) -> tuple[list[tuple[int, int, float, float]], list[tuple[int, int, float]]]:
+    frag_bonds_seen: set[tuple[int, int]] = set()
+    frag_bonds: list[tuple[int, int, float, float]] = []
+    xh_bonds: list[tuple[int, int, float]] = []
+    for g in frag_globals:
+        for bi, bj, bk, br0 in topo.bonds_by_atom[g]:
+            if bi in frag_set and bj in frag_set:
+                bkey = (bi, bj) if bi < bj else (bj, bi)
+                if bkey not in frag_bonds_seen:
+                    frag_bonds_seen.add(bkey)
+                    li = g2l[bi]
+                    lj = g2l[bj]
+                    frag_bonds.append((li, lj, bk, br0))
+                    zi = int(struct.atoms[bi].atomic_number)
+                    zj = int(struct.atoms[bj].atomic_number)
+                    if zi == 1 and zj > 1:
+                        xh_bonds.append((lj, li, br0))
+                    elif zj == 1 and zi > 1:
+                        xh_bonds.append((li, lj, br0))
+    return frag_bonds, xh_bonds
+
+
+def _collect_fragment_terms(
+    struct: pmd.Structure,
+    topo: _TopologyIndex,
+    frag_globals: list[int],
+    g2l: dict[int, int],
+) -> tuple[
+    list[tuple[int, int, float, float]],
+    list[tuple[int, int, float]],
+    list[tuple[int, int, int, float, float]],
+    list[tuple[int, int, int, int, float, int, float]],
+]:
+    frag_set = set(frag_globals)
+    frag_bonds, xh_bonds = _collect_fragment_bonds(
+        struct, topo, frag_globals, frag_set, g2l
+    )
+
+    frag_angles_seen: set[tuple[int, int, int]] = set()
+    frag_angles: list[tuple[int, int, int, float, float]] = []
+    for g in frag_globals:
+        for ai, aj, ak, akf, ath0 in topo.angles_by_atom[g]:
+            if ai in frag_set and aj in frag_set and ak in frag_set:
+                akey = (min(ai, ak), aj, max(ai, ak))
+                if akey not in frag_angles_seen:
+                    frag_angles_seen.add(akey)
+                    frag_angles.append((g2l[ai], g2l[aj], g2l[ak], akf, ath0))
+
+    frag_dih_seen: set[tuple[int, int, int, int, int, float, float]] = set()
+    frag_dihedrals: list[tuple[int, int, int, int, float, int, float]] = []
+    for g in frag_globals:
+        for di, dj, dk, dl, dkf, dper, dph in topo.dih_by_atom[g]:
+            if di in frag_set and dj in frag_set and dk in frag_set and dl in frag_set:
+                dkey = (di, dj, dk, dl, dper, round(dph, 4), round(dkf, 4))
+                if dkey not in frag_dih_seen:
+                    frag_dih_seen.add(dkey)
+                    frag_dihedrals.append((g2l[di], g2l[dj], g2l[dk], g2l[dl], dkf, dper, dph))
+
+    return frag_bonds, xh_bonds, frag_angles, frag_dihedrals
+
+
+def _build_heavy_groups(
+    struct: pmd.Structure,
+    frag_globals: list[int],
+    core_locals: tuple[int, ...],
+    frag_bonds: list[tuple[int, int, float, float]],
+    xh_bonds: list[tuple[int, int, float]],
+) -> tuple[HeavyGroupSpec, ...]:
+    local_adj: dict[int, list[int]] = defaultdict(list)
+    for li, lj, _bk, _br0 in frag_bonds:
+        local_adj[li].append(lj)
+        local_adj[lj].append(li)
+
+    h_by_heavy: dict[int, list[tuple[int, float]]] = defaultdict(list)
+    for hv, hi, r0 in xh_bonds:
+        h_by_heavy[hv].append((hi, r0))
+
+    core_local_set = set(core_locals)
+    groups_map: dict[
+        tuple[str, int, int, tuple[str, ...], tuple[str, ...]], list[int]
+    ] = defaultdict(list)
+    for hv, h_list in sorted(h_by_heavy.items()):
+        if hv not in core_local_set:
+            continue
+        hv_atom = struct.atoms[frag_globals[hv]]
+        hv_type = str(hv_atom.type)
+        hv_z = int(hv_atom.atomic_number)
+        nb_heavy_types = tuple(
+            sorted(
+                str(struct.atoms[frag_globals[nb]].type)
+                for nb in local_adj[hv]
+                if int(struct.atoms[frag_globals[nb]].atomic_number) > 1
+            )
+        )
+        h_types = tuple(
+            sorted(str(struct.atoms[frag_globals[hi]].type) for hi, _r0 in h_list)
+        )
+        g_sig = (hv_type, hv_z, len(h_list), h_types, nb_heavy_types)
+        groups_map[g_sig].append(hv)
+
+    heavy_groups: list[HeavyGroupSpec] = []
+    for g_sig, hv_list in groups_map.items():
+        hv_type, hv_z, n_h, _h_types, _nb_types = g_sig
+        r0_min = min(r0 for hv in hv_list for _hi, r0 in h_by_heavy[hv])
+        names_preview = ",".join(
+            str(struct.atoms[frag_globals[hv]].name)
+            for hv in hv_list[:_MAX_LABEL_PREVIEW_ATOMS]
+        )
+        suffix = "..." if len(hv_list) > _MAX_LABEL_PREVIEW_ATOMS else ""
+        label = f"{hv_type}({names_preview}{suffix};{n_h}H)"
+        h_per_heavy = tuple(
+            tuple(hi for hi, _r0 in h_by_heavy[hv]) for hv in hv_list
+        )
+        heavy_groups.append(
+            HeavyGroupSpec(
+                label=label,
+                heavy_type=hv_type,
+                heavy_z=hv_z,
+                n_h=n_h,
+                r0_min_nm=r0_min,
+                heavy_locals=tuple(hv_list),
+                h_locals_per_heavy=h_per_heavy,
+                base_heavy_mass=float(struct.atoms[frag_globals[hv_list[0]]].mass),
+                base_h_mass=float(
+                    struct.atoms[frag_globals[h_by_heavy[hv_list[0]][0][0]]].mass
+                ),
+            )
+        )
+    return tuple(heavy_groups)
+
+
+def _extract_unique_templates(
+    struct: pmd.Structure,
+    coords_nm_all: FloatArray,
+) -> list[FragmentTemplate]:
+    """Partitions a ParmEd Structure into unique non-water, H-bearing residue templates."""
+    topo = _index_structure_topology(struct)
     sig_order: list[str] = []
     tpl_instances: dict[str, list[tuple[tuple[int, int], ...]]] = {}
     tpl_proto: dict[str, FragmentTemplate] = {}
 
-    for _res_idx, core_globals in sorted(res_atoms.items()):
+    for _res_idx, core_globals in sorted(topo.res_atoms.items()):
         first_atom = struct.atoms[core_globals[0]]
         res_name = str(first_atom.residue.name).strip().upper()
-        if res_name in WATER_RESIDUES or len(core_globals) < 2:
+        if res_name in WATER_RESIDUES or len(core_globals) < _MIN_RESIDUE_ATOMS:
             continue
 
         core_set = set(core_globals)
-        has_h = any(int(struct.atoms[g].atomic_number) == 1 for g in core_globals)
-        if not has_h:
+        if not any(int(struct.atoms[g].atomic_number) == 1 for g in core_globals):
             continue
 
         cap_set: set[int] = set()
         for g in core_globals:
-            for nb in adj[g]:
+            for nb in topo.adj[g]:
                 if nb not in core_set and int(struct.atoms[nb].atomic_number) > 0:
                     cap_set.add(nb)
-                    for nb2 in adj[nb]:
+                    for nb2 in topo.adj[nb]:
                         z2 = int(struct.atoms[nb2].atomic_number)
                         if nb2 not in core_set and z2 in (1, 8):
                             cap_set.add(nb2)
@@ -317,51 +494,14 @@ def _extract_unique_templates(
         frag_globals = sorted(
             g for g in core_globals if int(struct.atoms[g].atomic_number) > 0
         ) + sorted(cap_set)
-        frag_set = set(frag_globals)
         g2l: dict[int, int] = {g: li for li, g in enumerate(frag_globals)}
         core_locals = tuple(g2l[g] for g in frag_globals if g in core_set)
 
-        frag_bonds_seen: set[tuple[int, int]] = set()
-        frag_bonds: list[tuple[int, int, float, float]] = []
-        xh_bonds: list[tuple[int, int, float]] = []
-        for g in frag_globals:
-            for bi, bj, bk, br0 in bonds_by_atom[g]:
-                if bi in frag_set and bj in frag_set:
-                    bkey = (bi, bj) if bi < bj else (bj, bi)
-                    if bkey not in frag_bonds_seen:
-                        frag_bonds_seen.add(bkey)
-                        li = g2l[bi]
-                        lj = g2l[bj]
-                        frag_bonds.append((li, lj, bk, br0))
-                        zi = int(struct.atoms[bi].atomic_number)
-                        zj = int(struct.atoms[bj].atomic_number)
-                        if zi == 1 and zj > 1:
-                            xh_bonds.append((lj, li, br0))
-                        elif zj == 1 and zi > 1:
-                            xh_bonds.append((li, lj, br0))
-
+        frag_bonds, xh_bonds, frag_angles, frag_dihedrals = _collect_fragment_terms(
+            struct, topo, frag_globals, g2l
+        )
         if not xh_bonds:
             continue
-
-        frag_angles_seen: set[tuple[int, int, int]] = set()
-        frag_angles: list[tuple[int, int, int, float, float]] = []
-        for g in frag_globals:
-            for ai, aj, ak, akf, ath0 in angles_by_atom[g]:
-                if ai in frag_set and aj in frag_set and ak in frag_set:
-                    akey = (min(ai, ak), aj, max(ai, ak))
-                    if akey not in frag_angles_seen:
-                        frag_angles_seen.add(akey)
-                        frag_angles.append((g2l[ai], g2l[aj], g2l[ak], akf, ath0))
-
-        frag_dih_seen: set[tuple[int, int, int, int, int, float, float]] = set()
-        frag_dihedrals: list[tuple[int, int, int, int, float, int, float]] = []
-        for g in frag_globals:
-            for di, dj, dk, dl, dkf, dper, dph in dih_by_atom[g]:
-                if di in frag_set and dj in frag_set and dk in frag_set and dl in frag_set:
-                    dkey = (di, dj, dk, dl, dper, round(dph, 4), round(dkf, 4))
-                    if dkey not in frag_dih_seen:
-                        frag_dih_seen.add(dkey)
-                        frag_dihedrals.append((g2l[di], g2l[dj], g2l[dk], g2l[dl], dkf, dper, dph))
 
         sig_payload = (
             res_name,
@@ -378,66 +518,9 @@ def _extract_unique_templates(
             tpl_instances[sig_key].append(core_pairs)
             continue
 
-        local_adj: dict[int, list[int]] = defaultdict(list)
-        for li, lj, _bk, _br0 in frag_bonds:
-            local_adj[li].append(lj)
-            local_adj[lj].append(li)
-
-        h_by_heavy: dict[int, list[tuple[int, float]]] = defaultdict(list)
-        for hv, hi, r0 in xh_bonds:
-            h_by_heavy[hv].append((hi, r0))
-
-        core_local_set = set(core_locals)
-        groups_map: dict[
-            tuple[str, int, int, tuple[str, ...], tuple[str, ...]], list[int]
-        ] = defaultdict(list)
-        for hv, h_list in sorted(h_by_heavy.items()):
-            if hv not in core_local_set:
-                continue
-            hv_atom = struct.atoms[frag_globals[hv]]
-            hv_type = str(hv_atom.type)
-            hv_z = int(hv_atom.atomic_number)
-            nb_heavy_types = tuple(
-                sorted(
-                    str(struct.atoms[frag_globals[nb]].type)
-                    for nb in local_adj[hv]
-                    if int(struct.atoms[frag_globals[nb]].atomic_number) > 1
-                )
-            )
-            h_types = tuple(
-                sorted(str(struct.atoms[frag_globals[hi]].type) for hi, _r0 in h_list)
-            )
-            g_sig = (hv_type, hv_z, len(h_list), h_types, nb_heavy_types)
-            groups_map[g_sig].append(hv)
-
-        heavy_groups: list[HeavyGroupSpec] = []
-        for g_sig, hv_list in groups_map.items():
-            hv_type, hv_z, n_h, _h_types, _nb_types = g_sig
-            r0_min = min(r0 for hv in hv_list for _hi, r0 in h_by_heavy[hv])
-            names_preview = ",".join(
-                str(struct.atoms[frag_globals[hv]].name) for hv in hv_list[:3]
-            )
-            suffix = "..." if len(hv_list) > 3 else ""
-            label = f"{hv_type}({names_preview}{suffix};{n_h}H)"
-            h_per_heavy = tuple(
-                tuple(hi for hi, _r0 in h_by_heavy[hv]) for hv in hv_list
-            )
-            heavy_groups.append(
-                HeavyGroupSpec(
-                    label=label,
-                    heavy_type=hv_type,
-                    heavy_z=hv_z,
-                    n_h=n_h,
-                    r0_min_nm=r0_min,
-                    heavy_locals=tuple(hv_list),
-                    h_locals_per_heavy=h_per_heavy,
-                    base_heavy_mass=float(struct.atoms[frag_globals[hv_list[0]]].mass),
-                    base_h_mass=float(
-                        struct.atoms[frag_globals[h_by_heavy[hv_list[0]][0][0]]].mass
-                    ),
-                )
-            )
-
+        heavy_groups = _build_heavy_groups(
+            struct, frag_globals, core_locals, frag_bonds, xh_bonds
+        )
         coords_tuple = tuple(
             (
                 float(coords_nm_all[g, 0]),
@@ -460,7 +543,7 @@ def _extract_unique_templates(
             angles=tuple(frag_angles),
             dihedrals=tuple(frag_dihedrals),
             xh_bonds=tuple(xh_bonds),
-            heavy_groups=tuple(heavy_groups),
+            heavy_groups=heavy_groups,
             coords_nm=coords_tuple,
             instances=(),
         )
@@ -487,7 +570,6 @@ def _extract_unique_templates(
             )
         )
     return templates
-
 
 class _FragmentMechanics:
     """Vectorized local bonded potential energy, analytical gradient, and Hessian."""
@@ -611,7 +693,7 @@ class _FragmentMechanics:
         for row, (hv, hi, _r0) in enumerate(self.tpl.xh_bonds):
             diff = x_eq[hi] - x_eq[hv]
             d_norm = float(np.linalg.norm(diff))
-            if d_norm < 1.0e-6:
+            if d_norm < _MIN_XH_BOND_NORM_NM:
                 raise ValueError(
                     f"FATAL: Collapsed X-H bond in template '{self.tpl.res_name}' "
                     f"between atoms {self.tpl.atom_names[hv]} and {self.tpl.atom_names[hi]}!"
@@ -650,7 +732,7 @@ def _constrained_all_alphas(
     """Returns all positive constrained alpha_k = omega_k * dt in descending order."""
     dyn = _constrained_dynamical_matrix(hess, jac_g, masses)
     evals = np.linalg.eigvalsh(dyn)
-    pos = evals[evals > 1.0e-6]
+    pos = evals[evals > _MIN_EIGENVALUE_TOL]
     if pos.size == 0:
         return np.empty(0, dtype=np.float64)
     return np.sort(np.sqrt(pos) * dt_ps)[::-1]
@@ -665,7 +747,7 @@ def _constrained_spectrum(
     """Returns descending positive alpha_k = omega_k * dt and matching eigenvectors (3N, K)."""
     dyn = _constrained_dynamical_matrix(hess, jac_g, masses)
     evals, evecs = np.linalg.eigh(dyn)
-    mask = evals > 1.0e-6
+    mask = evals > _MIN_EIGENVALUE_TOL
     if not bool(np.any(mask)):
         return np.empty(0, dtype=np.float64), np.empty(
             (dyn.shape[0], 0), dtype=np.float64
@@ -728,7 +810,7 @@ def _apply_group_h_masses(
 def _leapfrog_period_fs(omega_rad_ps: float, dt_ps: float) -> float:
     """Returns exact symplectic Leap-Frog modified period (fs), or 0.0 if unstable."""
     alpha = omega_rad_ps * dt_ps
-    if alpha <= 1.0e-12 or alpha >= 2.0:
+    if alpha <= _MIN_ALPHA_TOL or alpha >= _LEAPFROG_STABILITY_LIMIT:
         return 0.0
     omega_lf = (2.0 / dt_ps) * math.asin(0.5 * alpha)
     return (2.0 * math.pi / omega_lf) * 1000.0
@@ -748,7 +830,7 @@ def _anharmonic_alpha_shift(
         |d_omega / omega| = |3*g4/(8*w^2) - 5*g3^2/(12*w^4)| * (2*k_B*T / w^2)
     where g3, g4 are the 3rd and 4th directional potential derivatives along q.
     """
-    if alpha_k <= 1.0e-6:
+    if alpha_k <= _MIN_ANHARMONIC_ALPHA:
         return 0.0
     omega_k = alpha_k / cfg.dt_ps
     inv_sqrt_m = np.repeat(1.0 / np.sqrt(masses), 3)
@@ -794,14 +876,10 @@ def _constrained_lse_alpha(
     )
 
 
-def _optimize_template(
+def _compute_template_bounds(
     tpl: FragmentTemplate,
     cfg: SpectralHmrConfig,
-) -> TemplateOptResult:
-    """
-    Runs exact SLSQP KKT Euclidean projection from m_hi onto the certified
-    resonance-free set using the Landau-Lifshitz temperature-dependent margin.
-    """
+) -> list[tuple[float, float]]:
     bounds: list[tuple[float, float]] = []
     for grp in tpl.heavy_groups:
         m_lo_raw = _rayleigh_min_h_mass(cfg, grp.r0_min_nm)
@@ -816,57 +894,21 @@ def _optimize_template(
                 f"Rayleigh lower bound {m_lo:.4f} Da exceeds heavy-floor upper bound {m_hi:.4f} Da!"
             )
         bounds.append((m_lo, m_hi))
+    return bounds
 
-    mech = _FragmentMechanics(tpl)
-    x_eq_flat, hess, jac_g = mech.relax_and_compute_hessian()
 
-    m_hi_list: list[float] = [hi for _lo, hi in bounds]
-    m_hi_arr = np.array(m_hi_list, dtype=np.float64)
-    m_lo_arr = np.array([lo for lo, _hi in bounds], dtype=np.float64)
-    weights = np.array(
-        [float(len(grp.heavy_locals) * grp.n_h) for grp in tpl.heavy_groups],
-        dtype=np.float64,
-    )
-
-    m_u_max = _apply_group_h_masses(tpl, m_hi_list, cfg.max_h_mass, cfg.heavy_mass_floor)
-    u_alphas, u_evecs = _constrained_spectrum(hess, jac_g, m_u_max, cfg.dt_ps)
-    u_alpha = float(u_alphas[0]) if u_alphas.size > 0 else 0.0
-    u_w = u_alpha / cfg.dt_ps
-    u_t_lf = _leapfrog_period_fs(u_w, cfg.dt_ps)
-    u_min_gap = float(np.min(np.abs(u_alphas - SQRT2))) if u_alphas.size > 0 else 1.0
-
-    # Compute exact Landau-Lifshitz thermal anharmonic shift on the leading mode.
-    delta_anharm = (
-        _anharmonic_alpha_shift(
-            mech, x_eq_flat, m_u_max, u_alpha, u_evecs[:, 0], cfg
-        )
-        if u_alphas.size > 0
-        else 0.0
-    )
-    eff_margin = cfg.resonance_margin + delta_anharm
-    if eff_margin >= cfg.alpha_ceiling - SQRT2:
-        raise ValueError(
-            f"FATAL: Effective resonance margin ({eff_margin:.4f} = {cfg.resonance_margin:.4f} + "
-            f"{delta_anharm:.4f} anharmonic) on template '{tpl.res_name}' leaves no Tier-2 window "
-            f"below alpha_ceiling ({cfg.alpha_ceiling:.4f}) at T={cfg.temperature_k:.2f} K!"
-        )
-    target_alpha = min(cfg.alpha_max, SQRT2 - eff_margin)
-
-    n_grp = len(tpl.heavy_groups)
-    best_h: list[float] = list(m_hi_list)
-    m_opt = m_u_max
-    alphas = u_alphas
-    evecs = u_evecs
-    alpha_opt = u_alpha
-    min_gap = u_min_gap
-    used_bandgap = False
-
-    def _quantize_vec(vec: FloatArray) -> list[float]:
-        return [
-            _quantize_in_bounds(float(v), lo, hi)
-            for v, (lo, hi) in zip(vec, bounds, strict=True)
-        ]
-
+def _solve_tier1_projection(
+    tpl: FragmentTemplate,
+    cfg: SpectralHmrConfig,
+    hess: FloatArray,
+    jac_g: FloatArray,
+    bounds: list[tuple[float, float]],
+    m_hi_arr: FloatArray,
+    m_lo_arr: FloatArray,
+    weights: FloatArray,
+    target_alpha: float,
+    eff_margin: float,
+) -> list[float] | None:
     def _inertia_obj(vec: FloatArray) -> float:
         diff = m_hi_arr - vec
         return float(np.sum(weights * diff * diff))
@@ -882,6 +924,54 @@ def _optimize_template(
         return target_alpha - _constrained_lse_alpha(
             hess, jac_g, m_vec, cfg.dt_ps, LSE_BETA_ALPHA
         )
+
+    best_t1_h: list[float] | None = None
+    best_t1_loss = float("inf")
+    for start_vec in (m_hi_arr, m_lo_arr):
+        res_t1 = minimize(
+            _inertia_obj,
+            start_vec,
+            jac=_inertia_jac,
+            method="SLSQP",
+            bounds=bounds,
+            constraints=[{"type": "ineq", "fun": _tier1_ineq}],
+            options={"ftol": 1.0e-9, "eps": 1.0e-4, "maxiter": 120},
+        )
+        cand_h = [
+            _quantize_in_bounds(float(v), lo, hi)
+            for v, (lo, hi) in zip(res_t1.x, bounds, strict=True)
+        ]
+        m_cand = _apply_group_h_masses(
+            tpl, cand_h, cfg.max_h_mass, cfg.heavy_mass_floor
+        )
+        al_cand = _constrained_all_alphas(hess, jac_g, m_cand, cfg.dt_ps)
+        a_cand = float(al_cand[0]) if al_cand.size > 0 else 0.0
+        gap_cand = float(np.min(np.abs(al_cand - SQRT2))) if al_cand.size > 0 else 1.0
+        if a_cand <= target_alpha and gap_cand >= eff_margin:
+            loss_cand = _inertia_obj(np.array(cand_h, dtype=np.float64))
+            if loss_cand < best_t1_loss:
+                best_t1_loss = loss_cand
+                best_t1_h = cand_h
+    return best_t1_h
+
+
+def _solve_tier2_bandgap(
+    tpl: FragmentTemplate,
+    cfg: SpectralHmrConfig,
+    hess: FloatArray,
+    jac_g: FloatArray,
+    bounds: list[tuple[float, float]],
+    m_hi_arr: FloatArray,
+    m_lo_arr: FloatArray,
+    weights: FloatArray,
+    eff_margin: float,
+) -> list[float] | None:
+    def _inertia_obj(vec: FloatArray) -> float:
+        diff = m_hi_arr - vec
+        return float(np.sum(weights * diff * diff))
+
+    def _inertia_jac(vec: FloatArray) -> FloatArray:
+        return -2.0 * weights * (m_hi_arr - vec)
 
     def _tier2_gap_ineq(vec: FloatArray) -> float:
         clamped = [
@@ -914,111 +1004,133 @@ def _optimize_template(
         excess = np.maximum(0.0, al - cfg.alpha_ceiling)
         return barrier + 500.0 * float(np.sum(excess * excess)) + 0.05 * float(al[0])
 
-    # Tier 1: Exact SLSQP KKT Euclidean projection onto alpha_max <= target_alpha.
-    if n_grp > 0 and not (alpha_opt <= target_alpha and min_gap >= eff_margin):
-        best_t1_h: list[float] | None = None
-        best_t1_loss = float("inf")
+    bg_starts = (
+        m_lo_arr,
+        np.array([min(max(1.7, lo), hi) for lo, hi in bounds], dtype=np.float64),
+        m_hi_arr,
+    )
+    best_seed_h: list[float] | None = None
+    best_seed_gap = -1.0
+    for s_vec in bg_starts:
+        res_bg = minimize(
+            _bg_barrier_obj,
+            s_vec,
+            method="L-BFGS-B",
+            bounds=bounds,
+            options={"ftol": 1.0e-7, "eps": 1.0e-3, "maxiter": 80},
+        )
+        cand_h = [
+            _quantize_in_bounds(float(v), lo, hi)
+            for v, (lo, hi) in zip(res_bg.x, bounds, strict=True)
+        ]
+        m_cand = _apply_group_h_masses(
+            tpl, cand_h, cfg.max_h_mass, cfg.heavy_mass_floor
+        )
+        al_cand = _constrained_all_alphas(hess, jac_g, m_cand, cfg.dt_ps)
+        if al_cand.size == 0:
+            continue
+        a_cand = float(al_cand[0])
+        gap_cand = float(np.min(np.abs(al_cand - SQRT2)))
+        if a_cand <= cfg.alpha_ceiling and gap_cand > best_seed_gap:
+            best_seed_gap = gap_cand
+            best_seed_h = cand_h
 
-        for start_vec in (m_hi_arr, m_lo_arr):
-            res_t1 = minimize(
-                _inertia_obj,
-                start_vec,
-                jac=_inertia_jac,
-                method="SLSQP",
-                bounds=bounds,
-                constraints=[{"type": "ineq", "fun": _tier1_ineq}],
-                options={"ftol": 1.0e-9, "eps": 1.0e-4, "maxiter": 120},
-            )
-            cand_h = _quantize_vec(res_t1.x)
-            m_cand = _apply_group_h_masses(
-                tpl, cand_h, cfg.max_h_mass, cfg.heavy_mass_floor
-            )
-            al_cand = _constrained_all_alphas(hess, jac_g, m_cand, cfg.dt_ps)
-            a_cand = float(al_cand[0]) if al_cand.size > 0 else 0.0
-            gap_cand = float(np.min(np.abs(al_cand - SQRT2))) if al_cand.size > 0 else 1.0
-            if a_cand <= target_alpha and gap_cand >= eff_margin:
-                loss_cand = _inertia_obj(np.array(cand_h, dtype=np.float64))
-                if loss_cand < best_t1_loss:
-                    best_t1_loss = loss_cand
-                    best_t1_h = cand_h
+    if best_seed_h is None or best_seed_gap < eff_margin:
+        return None
 
+    res_t2 = minimize(
+        _inertia_obj,
+        np.array(best_seed_h, dtype=np.float64),
+        jac=_inertia_jac,
+        method="SLSQP",
+        bounds=bounds,
+        constraints=[
+            {"type": "ineq", "fun": _tier2_gap_ineq},
+            {"type": "ineq", "fun": _tier2_ceil_ineq},
+        ],
+        options={"ftol": 1.0e-9, "eps": 1.0e-4, "maxiter": 120},
+    )
+    proj_h = [
+        _quantize_in_bounds(float(v), lo, hi)
+        for v, (lo, hi) in zip(res_t2.x, bounds, strict=True)
+    ]
+    m_proj = _apply_group_h_masses(tpl, proj_h, cfg.max_h_mass, cfg.heavy_mass_floor)
+    al_proj = _constrained_all_alphas(hess, jac_g, m_proj, cfg.dt_ps)
+    a_proj = float(al_proj[0]) if al_proj.size > 0 else 0.0
+    gap_proj = float(np.min(np.abs(al_proj - SQRT2))) if al_proj.size > 0 else 1.0
+    return (
+        proj_h if (a_proj <= cfg.alpha_ceiling and gap_proj >= eff_margin) else best_seed_h
+    )
+
+
+def _optimize_template(
+    tpl: FragmentTemplate,
+    cfg: SpectralHmrConfig,
+) -> TemplateOptResult:
+    """
+    Runs exact SLSQP KKT Euclidean projection from m_hi onto the certified
+    resonance-free set using the Landau-Lifshitz temperature-dependent margin.
+    """
+    bounds = _compute_template_bounds(tpl, cfg)
+    mech = _FragmentMechanics(tpl)
+    x_eq_flat, hess, jac_g = mech.relax_and_compute_hessian()
+
+    m_hi_list: list[float] = [hi for _lo, hi in bounds]
+    m_hi_arr = np.array(m_hi_list, dtype=np.float64)
+    m_lo_arr = np.array([lo for lo, _hi in bounds], dtype=np.float64)
+    weights = np.array(
+        [float(len(grp.heavy_locals) * grp.n_h) for grp in tpl.heavy_groups],
+        dtype=np.float64,
+    )
+
+    m_u_max = _apply_group_h_masses(tpl, m_hi_list, cfg.max_h_mass, cfg.heavy_mass_floor)
+    u_alphas, u_evecs = _constrained_spectrum(hess, jac_g, m_u_max, cfg.dt_ps)
+    u_alpha = float(u_alphas[0]) if u_alphas.size > 0 else 0.0
+    u_w = u_alpha / cfg.dt_ps
+    u_t_lf = _leapfrog_period_fs(u_w, cfg.dt_ps)
+    u_min_gap = float(np.min(np.abs(u_alphas - SQRT2))) if u_alphas.size > 0 else 1.0
+
+    delta_anharm = (
+        _anharmonic_alpha_shift(
+            mech, x_eq_flat, m_u_max, u_alpha, u_evecs[:, 0], cfg
+        )
+        if u_alphas.size > 0
+        else 0.0
+    )
+    eff_margin = cfg.resonance_margin + delta_anharm
+    if eff_margin >= cfg.alpha_ceiling - SQRT2:
+        raise ValueError(
+            f"FATAL: Effective resonance margin ({eff_margin:.4f} = {cfg.resonance_margin:.4f} + "
+            f"{delta_anharm:.4f} anharmonic) on template '{tpl.res_name}' leaves no Tier-2 window "
+            f"below alpha_ceiling ({cfg.alpha_ceiling:.4f}) at T={cfg.temperature_k:.2f} K!"
+        )
+    target_alpha = min(cfg.alpha_max, SQRT2 - eff_margin)
+
+    best_h: list[float] = list(m_hi_list)
+    m_opt = m_u_max
+    alphas = u_alphas
+    evecs = u_evecs
+    alpha_opt = u_alpha
+    min_gap = u_min_gap
+    used_bandgap = False
+
+    if len(tpl.heavy_groups) > 0 and not (alpha_opt <= target_alpha and min_gap >= eff_margin):
+        best_t1_h = _solve_tier1_projection(
+            tpl, cfg, hess, jac_g, bounds, m_hi_arr, m_lo_arr, weights, target_alpha, eff_margin
+        )
         if best_t1_h is not None:
             best_h = best_t1_h
-            m_opt = _apply_group_h_masses(
-                tpl, best_h, cfg.max_h_mass, cfg.heavy_mass_floor
-            )
-            alphas, evecs = _constrained_spectrum(hess, jac_g, m_opt, cfg.dt_ps)
-            alpha_opt = float(alphas[0]) if alphas.size > 0 else 0.0
-            min_gap = float(np.min(np.abs(alphas - SQRT2))) if alphas.size > 0 else 1.0
         else:
-            # Tier 2: Find band-gap feasible seed, then SLSQP-project onto band-gap set.
-            bg_starts = (
-                m_lo_arr,
-                np.array(
-                    [min(max(1.7, lo), hi) for lo, hi in bounds], dtype=np.float64
-                ),
-                m_hi_arr,
+            best_t2_h = _solve_tier2_bandgap(
+                tpl, cfg, hess, jac_g, bounds, m_hi_arr, m_lo_arr, weights, eff_margin
             )
-            best_seed_h: list[float] | None = None
-            best_seed_gap = -1.0
-
-            for s_vec in bg_starts:
-                res_bg = minimize(
-                    _bg_barrier_obj,
-                    s_vec,
-                    method="L-BFGS-B",
-                    bounds=bounds,
-                    options={"ftol": 1.0e-7, "eps": 1.0e-3, "maxiter": 80},
-                )
-                cand_h = _quantize_vec(res_bg.x)
-                m_cand = _apply_group_h_masses(
-                    tpl, cand_h, cfg.max_h_mass, cfg.heavy_mass_floor
-                )
-                al_cand = _constrained_all_alphas(hess, jac_g, m_cand, cfg.dt_ps)
-                if al_cand.size == 0:
-                    continue
-                a_cand = float(al_cand[0])
-                gap_cand = float(np.min(np.abs(al_cand - SQRT2)))
-                if a_cand <= cfg.alpha_ceiling and gap_cand > best_seed_gap:
-                    best_seed_gap = gap_cand
-                    best_seed_h = cand_h
-
-            if best_seed_h is not None and best_seed_gap >= eff_margin:
-                res_t2 = minimize(
-                    _inertia_obj,
-                    np.array(best_seed_h, dtype=np.float64),
-                    jac=_inertia_jac,
-                    method="SLSQP",
-                    bounds=bounds,
-                    constraints=[
-                        {"type": "ineq", "fun": _tier2_gap_ineq},
-                        {"type": "ineq", "fun": _tier2_ceil_ineq},
-                    ],
-                    options={"ftol": 1.0e-9, "eps": 1.0e-4, "maxiter": 120},
-                )
-                proj_h = _quantize_vec(res_t2.x)
-                m_proj = _apply_group_h_masses(
-                    tpl, proj_h, cfg.max_h_mass, cfg.heavy_mass_floor
-                )
-                al_proj = _constrained_all_alphas(hess, jac_g, m_proj, cfg.dt_ps)
-                a_proj = float(al_proj[0]) if al_proj.size > 0 else 0.0
-                gap_proj = (
-                    float(np.min(np.abs(al_proj - SQRT2))) if al_proj.size > 0 else 1.0
-                )
-                best_h = (
-                    proj_h
-                    if (a_proj <= cfg.alpha_ceiling and gap_proj >= eff_margin)
-                    else best_seed_h
-                )
-                m_opt = _apply_group_h_masses(
-                    tpl, best_h, cfg.max_h_mass, cfg.heavy_mass_floor
-                )
-                alphas, evecs = _constrained_spectrum(hess, jac_g, m_opt, cfg.dt_ps)
-                alpha_opt = float(alphas[0]) if alphas.size > 0 else 0.0
-                min_gap = (
-                    float(np.min(np.abs(alphas - SQRT2))) if alphas.size > 0 else 1.0
-                )
+            if best_t2_h is not None:
+                best_h = best_t2_h
                 used_bandgap = True
+        m_opt = _apply_group_h_masses(tpl, best_h, cfg.max_h_mass, cfg.heavy_mass_floor)
+        alphas, evecs = _constrained_spectrum(hess, jac_g, m_opt, cfg.dt_ps)
+        alpha_opt = float(alphas[0]) if alphas.size > 0 else 0.0
+        min_gap = float(np.min(np.abs(alphas - SQRT2))) if alphas.size > 0 else 1.0
 
     if not used_bandgap and alpha_opt <= cfg.alpha_max and min_gap >= eff_margin:
         status = "CERTIFIED"
@@ -1034,12 +1146,12 @@ def _optimize_template(
         bottleneck = tuple(
             f"{tpl.atom_names[int(idx)]}({float(amps[int(idx)]) * 100.0:.0f}%)"
             for idx in order
-            if float(amps[int(idx)]) > 0.05
+            if float(amps[int(idx)]) > _BOTTLENECK_AMP_THRESHOLD
         )
     else:
         bottleneck = ()
 
-    dt_cert_fs = (target_alpha / w_opt) * 1000.0 if w_opt > 1.0e-9 else 0.0
+    dt_cert_fs = (target_alpha / w_opt) * 1000.0 if w_opt > _MIN_OMEGA_CERT_TOL else 0.0
 
     group_results: list[GroupOptResult] = []
     for grp, (lo, hi), m_h in zip(tpl.heavy_groups, bounds, best_h, strict=True):
@@ -1076,7 +1188,6 @@ def _optimize_template(
         core_mass_map=core_map,
     )
 
-
 def _verify_hydrogen_atomic_numbers(struct: pmd.Structure) -> None:
     """Fails fast if any atom with hydrogen mass (< 1.5 Da) has atomic_number != 1."""
     for atom in struct.atoms:
@@ -1085,7 +1196,7 @@ def _verify_hydrogen_atomic_numbers(struct: pmd.Structure) -> None:
         )
         if r_name in WATER_RESIDUES or int(atom.atomic_number) == 0:
             continue
-        if float(atom.mass) < 1.5 and int(atom.atomic_number) != 1:
+        if float(atom.mass) < _HYDROGEN_MASS_CEILING_DA and int(atom.atomic_number) != 1:
             raise ValueError(
                 f"FATAL TOPOLOGY CORRUPTION: Atom {r_name}:{atom.name} (type='{atom.type}') "
                 f"has hydrogen mass ({float(atom.mass):.3f} Da) but atomic_number={int(atom.atomic_number)}! "
@@ -1093,66 +1204,7 @@ def _verify_hydrogen_atomic_numbers(struct: pmd.Structure) -> None:
             )
 
 
-def apply_spectral_hmr(
-    struct: pmd.Structure,
-    cfg: SpectralHmrConfig,
-) -> dict[str, JsonVal]:
-    """
-    Applies Two-Tier Strictly-XH Spectral Minimax HMR directly to `struct`,
-    validates mass conservation and physical bounds, and fails fast if any
-    template cannot be certified outside the 4:1 Leap-Frog resonance band.
-    """
-    if struct.coordinates is None:
-        raise ValueError(
-            "FATAL: Spectral HMR requires 3D coordinates from inpcrd; struct.coordinates is None!"
-        )
-    coords_ang = np.asarray(struct.coordinates, dtype=np.float64)
-    if coords_ang.ndim != 2 or coords_ang.shape != (len(struct.atoms), 3):
-        raise ValueError(
-            f"FATAL: Invalid coordinate shape {coords_ang.shape} for {len(struct.atoms)} atoms!"
-        )
-    if not bool(np.all(np.isfinite(coords_ang))):
-        raise ValueError("FATAL: Non-finite coordinates detected before Spectral HMR!")
-
-    _verify_hydrogen_atomic_numbers(struct)
-
-    mass_before = sum(float(a.mass) for a in struct.atoms)
-    templates = _extract_unique_templates(struct, coords_ang * ANG_TO_NM)
-    if not templates:
-        raise ValueError("FATAL: No non-water hydrogen-bearing templates found for Spectral HMR!")
-
-    results: list[TemplateOptResult] = []
-    failed: list[TemplateOptResult] = []
-    for tpl in templates:
-        res = _optimize_template(tpl, cfg)
-        results.append(res)
-        if res.status == "FAIL_RESONANCE":
-            failed.append(res)
-
-    if failed:
-        details = "; ".join(
-            f"{r.res_name}(alpha={r.opt_alpha:.4f}, min_gap={r.min_gap_4to1:.4f}, "
-            f"top6={list(r.top6_alphas)}, bottleneck={list(r.bottleneck_atoms)}, dt_cert={r.dt_cert_fs:.2f}fs)"
-            for r in failed
-        )
-        raise RuntimeError(
-            f"FATAL: Spectral HMR Fail-Fast certification rejected dt={cfg.dt_ps * 1000.0:.3f} fs! "
-            f"Unresolved 4:1 resonance template(s): {details}"
-        )
-
-    for tpl, res in zip(templates, results, strict=True):
-        cmap = dict(res.core_mass_map)
-        for inst_pairs in tpl.instances:
-            for local_i, global_i in inst_pairs:
-                struct.atoms[global_i].mass = cmap[local_i]
-
-    mass_after = sum(float(a.mass) for a in struct.atoms)
-    mass_drift = abs(mass_after - mass_before)
-    if mass_drift > MASS_CONSERVATION_TOL_DA:
-        raise ValueError(
-            f"FATAL: Spectral HMR violated total mass conservation: drift={mass_drift:.6f} Da!"
-        )
-
+def _validate_hmr_atom_bounds(struct: pmd.Structure, cfg: SpectralHmrConfig) -> None:
     for a in struct.atoms:
         res_name = str(a.residue.name).strip().upper() if a.residue is not None else ""
         if res_name in WATER_RESIDUES or int(a.atomic_number) == 0:
@@ -1176,19 +1228,20 @@ def apply_spectral_hmr(
                 f"{m_val:.4f} Da < {cfg.heavy_mass_floor:.3f} Da!"
             )
 
+
+def _format_hmr_report(
+    results: list[TemplateOptResult],
+    cfg: SpectralHmrConfig,
+    mass_before: float,
+    mass_after: float,
+    mass_drift: float,
+) -> dict[str, JsonVal]:
     n_bg = sum(1 for r in results if r.status == "CERTIFIED_BG")
     overall = "CERTIFIED_WITH_BANDGAP" if n_bg > 0 else "CERTIFIED"
-
-    def _gap_key(r: TemplateOptResult) -> float:
-        return r.min_gap_4to1
-
-    def _alpha_key(r: TemplateOptResult) -> float:
-        return r.opt_alpha
-
-    closest = min(results, key=_gap_key)
+    closest = min(results, key=lambda r: r.min_gap_4to1)
 
     tpl_dicts: list[JsonVal] = []
-    for r in sorted(results, key=_alpha_key, reverse=True):
+    for r in sorted(results, key=lambda r: r.opt_alpha, reverse=True):
         grp_list: list[JsonVal] = [
             {
                 "label": g.label,
@@ -1236,6 +1289,69 @@ def apply_spectral_hmr(
         "templates": tpl_dicts,
     }
 
+
+def apply_spectral_hmr(
+    struct: pmd.Structure,
+    cfg: SpectralHmrConfig,
+) -> dict[str, JsonVal]:
+    """
+    Applies Two-Tier Strictly-XH Spectral Minimax HMR directly to `struct`,
+    validates mass conservation and physical bounds, and fails fast if any
+    template cannot be certified outside the 4:1 Leap-Frog resonance band.
+    """
+    if struct.coordinates is None:
+        raise ValueError(
+            "FATAL: Spectral HMR requires 3D coordinates from inpcrd; struct.coordinates is None!"
+        )
+    coords_ang = np.asarray(struct.coordinates, dtype=np.float64)
+    if coords_ang.ndim != _COORDS_NDIM or coords_ang.shape != (len(struct.atoms), 3):
+        raise ValueError(
+            f"FATAL: Invalid coordinate shape {coords_ang.shape} for {len(struct.atoms)} atoms!"
+        )
+    if not bool(np.all(np.isfinite(coords_ang))):
+        raise ValueError("FATAL: Non-finite coordinates detected before Spectral HMR!")
+
+    _verify_hydrogen_atomic_numbers(struct)
+
+    mass_before = sum(float(a.mass) for a in struct.atoms)
+    templates = _extract_unique_templates(struct, coords_ang * ANG_TO_NM)
+    if not templates:
+        raise ValueError("FATAL: No non-water hydrogen-bearing templates found for Spectral HMR!")
+
+    results: list[TemplateOptResult] = []
+    failed: list[TemplateOptResult] = []
+    for tpl in templates:
+        res = _optimize_template(tpl, cfg)
+        results.append(res)
+        if res.status == "FAIL_RESONANCE":
+            failed.append(res)
+
+    if failed:
+        details = "; ".join(
+            f"{r.res_name}(alpha={r.opt_alpha:.4f}, min_gap={r.min_gap_4to1:.4f}, "
+            f"top6={list(r.top6_alphas)}, bottleneck={list(r.bottleneck_atoms)}, dt_cert={r.dt_cert_fs:.2f}fs)"
+            for r in failed
+        )
+        raise RuntimeError(
+            f"FATAL: Spectral HMR Fail-Fast certification rejected dt={cfg.dt_ps * 1000.0:.3f} fs! "
+            f"Unresolved 4:1 resonance template(s): {details}"
+        )
+
+    for tpl, res in zip(templates, results, strict=True):
+        cmap = dict(res.core_mass_map)
+        for inst_pairs in tpl.instances:
+            for local_i, global_i in inst_pairs:
+                struct.atoms[global_i].mass = cmap[local_i]
+
+    mass_after = sum(float(a.mass) for a in struct.atoms)
+    mass_drift = abs(mass_after - mass_before)
+    if mass_drift > MASS_CONSERVATION_TOL_DA:
+        raise ValueError(
+            f"FATAL: Spectral HMR violated total mass conservation: drift={mass_drift:.6f} Da!"
+        )
+
+    _validate_hmr_atom_bounds(struct, cfg)
+    return _format_hmr_report(results, cfg, mass_before, mass_after, mass_drift)
 
 def write_hmr_report(report_path: Path, payload: dict[str, JsonVal]) -> None:
     """Writes the deterministic JSON HMR audit report to disk."""
