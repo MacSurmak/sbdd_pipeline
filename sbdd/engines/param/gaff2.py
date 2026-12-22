@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-MODULE: workers.param.gaff2
+MODULE: sbdd.engines.param.gaff2
 =========================================================================================
 ARCHITECTURAL ROLE & DRY CONSOLIDATION:
   Unified GAFF / GAFF2 parameter builder using AmberTools `antechamber` and `parmchk2`.
@@ -14,10 +14,17 @@ ARCHITECTURAL ROLE & DRY CONSOLIDATION:
 
 import argparse
 from pathlib import Path
+from typing import Final
 from rdkit import Chem
-from core.chem.constants import deduce_atom_element, format_pdb_resname
-from core.chem.formats.sdf import read_first_sdf_mol, write_v2000_sdf
-from core.runtime.executor import run_isolated_cmd
+
+from sbdd.domain.chem.constants import deduce_atom_element, format_pdb_resname
+from sbdd.domain.chem.sdf import read_first_sdf_mol, write_v2000_sdf
+from sbdd.orchestration.contracts import CommandSpec
+from sbdd.orchestration.runner import ProcessRunner
+
+_MIN_MOL2_ATOM_FIELDS: Final[int] = 9
+_ANTECHAMBER_TIMEOUT_S: Final[int] = 3600
+_PARMCHK2_TIMEOUT_S: Final[int] = 1800
 
 
 def _sync_mol2_atom_names_to_pdb(mol2_path: Path, mol: Chem.Mol) -> None:
@@ -49,7 +56,7 @@ def _sync_mol2_atom_names_to_pdb(mol2_path: Path, mol: Chem.Mol) -> None:
             continue
         if in_atom_sec and stripped:
             parts = stripped.split()
-            if len(parts) < 9 or not parts[0].isdigit():
+            if len(parts) < _MIN_MOL2_ATOM_FIELDS or not parts[0].isdigit():
                 raise ValueError(
                     f"FATAL: Malformed @<TRIPOS>ATOM record in {mol2_path}: '{line}'"
                 )
@@ -171,33 +178,31 @@ def main() -> None:
             ]
         )
 
-    run_isolated_cmd(
-        ante_cmd,
-        desc=f"Antechamber {args.forcefield.upper()} ({args.charge_method.upper()})",
-        timeout_s=3600,
-        env=None,
-        input_text=None,
+    runner = ProcessRunner()
+    runner.run(
+        CommandSpec(argv=tuple(ante_cmd), timeout_seconds=_ANTECHAMBER_TIMEOUT_S),
+        cwd=Path.cwd(),
     )
 
     _sync_mol2_atom_names_to_pdb(Path(args.out_mol2).resolve(), mol)
 
     parmchk_s = "1" if args.forcefield == "gaff" else "2"
-    run_isolated_cmd(
-        [
-            "parmchk2",
-            "-i",
-            str(args.out_mol2),
-            "-f",
-            "mol2",
-            "-o",
-            str(args.out_frcmod),
-            "-s",
-            parmchk_s,
-        ],
-        desc="Parmchk2 Parameter File Generation",
-        timeout_s=1800,
-        env=None,
-        input_text=None,
+    runner.run(
+        CommandSpec(
+            argv=(
+                "parmchk2",
+                "-i",
+                str(args.out_mol2),
+                "-f",
+                "mol2",
+                "-o",
+                str(args.out_frcmod),
+                "-s",
+                parmchk_s,
+            ),
+            timeout_seconds=_PARMCHK2_TIMEOUT_S,
+        ),
+        cwd=Path.cwd(),
     )
 
     out_mol2_path = Path(args.out_mol2)

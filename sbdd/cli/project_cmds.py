@@ -68,6 +68,11 @@ from sbdd.orchestration.profile_service import (
     reconcile_profile_manifest,
     run_profile,
 )
+from sbdd.orchestration.param_service import (
+    PARAM_MANIFEST_FILENAME,
+    reconcile_param_manifest,
+    run_param,
+)
 
 
 PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
@@ -82,6 +87,7 @@ PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
         "config",
         "tables",
         "profile",
+        "param",
         "reconcile",
         "rm",
         "clean",
@@ -141,6 +147,63 @@ def _register_docking_subcommands(
         choices=("csv", "tsv"),
         help="Export delimiter format",
     )
+
+    p_param = subparsers.add_parser(
+        "param",
+        help="Parametrize ligand/cofactor SubstanceStates (ORCA RESP / AshGC / AM1-BCC)",
+    )
+    p_param.add_argument(
+        "--system",
+        default=None,
+        help="Comma-separated MdSystem names to parametrize",
+    )
+    p_param.add_argument(
+        "--state",
+        default=None,
+        help="Comma-separated SubstanceState hashes to parametrize",
+    )
+    p_param.add_argument(
+        "--forcefield",
+        choices=("openff-2.3.0", "openff-2.2.1", "gaff2", "gaff"),
+        default=None,
+        help="Override ligand forcefield from project.yaml",
+    )
+    p_param.add_argument(
+        "--charge-method",
+        dest="charge_method",
+        choices=("resp", "ashgc", "bcc"),
+        default=None,
+        help="Override ligand charge method from project.yaml",
+    )
+    p_param.add_argument(
+        "--reparametrize",
+        action="store_true",
+        help="Ignore cached mol2/frcmod topologies and recompute",
+    )
+    p_param.add_argument(
+        "--local",
+        action="store_true",
+        help="Execute parametrization locally instead of submitting Slurm CPU jobs",
+    )
+    p_param.add_argument(
+        "--urgent",
+        action="store_true",
+        help="Submit Slurm jobs to the urgent partition",
+    )
+    p_param.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="Report cache status and missing states without launching jobs",
+    )
+    p_param.add_argument(
+        "--wait",
+        action="store_true",
+        help="Wait for Slurm jobs and reconcile automatically",
+    )
+    p_param.add_argument("--nodelist", default=None, help="Slurm --nodelist constraint")
+    p_param.add_argument("--exclude", default=None, help="Slurm --exclude constraint")
+    p_param.add_argument("--config", type=Path, default=None, help="Path to pipeline.yaml")
 
     p_profile = subparsers.add_parser(
         "profile",
@@ -304,7 +367,7 @@ def register_project_subcommands(
     p_rec.add_argument(
         "--stage",
         default="auto",
-        choices=("auto", "prep", "docking", "profile"),
+        choices=("auto", "prep", "docking", "profile", "param"),
         help="Stage manifest to reconcile (default: auto-detect)",
     )
     p_rec.add_argument("--manifest", type=Path, default=None, help="Explicit manifest JSON path")
@@ -678,7 +741,9 @@ def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> 
         candidates: list[tuple[float, str]] = []
         if args.manifest is not None:
             m_low = args.manifest.name.lower()
-            if "profile" in m_low or "admet" in m_low:
+            if "param" in m_low:
+                stage = "param"
+            elif "profile" in m_low or "admet" in m_low:
                 stage = "profile"
             elif "dock" in m_low:
                 stage = "docking"
@@ -689,6 +754,7 @@ def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> 
                 (PREP_MANIFEST_FILENAME, "prep"),
                 (DOCKING_MANIFEST_FILENAME, "docking"),
                 (PROFILE_MANIFEST_FILENAME, "profile"),
+                (PARAM_MANIFEST_FILENAME, "param"),
             ):
                 p_file = proj_dir / fname
                 if p_file.is_file():
@@ -699,6 +765,15 @@ def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> 
                     f"or {PROFILE_MANIFEST_FILENAME}) found in {proj_dir}."
                 )
             stage = max(candidates, key=lambda item: item[0])[1]
+
+    if stage == "param":
+        pm_rec = reconcile_param_manifest(proj_dir, store, manifest_path=args.manifest)
+        console.print(
+            f"[green]Reconciled ligand parametrization[/green]: "
+            f"states={pm_rec.parametrized_states}, "
+            f"pending={len(pm_rec.pending_tasks)}, failed={len(pm_rec.failed_tasks)}"
+        )
+        return 1 if pm_rec.failed_tasks else 0
 
     if stage == "profile":
         p_rec = reconcile_profile_manifest(proj_dir, store, manifest_path=args.manifest)
@@ -979,6 +1054,82 @@ def _handle_clean_command(args: argparse.Namespace, *, console: Console) -> int:
 
 
 
+def _handle_param_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    slurm_engine = SlurmEngine(
+        cluster_config=pipeline_cfg.slurm,
+        nodelist=args.nodelist,
+        exclude=args.exclude,
+    )
+    res = run_param(
+        proj_dir,
+        store,
+        pipeline_cfg,
+        system=args.system,
+        state=args.state,
+        forcefield=args.forcefield,
+        charge_method=args.charge_method,
+        reparametrize=bool(args.reparametrize),
+        local=bool(args.local),
+        urgent=bool(args.urgent),
+        dry_run=bool(args.dry_run),
+        pipeline_config_path=args.config,
+        slurm_engine=slurm_engine,
+    )
+    if res.execution_mode == "cache_hit":
+        console.print(
+            f"[green]All {res.total_states} state(s) already cached[/green] "
+            f"({res.forcefield} / {res.charge_method})."
+        )
+        return 0
+    if res.execution_mode == "dry_run":
+        console.print(
+            f"[cyan]Dry-run param[/cyan]: total={res.total_states}, "
+            f"cached={res.cached_states}, missing={res.missing_states} "
+            f"({res.forcefield} / {res.charge_method})."
+        )
+        return 0
+    if res.execution_mode == "local":
+        console.print(
+            f"[green]Parametrized {res.reconciled_states} state(s) locally[/green] "
+            f"(cached={res.cached_states}, {res.forcefield} / {res.charge_method})."
+        )
+        return 0
+
+    job_ids = [sub.slurm_job_id for sub in res.submitted_jobs]
+    console.print(
+        f"[cyan]Submitted {len(job_ids)} param Slurm job(s)[/cyan] "
+        f"(cached={res.cached_states}, {res.forcefield}/{res.charge_method}, "
+        f"jobs={format_job_id_ranges(job_ids)}, logs={res.slurm_log_dir})."
+    )
+    if args.wait and job_ids:
+        _wait_for_slurm_jobs_live(
+            slurm_engine,
+            job_ids,
+            cwd=proj_dir,
+            label=f"param:{res.forcefield}/{res.charge_method}",
+            console=console,
+        )
+        rec = reconcile_param_manifest(proj_dir, store, manifest_path=res.manifest_path)
+        console.print(
+            f"[green]Reconciled ligand parametrization[/green]: "
+            f"states={rec.parametrized_states}, "
+            f"pending={len(rec.pending_tasks)}, failed={len(rec.failed_tasks)}"
+        )
+        bad_ids = set(rec.failed_tasks) | set(rec.pending_tasks)
+        if bad_ids:
+            _print_slurm_failure_logs(
+                res.submitted_jobs,
+                failed_or_pending_ids=bad_ids,
+                log_dir=res.slurm_log_dir,
+                console=console,
+            )
+            return 1
+    return 0
+
+
 def _handle_tree_command(args: argparse.Namespace, *, console: Console) -> int:
     proj_dir = Path.cwd().resolve()
     if args.substance:
@@ -1025,6 +1176,8 @@ def handle_project_command(
         return _handle_tables_command(args, console=console)
     if args.subcommand == "profile":
         return _handle_profile_command(args, console=console)
+    if args.subcommand == "param":
+        return _handle_param_command(args, console=console)
     if args.subcommand == "tree":
         return _handle_tree_command(args, console=console)
     if args.subcommand == "rm":

@@ -166,6 +166,9 @@ def collect_doctor_checks(
         _check_binary_or_path(name="tool:unidock_bin", raw_target=cfg.tools.unidock_bin)
     )
     checks.append(
+        _check_binary_or_path(name="tool:orca_bin", raw_target=cfg.tools.orca_bin)
+    )
+    checks.append(
         _check_binary_or_path(
             name="tool:schrodinger_bin", raw_target=cfg.tools.schrodinger_bin
         )

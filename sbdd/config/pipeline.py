@@ -55,6 +55,7 @@ class ToolRuntimeConfig(BaseModel):
     immers_bin: str = Field(default="/opt/containers/bin/immers", min_length=1)
     gromacs_bin: str = Field(default="gmx", min_length=1)
     unidock_bin: str = Field(default="unidock", min_length=1)
+    orca_bin: str = Field(default="/opt/containers/bin/orca", min_length=1)
     amber_home: Path | None = None
     conda_env: str = Field(default="sbdd_env", min_length=1)
 

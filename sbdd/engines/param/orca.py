@@ -60,6 +60,19 @@ def setup_orca_environment(nprocs: int) -> dict[str, str]:
     return env
 
 
+def _resolve_orca_binary(orca_bin: str, containers_bin_dir: Path) -> str:
+    """Resolves ORCA wrapper with container-first precedence for bare names."""
+    if "/" not in orca_bin and os.sep not in orca_bin:
+        container_candidate = containers_bin_dir.expanduser().resolve() / orca_bin
+        if (
+            container_candidate.exists()
+            and container_candidate.is_file()
+            and os.access(container_candidate, os.X_OK)
+        ):
+            return str(container_candidate)
+    return str(resolve_binary(orca_bin, containers_bin_dir=containers_bin_dir))
+
+
 def execute_orca_job(
     inp_file: Path,
     out_file: Path,
@@ -68,9 +81,7 @@ def execute_orca_job(
     orca_bin: str = "orca",
 ) -> None:
     """Executes ORCA binary with strict process isolation and normal termination check."""
-    resolved_orca = str(
-        resolve_binary(orca_bin, containers_bin_dir=_DEFAULT_CONTAINERS_BIN_DIR)
-    )
+    resolved_orca = _resolve_orca_binary(orca_bin, _DEFAULT_CONTAINERS_BIN_DIR)
     env = setup_orca_environment(nprocs)
 
     print(f"Exec: {resolved_orca} {inp_file.name}", flush=True)

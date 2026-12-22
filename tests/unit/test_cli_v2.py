@@ -136,9 +136,10 @@ def test_doctor_passes_on_healthy_config_and_fails_on_missing_or_readonly_resour
     store_dir.mkdir()
     gmx = tmp_path / "gmx"
     unidock = tmp_path / "unidock"
+    orca = tmp_path / "orca"
     schrodinger = tmp_path / "schrodinger"
     sif = tmp_path / "schrodinger.sif"
-    for tool_path in (gmx, unidock, schrodinger):
+    for tool_path in (gmx, unidock, orca, schrodinger):
         tool_path.write_text("#!/bin/sh\n", encoding="utf-8")
         tool_path.chmod(0o755)
     sif.write_text("sif-placeholder\n", encoding="utf-8")
@@ -161,6 +162,7 @@ def test_doctor_passes_on_healthy_config_and_fails_on_missing_or_readonly_resour
                 f"  schrodinger_bin: {schrodinger}",
                 f"  gromacs_bin: {gmx}",
                 f"  unidock_bin: {unidock}",
+                f"  orca_bin: {orca}",
                 "  conda_env: sbdd_cluster_env",
             ]
         ),
