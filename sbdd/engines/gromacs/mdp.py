@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-MODULE: workers.gromacs.mdp
+MODULE: sbdd.engines.gromacs.mdp
 =========================================================================================
 ARCHITECTURAL ROLE:
   Generates system-specific GROMACS `.mdp` parameter files (`em.mdp`, `nvt.mdp`,
   `npt_relax.mdp`, `npt_equil.mdp`, `prod.mdp`) and the equilibration playlist
-  (`protocol.txt`) from canonical archetype templates in `assets/mdp/`.
+  (`protocol.txt`) from canonical archetype templates in `sbdd/assets/mdp/`.
 =========================================================================================
 """
 
@@ -15,6 +15,21 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+from typing import Final
+
+_MID_FC_DEFAULT: Final[int] = 500
+_HEAVY_POSRES_THRESHOLD_FC: Final[int] = 250
+_MEMBRANE_STAGE0_PS: Final[float] = 500.0
+_SOLVENT_STAGE0_PS: Final[float] = 200.0
+_MEMBRANE_STAGE_PS: Final[float] = 200.0
+_SOLVENT_STAGE_PS: Final[float] = 100.0
+_NPT_DT_2FS: Final[float] = 0.002
+_MEMBRANE_EQUIL_PS: Final[float] = 500.0
+_SOLVENT_EQUIL_PS: Final[float] = 200.0
+_PS_PER_NS: Final[float] = 1000.0
+_XTC_INTERVAL_PS: Final[float] = 10.0
+_ENERGY_INTERVAL_PS: Final[float] = 2.0
+_MIN_OUTPUT_FRACTION: Final[int] = 10
 
 
 @dataclass(frozen=True)
@@ -111,6 +126,71 @@ def _render_npt_stage(
     )
 
 
+def _render_prod_stage(
+    prod_tpl: str,
+    tpl_path: Path,
+    chunk_ns: float,
+    dt_ps: str,
+    prod_restraints_fc: str,
+    common: MdpCommonParams,
+) -> str:
+    calc_match = re.search(r"(?m)^\s*nstcalcenergy\s*=\s*(\d+)", prod_tpl)
+    if not calc_match:
+        raise ValueError(
+            f"FATAL: Missing 'nstcalcenergy' directive in production template: {tpl_path}"
+        )
+    nstcalc = int(calc_match.group(1))
+    if nstcalc <= 0:
+        raise ValueError(f"FATAL: Invalid non-positive nstcalcenergy={nstcalc}!")
+
+    dt_prod = float(dt_ps)
+    prod_steps = int(round((chunk_ns * _PS_PER_NS) / dt_prod))
+    nstxout = max(
+        1,
+        min(
+            int(round(_XTC_INTERVAL_PS / dt_prod)),
+            max(1, prod_steps // _MIN_OUTPUT_FRACTION),
+        ),
+    )
+    raw_nstenergy = max(
+        nstcalc,
+        min(
+            int(round(_ENERGY_INTERVAL_PS / dt_prod)),
+            max(nstcalc, prod_steps // _MIN_OUTPUT_FRACTION),
+        ),
+    )
+    nstenergy = max(nstcalc, int(round(raw_nstenergy / nstcalc)) * nstcalc)
+
+    prod_define = ""
+    prod_refcoord = "no"
+    if prod_restraints_fc and float(prod_restraints_fc) > 0:
+        prod_define = (
+            f"define                   = -DPOSRES_PROD_{int(float(prod_restraints_fc))}"
+        )
+        prod_refcoord = "com"
+
+    return (
+        prod_tpl.replace("{DEFINE}", prod_define)
+        .replace("{DT}", str(dt_ps))
+        .replace("{NSTEPS}", str(prod_steps))
+        .replace("{NSTXOUT}", str(nstxout))
+        .replace("{NSTENERGY}", str(nstenergy))
+        .replace("{NSTLIST}", common.nstlist)
+        .replace("{VERLET_BUFFER_TOL}", common.verlet_tol)
+        .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
+        .replace("{TAU_T}", common.tau_t)
+        .replace("{TEMP}", common.temp_str)
+        .replace("{PCOUPL_TYPE}", common.pcoupl_type)
+        .replace("{TAU_P}", common.tau_p)
+        .replace("{REF_P}", common.ref_p)
+        .replace("{COMPRESSIBILITY}", common.compressibility)
+        .replace("{REFCOORD_SCALING}", prod_refcoord)
+        .replace("{DISPCORR}", common.disp_corr)
+        .replace("{LINCS_ORDER}", common.lincs_order)
+        .replace("{LINCS_ITER}", common.lincs_iter)
+    )
+
+
 def generate_mdp_protocol(
     templates_dir: Path,
     outdir: Path,
@@ -144,13 +224,13 @@ def generate_mdp_protocol(
     for stale_list in ("protocol.txt", "stages_list.txt"):
         (out_dir / stale_list).unlink(missing_ok=True)
 
-    sorted_forces = sorted(list({int(x) for x in restraint_forces}), reverse=True)
+    sorted_forces = sorted({int(x) for x in restraint_forces}, reverse=True)
     if not sorted_forces:
         raise ValueError("FATAL: restraint_forces cannot be empty!")
     if nstlist <= 0:
         raise ValueError(f"FATAL: nstlist must be a positive integer, got: {nstlist}")
     max_fc = sorted_forces[0]
-    mid_fc = 500 if 500 in sorted_forces else max_fc
+    mid_fc = _MID_FC_DEFAULT if _MID_FC_DEFAULT in sorted_forces else max_fc
 
     dt_prod = float(dt_ps)
     common = MdpCommonParams(
@@ -180,13 +260,23 @@ def generate_mdp_protocol(
 
     (out_dir / "em_steep.mdp").write_text(
         _render_em_stage(
-            em_tpl, f"-DPOSRES_{max_fc} -DPOSRES_LIG_{max_fc}", "0.005", "50000", "none", common
+            em_tpl,
+            f"-DPOSRES_{max_fc} -DPOSRES_LIG_{max_fc}",
+            "0.005",
+            "50000",
+            "none",
+            common,
         ),
         encoding="utf-8",
     )
     (out_dir / "em_lincs.mdp").write_text(
         _render_em_stage(
-            em_tpl, f"-DPOSRES_BB_{mid_fc} -DPOSRES_LIG_{mid_fc}", "0.001", "20000", "h-bonds", common
+            em_tpl,
+            f"-DPOSRES_BB_{mid_fc} -DPOSRES_LIG_{mid_fc}",
+            "0.001",
+            "20000",
+            "h-bonds",
+            common,
         ),
         encoding="utf-8",
     )
@@ -222,12 +312,16 @@ def generate_mdp_protocol(
     playlist.append("eq,nvt_therm.mdp")
 
     for idx, fc in enumerate(sorted_forces):
-        stage_ps = (500.0 if is_membrane else 200.0) if idx == 0 else (200.0 if is_membrane else 100.0)
+        stage_ps = (
+            (_MEMBRANE_STAGE0_PS if is_membrane else _SOLVENT_STAGE0_PS)
+            if idx == 0
+            else (_MEMBRANE_STAGE_PS if is_membrane else _SOLVENT_STAGE_PS)
+        )
         stage_tau_p = "2.0" if idx == 0 else common.tau_p
         stage_tau_t = "0.5" if idx == 0 else common.tau_t
         define_macro = (
             f"-DPOSRES_{fc} -DPOSRES_LIG_{fc}"
-            if fc >= 250
+            if fc >= _HEAVY_POSRES_THRESHOLD_FC
             else f"-DPOSRES_BB_{fc} -DPOSRES_LIG_{fc}"
         )
         stage_fname = f"npt_posres_{fc}.mdp"
@@ -236,7 +330,7 @@ def generate_mdp_protocol(
                 npt_tpl,
                 define_macro,
                 "0.002",
-                str(int(round(stage_ps / 0.002))),
+                str(int(round(stage_ps / _NPT_DT_2FS))),
                 stage_tau_t,
                 stage_tau_p,
                 "com",
@@ -261,7 +355,7 @@ def generate_mdp_protocol(
     )
     playlist.append("eq,npt_free_2fs.mdp")
 
-    equil_ps = 500.0 if is_membrane else 200.0
+    equil_ps = _MEMBRANE_EQUIL_PS if is_membrane else _SOLVENT_EQUIL_PS
     (out_dir / "npt_equil.mdp").write_text(
         _render_npt_stage(
             npt_tpl,
@@ -277,47 +371,13 @@ def generate_mdp_protocol(
     )
     playlist.append("eq,npt_equil.mdp")
 
-    calc_match = re.search(r"(?m)^\s*nstcalcenergy\s*=\s*(\d+)", prod_tpl)
-    if not calc_match:
-        raise ValueError(
-            f"FATAL: Missing 'nstcalcenergy' directive in production template: {tpl_dir / 'prod.mdp'}"
-        )
-    nstcalc = int(calc_match.group(1))
-    if nstcalc <= 0:
-        raise ValueError(f"FATAL: Invalid non-positive nstcalcenergy={nstcalc}!")
-
-    prod_steps = int(round((chunk_ns * 1000.0) / dt_prod))
-    nstxout = max(1, min(int(round(10.0 / dt_prod)), max(1, prod_steps // 10)))
-    raw_nstenergy = max(
-        nstcalc, min(int(round(2.0 / dt_prod)), max(nstcalc, prod_steps // 10))
-    )
-    nstenergy = max(nstcalc, int(round(raw_nstenergy / nstcalc)) * nstcalc)
-
-    prod_define = ""
-    prod_refcoord = "no"
-    if prod_restraints_fc and float(prod_restraints_fc) > 0:
-        prod_define = f"define                   = -DPOSRES_PROD_{int(float(prod_restraints_fc))}"
-        prod_refcoord = "com"
-
-    prod_content = (
-        prod_tpl.replace("{DEFINE}", prod_define)
-        .replace("{DT}", str(dt_ps))
-        .replace("{NSTEPS}", str(prod_steps))
-        .replace("{NSTXOUT}", str(nstxout))
-        .replace("{NSTENERGY}", str(nstenergy))
-        .replace("{NSTLIST}", common.nstlist)
-        .replace("{VERLET_BUFFER_TOL}", common.verlet_tol)
-        .replace("{TC_GRPS}", "PROT_LIG SOL_ION")
-        .replace("{TAU_T}", common.tau_t)
-        .replace("{TEMP}", common.temp_str)
-        .replace("{PCOUPL_TYPE}", common.pcoupl_type)
-        .replace("{TAU_P}", common.tau_p)
-        .replace("{REF_P}", common.ref_p)
-        .replace("{COMPRESSIBILITY}", common.compressibility)
-        .replace("{REFCOORD_SCALING}", prod_refcoord)
-        .replace("{DISPCORR}", common.disp_corr)
-        .replace("{LINCS_ORDER}", common.lincs_order)
-        .replace("{LINCS_ITER}", common.lincs_iter)
+    prod_content = _render_prod_stage(
+        prod_tpl=prod_tpl,
+        tpl_path=tpl_dir / "prod.mdp",
+        chunk_ns=chunk_ns,
+        dt_ps=dt_ps,
+        prod_restraints_fc=prod_restraints_fc,
+        common=common,
     )
     (out_dir / "prod.mdp").write_text(prod_content, encoding="utf-8")
     (out_dir / "protocol.txt").write_text("\n".join(playlist) + "\n", encoding="utf-8")
