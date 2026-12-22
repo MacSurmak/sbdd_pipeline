@@ -38,6 +38,10 @@ from sbdd.engines.param import (
 )
 from sbdd.engines.param.adapters import resources_for_param_config
 from sbdd.engines.param.gaff2 import _sync_mol2_atom_names_to_pdb
+from sbdd.engines.param.openff_param import (
+    allocate_atom_types,
+    load_external_crg_charges,
+)
 from sbdd.engines.param import worker as param_worker
 from sbdd.engines.param.orca import _resolve_orca_binary
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, StageName
@@ -92,9 +96,7 @@ def _build_3d_mol(smiles: str) -> Chem.Mol:
 )
 def test_allocate_atom_types_collision_free(prefix: str, n_atoms: int) -> None:
     """Allocated 2-char types are unique, uppercase-initial, and disjoint from AMBER reserved types."""
-    pytest.importorskip("openff.interchange")
-    openff_mod = pytest.importorskip("sbdd.engines.param.openff_param")
-    types = openff_mod.allocate_atom_types(n_atoms, prefix)
+    types = allocate_atom_types(n_atoms, prefix)
     assert len(types) == n_atoms
     assert len(set(types)) == n_atoms
     for tok in types:
@@ -104,27 +106,23 @@ def test_allocate_atom_types_collision_free(prefix: str, n_atoms: int) -> None:
 
 def test_allocate_atom_types_rejects_invalid_prefix_and_overflow() -> None:
     """Fails fast on unsafe prefix or capacity overflow."""
-    pytest.importorskip("openff.interchange")
-    openff_mod = pytest.importorskip("sbdd.engines.param.openff_param")
     with pytest.raises(ValueError, match="Invalid starting prefix"):
-        openff_mod.allocate_atom_types(5, "a")
+        allocate_atom_types(5, "a")
     with pytest.raises(OverflowError, match="exceeds collision-free slot capacity"):
-        openff_mod.allocate_atom_types(_OVERFLOW_ATOM_COUNT, "Y")
+        allocate_atom_types(_OVERFLOW_ATOM_COUNT, "Y")
 
 
 def test_load_external_crg_charges_roundtrip_and_errors(tmp_path: Path) -> None:
     """Loads float vector cleanly and rejects missing/mismatched charge files."""
-    pytest.importorskip("openff.interchange")
-    openff_mod = pytest.importorskip("sbdd.engines.param.openff_param")
     crg = tmp_path / "lig.crg"
     crg.write_text("  -0.500000\n   0.250000\n   0.250000\n", encoding="utf-8")
-    vals = openff_mod.load_external_crg_charges(crg, _CRG_COUNT)
+    vals = load_external_crg_charges(crg, _CRG_COUNT)
     assert vals == pytest.approx([-0.5, 0.25, 0.25])
 
     with pytest.raises(ValueError, match="Charge count mismatch"):
-        openff_mod.load_external_crg_charges(crg, _CRG_COUNT + 1)
+        load_external_crg_charges(crg, _CRG_COUNT + 1)
     with pytest.raises(FileNotFoundError, match="not found or empty"):
-        openff_mod.load_external_crg_charges(tmp_path / "missing.crg", _CRG_COUNT)
+        load_external_crg_charges(tmp_path / "missing.crg", _CRG_COUNT)
 
 
 def test_sync_mol2_atom_names_to_pdb_and_fail_fast(tmp_path: Path) -> None:

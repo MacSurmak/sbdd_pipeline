@@ -11,16 +11,18 @@ ARCHITECTURAL ROLE:
 =========================================================================================
 """
 
+from __future__ import annotations
+
 import argparse
 from dataclasses import dataclass
+import importlib
 from pathlib import Path
-from typing import Final
-from openff.interchange import Interchange
-from openff.toolkit import ForceField, Molecule
-from openff.toolkit.utils.nagl_wrapper import NAGLToolkitWrapper
-from openff.toolkit.utils.toolkits import GLOBAL_TOOLKIT_REGISTRY
-from openff.units import unit
+from typing import TYPE_CHECKING, Final
 from rdkit import Chem
+
+if TYPE_CHECKING:
+    from openff.interchange import Interchange
+    from openff.toolkit import Molecule
 
 from sbdd.domain.chem.constants import (
     ALPHANUMERIC,
@@ -191,16 +193,20 @@ def _assign_openff_charges(
             raise ValueError(
                 "FATAL: --charges (.crg) is strictly required when charge_method='resp'!"
             )
+        openff_unit = importlib.import_module("openff.units").unit
         charges_f = load_external_crg_charges(Path(charges_arg).resolve(), mol.n_atoms)
-        mol.partial_charges = charges_f * unit.elementary_charge
+        mol.partial_charges = charges_f * openff_unit.elementary_charge
     elif charge_method == "ashgc":
-        if not any(
-            isinstance(t, NAGLToolkitWrapper)
-            for t in GLOBAL_TOOLKIT_REGISTRY.registered_toolkits
-        ):
-            if NAGLToolkitWrapper.is_available():
-                GLOBAL_TOOLKIT_REGISTRY.register_toolkit(NAGLToolkitWrapper)
-        NAGLToolkitWrapper().assign_partial_charges(
+        nagl_cls = importlib.import_module(
+            "openff.toolkit.utils.nagl_wrapper"
+        ).NAGLToolkitWrapper
+        global_reg = importlib.import_module(
+            "openff.toolkit.utils.toolkits"
+        ).GLOBAL_TOOLKIT_REGISTRY
+        if not any(isinstance(t, nagl_cls) for t in global_reg.registered_toolkits):
+            if nagl_cls.is_available():
+                global_reg.register_toolkit(nagl_cls)
+        nagl_cls().assign_partial_charges(
             molecule=mol, partial_charge_method="openff-gnn-am1bcc-1.0.0.pt"
         )
         charges_f = [float(q.m_as("elementary_charge")) for q in mol.partial_charges]
@@ -426,7 +432,8 @@ def main() -> None:
         if line.startswith(("ATOM", "HETATM"))
     ]
 
-    mol = Molecule.from_rdkit(rdmol, allow_undefined_stereo=False)
+    openff_tk = importlib.import_module("openff.toolkit")
+    mol = openff_tk.Molecule.from_rdkit(rdmol, allow_undefined_stereo=False)
     if len(canonical_pdb_names) != mol.n_atoms:
         raise ValueError(
             f"FATAL: Atom count mismatch between PDB block ({len(canonical_pdb_names)}) and molecule ({mol.n_atoms})!"
@@ -445,7 +452,7 @@ def main() -> None:
         if args.forcefield.endswith(".offxml")
         else f"{args.forcefield}.offxml"
     )
-    ff = ForceField(ff_name)
+    ff = openff_tk.ForceField(ff_name)
     interchange = ff.create_interchange(mol.to_topology())
     table = _extract_interchange_params(mol, interchange, atom_types)
 
