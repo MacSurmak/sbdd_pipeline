@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-MODULE: workers.membrane.packmol
+MODULE: sbdd.engines.membrane.packmol
 =========================================================================================
 ARCHITECTURAL ROLE:
   Assembles an explicit asymmetric or symmetric lipid bilayer around a PPM-oriented
@@ -12,7 +12,30 @@ ARCHITECTURAL ROLE:
 import argparse
 import os
 from pathlib import Path
-from core.runtime.executor import run_isolated_cmd
+from typing import Final
+
+from sbdd.orchestration.contracts import CommandSpec
+from sbdd.orchestration.runner import ProcessRunner, resolve_binary
+
+_PACKMOL_TIMEOUT_S: Final[int] = 7200
+_DEFAULT_CONTAINERS_BIN_DIR: Final[Path] = Path("/opt/containers/bin")
+
+
+def _resolve_packmol_binary(
+    binary_name: str,
+    *,
+    containers_bin_dir: Path = _DEFAULT_CONTAINERS_BIN_DIR,
+) -> str:
+    """Resolves packmol-memgen with container-first precedence for bare executable names."""
+    if "/" not in binary_name and os.sep not in binary_name:
+        container_candidate = containers_bin_dir.expanduser().resolve() / binary_name
+        if (
+            container_candidate.exists()
+            and container_candidate.is_file()
+            and os.access(container_candidate, os.X_OK)
+        ):
+            return str(container_candidate)
+    return str(resolve_binary(binary_name, containers_bin_dir=containers_bin_dir))
 
 
 def main() -> None:
@@ -32,8 +55,8 @@ def main() -> None:
     parser.add_argument("--out_id", required=True)
     args = parser.parse_args()
 
-    cmd = [
-        "packmol-memgen",
+    cmd = (
+        _resolve_packmol_binary("packmol-memgen"),
         "--pdb",
         str(args.pdb),
         "--lipids",
@@ -57,19 +80,21 @@ def main() -> None:
         "--notprotonate",
         "-o",
         f"{args.out_id}_mem_complex",
-    ]
+    )
     cache_root = (Path.cwd() / ".packmol_cache").resolve()
     cache_root.mkdir(parents=True, exist_ok=True)
-    exec_env = os.environ.copy()
-    exec_env["NUMBA_CACHE_DIR"] = str(cache_root)
-    exec_env["XDG_CACHE_HOME"] = str(cache_root)
-    exec_env["HOME"] = str(cache_root)
-    run_isolated_cmd(
-        cmd,
-        desc="Packmol-Memgen Lipid Bilayer Packing",
-        timeout_s=7200,
-        env=exec_env,
-        input_text=None,
+    env_overrides = {
+        "NUMBA_CACHE_DIR": str(cache_root),
+        "XDG_CACHE_HOME": str(cache_root),
+        "HOME": str(cache_root),
+    }
+    ProcessRunner().run(
+        CommandSpec(
+            argv=cmd,
+            timeout_seconds=_PACKMOL_TIMEOUT_S,
+            env_overrides=env_overrides,
+        ),
+        cwd=Path.cwd(),
     )
 
     pdb1 = Path(f"{args.out_id}_mem_complex.pdb")

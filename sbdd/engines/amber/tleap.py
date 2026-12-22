@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-MODULE: workers.amber.tleap
+MODULE: sbdd.engines.amber.tleap
 =========================================================================================
 ARCHITECTURAL ROLE:
   Executes AMBER `tleap` to compile both:
@@ -13,26 +13,41 @@ ARCHITECTURAL ROLE:
 """
 
 import argparse
+from collections.abc import Sequence
+import importlib
 from pathlib import Path
-import parmed as pmd
-from core.chem.constants import WATER_MOLARITY, deduce_atom_element
-from core.runtime.executor import run_isolated_cmd
-from workers.amber.pdb_standardizer import (
-    _is_water_residue,
+from typing import Final
+
+from sbdd.domain.chem.constants import WATER_MOLARITY, deduce_atom_element
+from sbdd.engines.amber.pdb_standardizer import (
+    is_water_residue,
     standardize_pdb_for_amber,
 )
+from sbdd.orchestration.contracts import CommandSpec
+from sbdd.orchestration.runner import ProcessRunner
+
+_TLEAP_TIMEOUT_S: Final[int] = 3600
+_MIN_SUBSTRUCTURE_FIELDS: Final[int] = 2
+_MIN_ATOM_FIELDS: Final[int] = 6
+_MIN_BOND_FIELDS: Final[int] = 4
+_SP2_BOND_TYPES: Final[frozenset[str]] = frozenset({"2", "3", "ar", "am"})
+_ADD_PDB_RES_MAP: Final[str] = (
+    'addPdbResMap { {"Zn2+" "ZN"} {"Ca2+" "CA"} {"Mg2+" "MG"} '
+    '{"Na+" "NA"} {"K+" "K"} {"Cl-" "CL"} }\n'
+)
+_ADD_PDB_ATOM_MAP: Final[str] = 'addPdbAtomMap { {"HZ" "HZ3"} }\n'
 
 
 def parse_mol2_resname(mol2_file: Path) -> str:
     """Extracts strict 3-4 letter residue name from canonical Tripos substructure record."""
     in_sub = False
-    for line in mol2_file.read_text(errors="ignore").splitlines():
+    for line in mol2_file.read_text(encoding="utf-8", errors="ignore").splitlines():
         if line.startswith("@<TRIPOS>SUBSTRUCTURE"):
             in_sub = True
             continue
         if in_sub and line.strip():
             parts = line.split()
-            if len(parts) >= 2:
+            if len(parts) >= _MIN_SUBSTRUCTURE_FIELDS:
                 res = parts[1][:4].upper()
                 if res:
                     return res
@@ -41,7 +56,7 @@ def parse_mol2_resname(mol2_file: Path) -> str:
     )
 
 
-def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
+def build_tleap_atom_types_block(mol2_files: Sequence[str]) -> str:
     """
     Parses `@<TRIPOS>ATOM` and `@<TRIPOS>BOND` from custom OpenFF/GAFF2 mol2 files and
     constructs an explicit `addAtomTypes` block for tLEaP to prevent Sp0 warnings.
@@ -52,7 +67,7 @@ def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
         if not p.exists():
             continue
         lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
-        section = None
+        section: str | None = None
         atoms_info: dict[int, tuple[str, str]] = {}
         has_multiple_or_ar_bond: set[int] = set()
 
@@ -65,7 +80,7 @@ def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
                 continue
             if section == "@<TRIPOS>ATOM":
                 parts = l_strip.split()
-                if len(parts) >= 6 and parts[0].isdigit():
+                if len(parts) >= _MIN_ATOM_FIELDS and parts[0].isdigit():
                     a_idx = int(parts[0])
                     a_name = parts[1]
                     a_type = parts[5]
@@ -73,9 +88,9 @@ def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
                     atoms_info[a_idx] = (a_type, elem)
             elif section == "@<TRIPOS>BOND":
                 parts = l_strip.split()
-                if len(parts) >= 4 and parts[0].isdigit():
+                if len(parts) >= _MIN_BOND_FIELDS and parts[0].isdigit():
                     a1, a2, b_type = int(parts[1]), int(parts[2]), parts[3].lower()
-                    if b_type in {"2", "3", "ar", "am"}:
+                    if b_type in _SP2_BOND_TYPES:
                         has_multiple_or_ar_bond.add(a1)
                         has_multiple_or_ar_bond.add(a2)
 
@@ -95,8 +110,37 @@ def build_tleap_atom_types_block(mol2_files: list[str]) -> str:
 
 def _count_water_residues_in_pdb(pdb_path: Path) -> int:
     """Counts water molecules topologically via ParmEd without hardcoded residue name lists."""
-    struct = pmd.load_file(str(pdb_path))
-    return sum(1 for r in struct.residues if _is_water_residue(r))
+    pmd_mod = importlib.import_module("parmed")
+    struct = pmd_mod.load_file(str(pdb_path))
+    return sum(1 for r in struct.residues if is_water_residue(r))
+
+
+def _render_tleap_preamble(
+    *,
+    protein_ff: str,
+    gaff_ff: str,
+    lipid_ff: str,
+    water_leaprc: str,
+    atom_types_block: str,
+    mol2s: Sequence[str],
+    frcmods: Sequence[str],
+) -> str:
+    """Builds the shared tLEaP preamble for dry, solvation-pass, and production inputs."""
+    chunks: list[str] = [
+        f"source {protein_ff}\nsource {gaff_ff}\nsource {lipid_ff}\nsource {water_leaprc}\n"
+    ]
+    if atom_types_block:
+        chunks.append(atom_types_block)
+    for m in mol2s:
+        res_code = parse_mol2_resname(Path(m))
+        chunks.append(f"{res_code} = loadmol2 {m}\n")
+    for m in frcmods:
+        chunks.append(f"loadAmberParams {m}\n")
+    chunks.append(_ADD_PDB_RES_MAP)
+    chunks.append(_ADD_PDB_ATOM_MAP)
+    chunks.append("complex = loadPdb complex_clean.pdb\n")
+    chunks.append("set default PBRadii mbondi3\nsource apply_bonds.in\n")
+    return "".join(chunks)
 
 
 def cmd_tleap_dry(args: argparse.Namespace) -> None:
@@ -110,34 +154,29 @@ def cmd_tleap_dry(args: argparse.Namespace) -> None:
     )
 
     atom_types_block = build_tleap_atom_types_block(args.mol2s)
-    with open("tleap_dry.in", "w", encoding="utf-8") as f:
-        f.write(
-            f"source {args.protein_ff}\nsource {args.gaff_ff}\nsource {args.lipid_ff}\nsource {args.water_leaprc}\n"
-        )
-        if atom_types_block:
-            f.write(atom_types_block)
-        for m in args.mol2s:
-            res_code = parse_mol2_resname(Path(m))
-            f.write(f"{res_code} = loadmol2 {m}\n")
-        for m in args.frcmods:
-            f.write(f"loadAmberParams {m}\n")
-        f.write(
-            'addPdbResMap { {"Zn2+" "ZN"} {"Ca2+" "CA"} {"Mg2+" "MG"} {"Na+" "NA"} {"K+" "K"} {"Cl-" "CL"} }\n'
-        )
-        f.write('addPdbAtomMap { {"HZ" "HZ3"} }\n')
-        f.write("complex = loadPdb complex_clean.pdb\n")
-        f.write("set default PBRadii mbondi3\nsource apply_bonds.in\n")
-        f.write("charge complex\n")
-        f.write(
-            "saveAmberParm complex complex_dry.prmtop complex_dry.inpcrd\nsavepdb complex complex_dry_tleap.pdb\nquit\n"
-        )
+    preamble = _render_tleap_preamble(
+        protein_ff=str(args.protein_ff),
+        gaff_ff=str(args.gaff_ff),
+        lipid_ff=str(args.lipid_ff),
+        water_leaprc=str(args.water_leaprc),
+        atom_types_block=atom_types_block,
+        mol2s=args.mol2s,
+        frcmods=args.frcmods,
+    )
+    script = (
+        preamble
+        + "charge complex\n"
+        + "saveAmberParm complex complex_dry.prmtop complex_dry.inpcrd\n"
+        + "savepdb complex complex_dry_tleap.pdb\nquit\n"
+    )
+    Path("tleap_dry.in").write_text(script, encoding="utf-8")
 
-    run_isolated_cmd(
-        ["tleap", "-f", "tleap_dry.in"],
-        desc="tLEaP Dry Topology Build",
-        timeout_s=3600,
-        env=None,
-        input_text=None,
+    ProcessRunner().run(
+        CommandSpec(
+            argv=("tleap", "-f", "tleap_dry.in"),
+            timeout_seconds=_TLEAP_TIMEOUT_S,
+        ),
+        cwd=Path.cwd(),
     )
 
 
@@ -150,8 +189,8 @@ def cmd_tleap(args: argparse.Namespace) -> None:
         strip_water=(not bool(args.membrane)),
     )
 
-    box = args.water_box
-    leaprc_water = args.water_leaprc
+    box = str(args.water_box)
+    leaprc_water = str(args.water_leaprc)
     box_cmd = (
         f"solvateBox complex {box} {args.box_padding}"
         if args.box_type == "box"
@@ -159,36 +198,29 @@ def cmd_tleap(args: argparse.Namespace) -> None:
     )
 
     atom_types_block = build_tleap_atom_types_block(args.mol2s)
+    preamble = _render_tleap_preamble(
+        protein_ff=str(args.protein_ff),
+        gaff_ff=str(args.gaff_ff),
+        lipid_ff=str(args.lipid_ff),
+        water_leaprc=leaprc_water,
+        atom_types_block=atom_types_block,
+        mol2s=args.mol2s,
+        frcmods=args.frcmods,
+    )
 
-    with open("tleap_solv.in", "w", encoding="utf-8") as f:
-        f.write(
-            f"source {args.protein_ff}\nsource {args.gaff_ff}\nsource {args.lipid_ff}\nsource {leaprc_water}\n"
-        )
-        if atom_types_block:
-            f.write(atom_types_block)
-        for m in args.mol2s:
-            res_code = parse_mol2_resname(Path(m))
-            f.write(f"{res_code} = loadmol2 {m}\n")
-        for m in args.frcmods:
-            f.write(f"loadAmberParams {m}\n")
-        f.write(
-            'addPdbResMap { {"Zn2+" "ZN"} {"Ca2+" "CA"} {"Mg2+" "MG"} {"Na+" "NA"} {"K+" "K"} {"Cl-" "CL"} }\n'
-        )
-        f.write('addPdbAtomMap { {"HZ" "HZ3"} }\n')
-        f.write("complex = loadPdb complex_clean.pdb\n")
-        f.write("set default PBRadii mbondi3\nsource apply_bonds.in\n")
-        if not args.membrane:
-            f.write(f"{box_cmd}\n")
-        else:
-            f.write("setBox complex vdw\n")
-        f.write("savepdb complex complex_solv.pdb\nquit\n")
+    solv_box_line = f"{box_cmd}\n" if not args.membrane else "setBox complex vdw\n"
+    Path("tleap_solv.in").write_text(
+        preamble + solv_box_line + "savepdb complex complex_solv.pdb\nquit\n",
+        encoding="utf-8",
+    )
 
-    run_isolated_cmd(
-        ["tleap", "-f", "tleap_solv.in"],
-        desc="tLEaP Solvation Pass",
-        timeout_s=3600,
-        env=None,
-        input_text=None,
+    runner = ProcessRunner()
+    runner.run(
+        CommandSpec(
+            argv=("tleap", "-f", "tleap_solv.in"),
+            timeout_seconds=_TLEAP_TIMEOUT_S,
+        ),
+        cwd=Path.cwd(),
     )
 
     salt_pairs = 0
@@ -201,42 +233,27 @@ def cmd_tleap(args: argparse.Namespace) -> None:
             )
         salt_pairs = int(round(wat_count * (salt_conc / WATER_MOLARITY)))
 
-    with open("tleap.in", "w", encoding="utf-8") as f:
-        f.write(
-            f"source {args.protein_ff}\nsource {args.gaff_ff}\nsource {args.lipid_ff}\nsource {leaprc_water}\n"
-        )
-        if atom_types_block:
-            f.write(atom_types_block)
-        for m in args.mol2s:
-            res_code = parse_mol2_resname(Path(m))
-            f.write(f"{res_code} = loadmol2 {m}\n")
-        for m in args.frcmods:
-            f.write(f"loadAmberParams {m}\n")
-        f.write(
-            'addPdbResMap { {"Zn2+" "ZN"} {"Ca2+" "CA"} {"Mg2+" "MG"} {"Na+" "NA"} {"K+" "K"} {"Cl-" "CL"} }\n'
-        )
-        f.write('addPdbAtomMap { {"HZ" "HZ3"} }\n')
-        f.write("complex = loadPdb complex_clean.pdb\n")
-        f.write("set default PBRadii mbondi3\nsource apply_bonds.in\n")
-        if not args.membrane:
-            f.write(f"{box_cmd}\n")
-            f.write("addIonsRand complex Cl- 0\naddIonsRand complex K+ 0\n")
-            if salt_pairs > 0:
-                f.write(f"addIonsRand complex K+ {salt_pairs} Cl- {salt_pairs}\n")
-        else:
-            f.write("setBox complex vdw\n")
-            f.write("addIonsRand complex Cl- 0\naddIonsRand complex K+ 0\n")
-        f.write("charge complex\n")
-        f.write(
-            "saveAmberParm complex complex.prmtop complex.inpcrd\nsavepdb complex complex_tleap.pdb\nquit\n"
-        )
+    prod_lines = [preamble]
+    if not args.membrane:
+        prod_lines.append(f"{box_cmd}\n")
+        prod_lines.append("addIonsRand complex Cl- 0\naddIonsRand complex K+ 0\n")
+        if salt_pairs > 0:
+            prod_lines.append(f"addIonsRand complex K+ {salt_pairs} Cl- {salt_pairs}\n")
+    else:
+        prod_lines.append("setBox complex vdw\n")
+        prod_lines.append("addIonsRand complex Cl- 0\naddIonsRand complex K+ 0\n")
+    prod_lines.append("charge complex\n")
+    prod_lines.append(
+        "saveAmberParm complex complex.prmtop complex.inpcrd\nsavepdb complex complex_tleap.pdb\nquit\n"
+    )
+    Path("tleap.in").write_text("".join(prod_lines), encoding="utf-8")
 
-    run_isolated_cmd(
-        ["tleap", "-f", "tleap.in"],
-        desc="tLEaP Production Topology Build",
-        timeout_s=3600,
-        env=None,
-        input_text=None,
+    runner.run(
+        CommandSpec(
+            argv=("tleap", "-f", "tleap.in"),
+            timeout_seconds=_TLEAP_TIMEOUT_S,
+        ),
+        cwd=Path.cwd(),
     )
 
 
