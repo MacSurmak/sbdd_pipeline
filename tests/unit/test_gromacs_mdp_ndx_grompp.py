@@ -412,3 +412,88 @@ def test_grompp_maxwarn_diagnostics_and_audited_runner(
             audit_jsonl_path=audit_path,
             timeout_s=120,
         )
+
+
+def test_ndx_posre_cli_accepts_gmx_bin_space_forces_and_float_prod_fc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies md_setup worker -> ndx_posre CLI contract (--gmx_bin, space-separated --forces, float --prod_fc)."""
+    monkeypatch.chdir(tmp_path)
+    gro_path = tmp_path / "step3_input.gro"
+    gro_path.write_text("dummy gro\n0\n   1.0 1.0 1.0\n", encoding="utf-8")
+    dry_prmtop = tmp_path / "complex_dry.prmtop"
+    dry_prmtop.write_text("dummy prmtop\n", encoding="utf-8")
+    top_path = tmp_path / "topol.top"
+    top_path.write_text(
+        "[ moleculetype ]\n"
+        "Protein_A 3\n"
+        "[ atoms ]\n"
+        "1 N 1 ALA N 1 0.0 14.01\n"
+        "2 CA 1 ALA CA 2 0.0 12.01\n"
+        "3 C 1 ALA C 3 0.0 12.01\n"
+        "4 N 2 GLY N 4 0.0 14.01\n"
+        "5 CA 2 GLY CA 5 0.0 12.01\n"
+        "[ moleculetype ]\n"
+        "SOL 3\n"
+        "[ atoms ]\n"
+        "1 OW 1 SOL OW 1 0.0 15.999\n"
+        "2 HW1 1 SOL HW1 2 0.0 1.008\n"
+        "3 HW2 1 SOL HW2 3 0.0 1.008\n"
+        "[ system ]\n"
+        "Test\n"
+        "[ molecules ]\n"
+        "Protein_A 1\n"
+        "SOL 1\n",
+        encoding="utf-8",
+    )
+
+    captured_argv: list[tuple[str, ...]] = []
+
+    class _FakeRunner:
+        def run(
+            self,
+            spec: ndx_posre.CommandSpec,
+            *,
+            cwd: Path,
+            stdin_text: str | None = None,
+        ) -> None:
+            del stdin_text
+            captured_argv.append(spec.argv)
+            with open(cwd / "index.ndx", "w", encoding="utf-8") as handle:
+                ndx_posre.write_ndx_group(handle, "System", list(range(1, 9)))
+
+    monkeypatch.setattr(ndx_posre, "count_dry_top_atoms", lambda _p: 5)
+    monkeypatch.setattr(ndx_posre, "ProcessRunner", _FakeRunner)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "ndx_posre",
+            "--input_gro",
+            str(gro_path),
+            "--topol",
+            str(top_path),
+            "--dry_prmtop",
+            str(dry_prmtop),
+            "--forces",
+            "1000 500 250 100 50 10",
+            "--gmx_bin",
+            "/opt/containers/bin/gmx",
+            "--prod_fc",
+            "50.0",
+            "--prod_group",
+            "C-alpha",
+        ],
+    )
+
+    ndx_posre.main()
+
+    assert captured_argv == [
+        ("/opt/containers/bin/gmx", "make_ndx", "-f", str(gro_path), "-o", "index.ndx")
+    ]
+    groups = ndx_posre.parse_ndx(tmp_path / "index.ndx")
+    assert groups["PROT_LIG"] == [1, 2, 3, 4, 5]
+    assert groups["SOL_ION"] == [6, 7, 8]
+    for fc in (1000, 500, 250, 100, 50, 10):
+        assert (tmp_path / f"posre_Protein_A_{fc}.itp").is_file()
+        assert (tmp_path / f"posre_bb_Protein_A_{fc}.itp").is_file()
+    assert (tmp_path / "posre_prod_Protein_A_50.itp").is_file()

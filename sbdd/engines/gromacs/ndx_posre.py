@@ -414,7 +414,9 @@ def generate_posre(
     if not forces_str or not forces_str.strip():
         raise ValueError("FATAL: --forces argument cannot be empty.")
 
-    raw_forces = [int(float(x.strip())) for x in forces_str.split(",") if x.strip()]
+    raw_forces = [
+        int(float(tok)) for tok in forces_str.replace(",", " ").split() if tok
+    ]
     if not raw_forces:
         raise ValueError("FATAL: No valid force constants parsed from configuration.")
 
@@ -476,18 +478,23 @@ def main() -> None:
     parser.add_argument("--topol", required=True)
     parser.add_argument("--dry_prmtop", required=True)
     parser.add_argument("--forces", required=True)
-    parser.add_argument("--prod_fc", type=int, default=0)
+    parser.add_argument("--prod_fc", type=float, default=0.0)
     parser.add_argument("--prod_group", default="C-alpha")
+    parser.add_argument("--gmx_bin", default=None)
     args = parser.parse_args()
 
     dry_prmtop_p = Path(args.dry_prmtop).resolve()
     n_dry_atoms = count_dry_top_atoms(dry_prmtop_p)
 
-    gmx_bin = str(
-        resolve_binary(
-            "gmx",
-            containers_bin_dir=DEFAULT_CONTAINERS_BIN_DIR,
-            prefer_containers=True,
+    gmx_bin = (
+        str(args.gmx_bin)
+        if args.gmx_bin
+        else str(
+            resolve_binary(
+                "gmx",
+                containers_bin_dir=DEFAULT_CONTAINERS_BIN_DIR,
+                prefer_containers=True,
+            )
         )
     )
     ProcessRunner().run(
@@ -505,7 +512,7 @@ def main() -> None:
         top_file=top_p,
         n_dry_atoms=n_dry_atoms,
     )
-    prod_fc_val = int(args.prod_fc) if args.prod_fc else 0
+    prod_fc_val = round(float(args.prod_fc)) if args.prod_fc else 0
     prod_grp_str = str(args.prod_group).strip() if args.prod_group else "C-alpha"
     generate_posre(
         top_file=top_p,
