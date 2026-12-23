@@ -82,6 +82,14 @@ def detect_schema_drift(engine: Engine) -> tuple[str, ...]:
         for col in table.columns:
             if col.name not in live_cols:
                 drift.append(f"missing_column:{table.name}.{col.name}")
+        live_indexes = {
+            str(idx_info["name"])
+            for idx_info in insp.get_indexes(table.name)
+            if idx_info.get("name")
+        }
+        for idx in sorted(table.indexes, key=lambda x: str(x.name)):
+            if idx.name and idx.name not in live_indexes:
+                drift.append(f"missing_index:{table.name}.{idx.name}")
     return tuple(drift)
 
 
@@ -98,6 +106,7 @@ def run_migrations(engine: Engine) -> tuple[str, ...]:
 
     insp = inspect(engine)
     pending_ddls: list[tuple[str, str]] = []
+    pending_indexes: list[tuple[str, sa.Index]] = []
     for table in sorted(Base.metadata.tables.values(), key=lambda t: t.name):
         live_cols = {str(col_info["name"]) for col_info in insp.get_columns(table.name)}
         for col in table.columns:
@@ -105,24 +114,36 @@ def run_migrations(engine: Engine) -> tuple[str, ...]:
                 mig_id = f"add_col:{table.name}.{col.name}"
                 ddl = _build_add_column_sql(engine, table, col.name)
                 pending_ddls.append((mig_id, ddl))
+        live_indexes = {
+            str(idx_info["name"])
+            for idx_info in insp.get_indexes(table.name)
+            if idx_info.get("name")
+        }
+        for idx in sorted(table.indexes, key=lambda x: str(x.name)):
+            if idx.name and idx.name not in live_indexes:
+                pending_indexes.append((f"add_idx:{table.name}.{idx.name}", idx))
 
     applied: list[str] = []
+    record_sql = (
+        text(
+            f"INSERT OR REPLACE INTO {SCHEMA_MIGRATIONS_TABLE} (id, applied_at) "
+            "VALUES (:mig_id, :applied_at)"
+        )
+        if engine.dialect.name == "sqlite"
+        else text(
+            f"INSERT INTO {SCHEMA_MIGRATIONS_TABLE} (id, applied_at) "
+            "VALUES (:mig_id, :applied_at) "
+            "ON CONFLICT (id) DO UPDATE SET applied_at = EXCLUDED.applied_at"
+        )
+    )
     with engine.begin() as conn:
         _ensure_migrations_table(conn)
         for mig_id, ddl in pending_ddls:
             conn.execute(text(ddl))
-            conn.execute(
-                text(
-                    f"INSERT OR REPLACE INTO {SCHEMA_MIGRATIONS_TABLE} (id, applied_at) "
-                    "VALUES (:mig_id, :applied_at)"
-                )
-                if engine.dialect.name == "sqlite"
-                else text(
-                    f"INSERT INTO {SCHEMA_MIGRATIONS_TABLE} (id, applied_at) "
-                    "VALUES (:mig_id, :applied_at) "
-                    "ON CONFLICT (id) DO UPDATE SET applied_at = EXCLUDED.applied_at"
-                ),
-                {"mig_id": mig_id, "applied_at": _utc_iso()},
-            )
+            conn.execute(record_sql, {"mig_id": mig_id, "applied_at": _utc_iso()})
+            applied.append(mig_id)
+        for mig_id, idx in pending_indexes:
+            idx.create(bind=conn, checkfirst=True)
+            conn.execute(record_sql, {"mig_id": mig_id, "applied_at": _utc_iso()})
             applied.append(mig_id)
     return tuple(applied)

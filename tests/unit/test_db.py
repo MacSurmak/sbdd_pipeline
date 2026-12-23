@@ -4,8 +4,8 @@ import hashlib
 from pathlib import Path
 from typing import Final
 import pytest
-from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.orm import Session
 
 from sbdd.db import (
@@ -29,7 +29,10 @@ from sbdd.db import (
     TrajectoryCluster,
     create_docking_run,
     get_next_chunk_index,
+    detect_schema_drift,
     init_project_db,
+    run_migrations,
+    library_substances,
     query_cached_docking_substance_ids,
     query_docking_run_ranking,
     register_artifact,
@@ -273,7 +276,15 @@ def test_m2m_library_dedup_docking_cache_ranking_and_run_delete_safety(
                 library_name="fda_approved",
             )
             assert sub1_a.id == sub1_b.id
-            assert len(sub1_a.libraries) == EXPECTED_LIBRARY_COUNT
+            lib_cnt = int(
+                s.scalar(
+                    select(func.count(library_substances.c.library_id)).where(
+                        library_substances.c.substance_id == sub1_a.id
+                    )
+                )
+                or 0
+            )
+            assert lib_cnt == EXPECTED_LIBRARY_COUNT
 
             param_hash = "d" * 64
             pose_weak = DockingPose(
@@ -417,7 +428,15 @@ def test_dynamic_md_chunks_restraints_mmpbsa_and_cascade_delete(tmp_path: Path) 
             )
             s.flush()
 
-            assert len(md_sys.restraints) == EXPECTED_RESTRAINT_STEPS
+            restraint_cnt = int(
+                s.scalar(
+                    select(func.count(SystemRestraint.id)).where(
+                        SystemRestraint.md_system_id == md_sys.id
+                    )
+                )
+                or 0
+            )
+            assert restraint_cnt == EXPECTED_RESTRAINT_STEPS
             assert (
                 get_next_chunk_index(s, md_system_id=md_sys.id, replicate=1)
                 == EXPECTED_NEXT_CHUNK_AFTER_25
@@ -527,8 +546,11 @@ def test_gat1_cofactors_epik_runs_and_clustering_medoid_lineage(tmp_path: Path) 
             )
             s.add(epik_state)
             s.flush()
-            assert len(epik.run_states) == 1
-            assert epik.run_states[0].population_pct == EXPECTED_EPIK_POPULATION
+            ers_rows = s.scalars(
+                select(EpikRunState).where(EpikRunState.epik_run_id == epik.id)
+            ).all()
+            assert len(ers_rows) == 1
+            assert ers_rows[0].population_pct == EXPECTED_EPIK_POPULATION
 
             # GAT-1 structural cofactors: 2 distinct Na+ sites + 1 Cl- site
             na1 = StructuralPose(
@@ -614,5 +636,80 @@ def test_gat1_cofactors_epik_runs_and_clustering_medoid_lineage(tmp_path: Path) 
             s.refresh(medoid_frame)
             assert s.scalars(select(TrajectoryCluster)).all() == []
             assert medoid_frame.source_cluster_id is None
+    finally:
+        engine.dispose()
+
+
+def test_lazy_raise_forbids_implicit_relationship_loading(tmp_path: Path) -> None:
+    """Accessing an unloaded ORM relationship must fail fast with InvalidRequestError."""
+    db_path = tmp_path / "lazy_raise.db"
+    engine, factory = init_project_db(db_path, create_if_missing=True)
+    try:
+        with session_scope(factory) as s:
+            art = Artifact(
+                key="receptors/t_lazy/f_lazy.pdb",
+                sha256="f" * 64,
+                size_bytes=16,
+                kind="receptor_pdb",
+            )
+            t = Target(name="T_LAZY")
+            s.add_all([art, t])
+            s.flush()
+            s.add(
+                ReceptorFrame(
+                    target_id=t.id,
+                    name="f_lazy",
+                    source_type="pdb",
+                    artifact_key=art.key,
+                )
+            )
+
+        with session_scope(factory) as s:
+            t_loaded = s.scalar(select(Target).where(Target.name == "T_LAZY"))
+            assert t_loaded is not None
+            with pytest.raises(InvalidRequestError, match="lazy='raise'"):
+                _ = t_loaded.frames
+    finally:
+        engine.dispose()
+
+
+def test_run_migrations_creates_missing_hot_path_indexes_on_legacy_db(tmp_path: Path) -> None:
+    """run_migrations must detect and idempotently recreate missing hot-path ORM indexes."""
+    db_path = tmp_path / "legacy_idx.db"
+    engine, _ = init_project_db(db_path, create_if_missing=True)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("DROP INDEX ix_docking_pose_sub"))
+            conn.execute(text("DROP INDEX ix_substance_state_sub"))
+
+        drift_before = detect_schema_drift(engine)
+        assert "missing_index:docking_poses.ix_docking_pose_sub" in drift_before
+        assert "missing_index:substance_states.ix_substance_state_sub" in drift_before
+
+        applied = run_migrations(engine)
+        assert "add_idx:docking_poses.ix_docking_pose_sub" in applied
+        assert "add_idx:substance_states.ix_substance_state_sub" in applied
+        assert detect_schema_drift(engine) == ()
+
+        # Second run must be a strict no-op
+        assert run_migrations(engine) == ()
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_pragmas_include_analysis_limit_cache_and_wal(tmp_path: Path) -> None:
+    """SQLite engine must enforce WAL, 256 MiB cache, and PRAGMA analysis_limit=1000."""
+    expected_cache_kib = -262144
+    expected_analysis_limit = 1000
+    db_path = tmp_path / "pragmas_db1.db"
+    engine, _ = init_project_db(db_path, create_if_missing=True)
+    try:
+        with engine.connect() as conn:
+            jmode = str(conn.execute(text("PRAGMA journal_mode")).scalar_one()).lower()
+            cache_size = int(conn.execute(text("PRAGMA cache_size")).scalar_one())
+            analysis_limit = int(conn.execute(text("PRAGMA analysis_limit")).scalar_one())
+        assert jmode == "wal"
+        assert cache_size == expected_cache_kib
+        assert analysis_limit == expected_analysis_limit
     finally:
         engine.dispose()

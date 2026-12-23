@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import insert, select
 
 from sbdd.cli import dispatch
 from sbdd.db import (
@@ -25,6 +25,7 @@ from sbdd.db import (
     SubstanceState,
     Target,
     init_project_db,
+    library_substances,
     session_scope,
 )
 from sbdd.orchestration import (
@@ -155,8 +156,13 @@ def _seed_project_for_rm(proj_dir: Path) -> None:
         )
         s.add(scr_sub)
         s.flush()
-        lib.substances.append(scr_sub)
-        lib.substances.append(param_sub)
+        s.execute(
+            insert(library_substances),
+            [
+                {"library_id": lib.id, "substance_id": scr_sub.id},
+                {"library_id": lib.id, "substance_id": param_sub.id},
+            ],
+        )
 
         dp = DockingPose(
             receptor_frame_id=frame.id,

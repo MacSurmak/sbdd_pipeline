@@ -17,7 +17,7 @@ from typing import Final, Literal
 from pydantic import BaseModel, ConfigDict
 from rdkit import Chem
 from sqlalchemy import case, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from sbdd.config import (
     ConfigRepository,
@@ -35,6 +35,7 @@ from sbdd.db import (
     DockingRunPose,
     Library,
     ReceptorFrame,
+    StructuralPose,
     Substance,
     SubstanceState,
     Target,
@@ -298,7 +299,16 @@ def _select_ready_frames(
     target: str | None,
     frames: Sequence[str] | None,
 ) -> list[ReceptorFrame]:
-    stmt = select(ReceptorFrame).where(ReceptorFrame.state == "ready")
+    stmt = (
+        select(ReceptorFrame)
+        .options(
+            joinedload(ReceptorFrame.target),
+            selectinload(ReceptorFrame.structural_poses)
+            .joinedload(StructuralPose.substance_state)
+            .joinedload(SubstanceState.substance),
+        )
+        .where(ReceptorFrame.state == "ready")
+    )
     if target is not None:
         t_obj = session.scalar(select(Target).where(Target.name == target))
         if t_obj is None:

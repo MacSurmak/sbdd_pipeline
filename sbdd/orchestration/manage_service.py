@@ -18,6 +18,7 @@ from sbdd.db import (
     DockingPose,
     DockingRun,
     EpikRun,
+    EpikRunState,
     Library,
     MdSystem,
     ReceptorFrame,
@@ -26,6 +27,7 @@ from sbdd.db import (
     SubstanceState,
     Target,
     init_project_db,
+    md_system_cofactors,
     session_scope,
 )
 from sbdd.orchestration.import_service import (
@@ -94,30 +96,61 @@ def _delete_scope_overrides(
 def _delete_substance_state_cascade(
     session: Session, st: SubstanceState, name: str
 ) -> EntityRemovalResult:
-    pose_ids = [p.id for p in st.structural_poses]
+    poses = list(
+        session.scalars(
+            select(StructuralPose).where(StructuralPose.substance_state_id == st.id)
+        ).all()
+    )
+    pose_ids = [p.id for p in poses]
     affected_systems: dict[int, MdSystem] = {}
-    candidate_frames: dict[int, ReceptorFrame] = {}
+    candidate_frame_ids: set[int] = set()
 
     for sys_lig in session.scalars(
         select(MdSystem).where(MdSystem.ligand_state_id == st.id)
     ).all():
         affected_systems[sys_lig.id] = sys_lig
-        candidate_frames[sys_lig.receptor_frame_id] = sys_lig.receptor_frame
+        candidate_frame_ids.add(sys_lig.receptor_frame_id)
 
-    for pose in st.structural_poses:
-        candidate_frames[pose.receptor_frame_id] = pose.receptor_frame
-        for sys_cof in pose.cofactor_systems:
+    for pose in poses:
+        candidate_frame_ids.add(pose.receptor_frame_id)
+
+    if pose_ids:
+        for sys_cof in session.scalars(
+            select(MdSystem)
+            .join(
+                md_system_cofactors,
+                md_system_cofactors.c.md_system_id == MdSystem.id,
+            )
+            .where(md_system_cofactors.c.structural_pose_id.in_(pose_ids))
+        ).all():
             affected_systems[sys_cof.id] = sys_cof
-            candidate_frames[sys_cof.receptor_frame_id] = sys_cof.receptor_frame
+            candidate_frame_ids.add(sys_cof.receptor_frame_id)
 
     sys_ids_to_del = set(affected_systems)
-    frames_to_del: list[ReceptorFrame] = [
-        f_obj
-        for f_obj in candidate_frames.values()
-        if not [s for s in f_obj.md_systems if s.id not in sys_ids_to_del]
-    ]
+    frames_to_del: list[ReceptorFrame] = []
+    if candidate_frame_ids:
+        candidate_frames = session.scalars(
+            select(ReceptorFrame).where(ReceptorFrame.id.in_(candidate_frame_ids))
+        ).all()
+        for f_obj in candidate_frames:
+            remaining_sys_ids = [
+                sid
+                for sid in session.scalars(
+                    select(MdSystem.id).where(MdSystem.receptor_frame_id == f_obj.id)
+                ).all()
+                if sid not in sys_ids_to_del
+            ]
+            if not remaining_sys_ids:
+                frames_to_del.append(f_obj)
+
     frame_ids_to_del = {f_obj.id for f_obj in frames_to_del}
-    affected_epik_run_ids = {ers.epik_run_id for ers in st.epik_run_states}
+    affected_epik_run_ids = set(
+        session.scalars(
+            select(EpikRunState.epik_run_id).where(
+                EpikRunState.substance_state_id == st.id
+            )
+        ).all()
+    )
 
     _delete_scope_overrides(session, scope_type="system", scope_ids=sys_ids_to_del)
     _delete_scope_overrides(session, scope_type="frame", scope_ids=frame_ids_to_del)
@@ -131,14 +164,19 @@ def _delete_substance_state_cascade(
         session.delete(f_obj)
     session.flush()
 
-    session.expire(st, ["structural_poses"])
     session.delete(st)
     session.flush()
 
     for er_id in sorted(affected_epik_run_ids):
-        er_obj = session.get(EpikRun, er_id)
-        if er_obj is not None and not er_obj.run_states:
-            session.delete(er_obj)
+        has_states = session.scalar(
+            select(EpikRunState.id)
+            .where(EpikRunState.epik_run_id == er_id)
+            .limit(1)
+        )
+        if has_states is None:
+            er_obj = session.get(EpikRun, er_id)
+            if er_obj is not None:
+                session.delete(er_obj)
 
     return EntityRemovalResult(
         entity_type="SubstanceState",
@@ -154,8 +192,16 @@ def _delete_substance_state_cascade(
 def _remove_primary_entity(session: Session, name: str) -> EntityRemovalResult | None:
     target = session.scalar(select(Target).where(Target.name == name))
     if target is not None:
-        frame_ids = {f.id for f in target.frames}
-        sys_ids = {s.id for s in target.md_systems}
+        frame_ids = set(
+            session.scalars(
+                select(ReceptorFrame.id).where(ReceptorFrame.target_id == target.id)
+            ).all()
+        )
+        sys_ids = set(
+            session.scalars(
+                select(MdSystem.id).where(MdSystem.target_id == target.id)
+            ).all()
+        )
         _delete_scope_overrides(session, scope_type="system", scope_ids=sys_ids)
         _delete_scope_overrides(session, scope_type="frame", scope_ids=frame_ids)
         _delete_scope_overrides(session, scope_type="target", scope_ids={target.id})
@@ -180,7 +226,11 @@ def _remove_primary_entity(session: Session, name: str) -> EntityRemovalResult |
 
     frame = session.scalar(select(ReceptorFrame).where(ReceptorFrame.name == name))
     if frame is not None:
-        sys_ids = {s.id for s in frame.md_systems}
+        sys_ids = set(
+            session.scalars(
+                select(MdSystem.id).where(MdSystem.receptor_frame_id == frame.id)
+            ).all()
+        )
         _delete_scope_overrides(session, scope_type="system", scope_ids=sys_ids)
         _delete_scope_overrides(session, scope_type="frame", scope_ids={frame.id})
         session.delete(frame)

@@ -11,6 +11,7 @@ import yaml
 from rdkit import Chem
 from rdkit.Chem import rdDistGeom
 from sqlalchemy import select
+from sqlalchemy.orm import joinedload, selectinload
 
 from sbdd.config import (
     ConfigRepository,
@@ -33,6 +34,7 @@ from sbdd.db import (
     DockingRun,
     ReceptorFrame,
     StructuralPose,
+    SubstanceState,
     init_project_db,
     register_artifact,
     session_scope,
@@ -183,7 +185,15 @@ def _prepare_ready_holo_project(
         frame.state = "ready"
         frame.artifact_key = rec_ref.key
 
-        lig_pose = session.scalar(select(StructuralPose).where(StructuralPose.role == "ligand"))
+        lig_pose = session.scalar(
+            select(StructuralPose)
+            .options(
+                joinedload(StructuralPose.substance_state).joinedload(
+                    SubstanceState.substance
+                )
+            )
+            .where(StructuralPose.role == "ligand")
+        )
         assert lig_pose is not None
         sub = lig_pose.substance_state.substance
         sub.state = "ready"
@@ -347,7 +357,11 @@ def test_run_dock_local_real_unidock_worker_epik_penalty_cache_hit_and_csv_tsv_e
         poses = list(session.scalars(select(DockingPose)).all())
         assert len(poses) == _EXPECTED_MODE_COUNT
         assert all(p.substance_state_id is not None for p in poses)
-        run_row = session.scalar(select(DockingRun).where(DockingRun.name == "screen_v1"))
+        run_row = session.scalar(
+            select(DockingRun)
+            .options(selectinload(DockingRun.run_poses))
+            .where(DockingRun.name == "screen_v1")
+        )
         assert run_row is not None and len(run_row.run_poses) == _EXPECTED_MODE_COUNT
 
     # Second run with identical parameters -> 100% SQLite param_hash cache hit!

@@ -146,22 +146,45 @@ def _resolve_scope_chain(
         return [("target", target.id, f"db:target:{target.name}")]
 
     if frame_name is not None:
-        frame = session.scalar(select(ReceptorFrame).where(ReceptorFrame.name == frame_name))
-        if frame is None:
+        frame_row = session.execute(
+            select(
+                ReceptorFrame.id,
+                ReceptorFrame.name,
+                ReceptorFrame.target_id,
+                Target.name,
+            )
+            .join(Target, Target.id == ReceptorFrame.target_id)
+            .where(ReceptorFrame.name == frame_name)
+        ).first()
+        if frame_row is None:
             raise ConfigurationError(f"ReceptorFrame {frame_name!r} not found in project database.")
+        f_id, f_name, t_id, t_name = frame_row
         return [
-            ("target", frame.target_id, f"db:target:{frame.target.name}"),
-            ("frame", frame.id, f"db:frame:{frame.name}"),
+            ("target", int(t_id), f"db:target:{t_name}"),
+            ("frame", int(f_id), f"db:frame:{f_name}"),
         ]
 
     if system_name is not None:
-        system = session.scalar(select(MdSystem).where(MdSystem.name == system_name))
-        if system is None:
+        sys_row = session.execute(
+            select(
+                MdSystem.id,
+                MdSystem.name,
+                MdSystem.target_id,
+                Target.name,
+                MdSystem.receptor_frame_id,
+                ReceptorFrame.name,
+            )
+            .join(Target, Target.id == MdSystem.target_id)
+            .join(ReceptorFrame, ReceptorFrame.id == MdSystem.receptor_frame_id)
+            .where(MdSystem.name == system_name)
+        ).first()
+        if sys_row is None:
             raise ConfigurationError(f"MdSystem {system_name!r} not found in project database.")
+        s_id, s_name, t_id, t_name, f_id, f_name = sys_row
         return [
-            ("target", system.target_id, f"db:target:{system.target.name}"),
-            ("frame", system.receptor_frame_id, f"db:frame:{system.receptor_frame.name}"),
-            ("system", system.id, f"db:system:{system.name}"),
+            ("target", int(t_id), f"db:target:{t_name}"),
+            ("frame", int(f_id), f"db:frame:{f_name}"),
+            ("system", int(s_id), f"db:system:{s_name}"),
         ]
 
     return []
@@ -301,12 +324,17 @@ def unset_config_override(
 def resolve_frame_membrane(
     project_dir: Path,
     frame: ReceptorFrame,
+    *,
+    session: Session | None = None,
 ) -> ResolvedMembraneSpec:
     """Resolves membrane preset + topology for a ReceptorFrame (inheriting from its Target)."""
+    target: Target | None = (
+        session.get(Target, frame.target_id) if session is not None else frame.target
+    )
     preset_name = (
         frame.membrane_preset
         if frame.membrane_preset is not None
-        else frame.target.membrane_preset
+        else (target.membrane_preset if target is not None else None)
     )
     if preset_name is None:
         return ResolvedMembraneSpec(
@@ -319,12 +347,12 @@ def resolve_frame_membrane(
     chains = (
         frame.membrane_chains
         if frame.membrane_chains is not None
-        else frame.target.membrane_chains
+        else (target.membrane_chains if target is not None else None)
     )
     topo_raw = (
         frame.membrane_topo
         if frame.membrane_topo is not None
-        else frame.target.membrane_topo
+        else (target.membrane_topo if target is not None else None)
     )
     if not chains or topo_raw not in ("in", "out"):
         raise ConfigurationError(

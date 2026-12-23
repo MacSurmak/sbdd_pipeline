@@ -26,8 +26,8 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
 from rdkit import Chem
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import exists, select
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from sbdd.config import (
     ConfigRepository,
@@ -40,6 +40,7 @@ from sbdd.config import (
 from sbdd.config.project import PrepConfig
 from sbdd.db import (
     SQLITE_IN_BATCH_SIZE,
+    DockingPose,
     EpikRun,
     EpikRunState,
     MdSystem,
@@ -53,6 +54,7 @@ from sbdd.db import (
     bulk_register_artifacts,
     init_project_db,
     register_artifact,
+    replace_md_system_cofactors,
     session_scope,
     upsert_substance_state,
 )
@@ -447,7 +449,13 @@ def _cached_epik_states_for_substance(
 ) -> list[EpikStateEntry]:
     candidate_runs = list(
         session.scalars(
-            select(EpikRun).where(
+            select(EpikRun)
+            .options(
+                selectinload(EpikRun.run_states).joinedload(
+                    EpikRunState.substance_state
+                )
+            )
+            .where(
                 EpikRun.substance_id == sub_obj.id,
                 EpikRun.max_states == max_states,
             )
@@ -492,12 +500,24 @@ def _collect_bound_organic_substances(
     session: Session, raw_frames: Sequence[ReceptorFrame]
 ) -> dict[int, Substance]:
     bound: dict[int, Substance] = {}
+    frame_ids: list[int] = []
     for frame in raw_frames:
         _get_single_raw_system(session, frame)
-        for pose in frame.structural_poses:
-            sub = pose.substance_state.substance
-            if sub.substance_type != "ion":
-                bound[sub.id] = sub
+        frame_ids.append(frame.id)
+    if not frame_ids:
+        return bound
+    subs = session.scalars(
+        select(Substance)
+        .join(SubstanceState, SubstanceState.substance_id == Substance.id)
+        .join(StructuralPose, StructuralPose.substance_state_id == SubstanceState.id)
+        .where(
+            StructuralPose.receptor_frame_id.in_(frame_ids),
+            Substance.substance_type != "ion",
+        )
+        .distinct()
+    ).all()
+    for sub in subs:
+        bound[sub.id] = sub
     return bound
 
 
@@ -1091,7 +1111,8 @@ def _build_one_planned_branch(
             )
         )
 
-    b_prefix = f"prep/receptors/{frame.target.name}/{b_frame_name}"
+    target_name = str(session.scalar(select(Target.name).where(Target.id == frame.target_id)) or "unknown")
+    b_prefix = f"prep/receptors/{target_name}/{b_frame_name}"
     poses_spec_ref = store.put_bytes(
         f"{b_prefix}/poses_spec.json",
         json.dumps(heterogens_json, indent=2).encode("utf-8"),
@@ -1101,7 +1122,7 @@ def _build_one_planned_branch(
         orig_frame_id=frame.id,
         orig_system_id=sys_obj.id if sys_obj else None,
         target_id=frame.target_id,
-        target_name=frame.target.name,
+        target_name=target_name,
         branch_frame_name=b_frame_name,
         branch_system_name=b_sys_name,
         source_type=frame.source_type,
@@ -1143,11 +1164,20 @@ def _plan_receptor_branches(
             project_cfg, session=session, frame_name=frame.name
         )
         t_prep = _require_prep_cfg(resolved_cfg.prep)
-        mem_spec = resolve_frame_membrane(project_dir, frame)
+        mem_spec = resolve_frame_membrane(project_dir, frame, session=session)
         membrane = mem_spec.is_membrane
         sys_obj = _get_single_raw_system(session, frame)
+        frame_poses = session.scalars(
+            select(StructuralPose)
+            .options(
+                joinedload(StructuralPose.substance_state).joinedload(
+                    SubstanceState.substance
+                )
+            )
+            .where(StructuralPose.receptor_frame_id == frame.id)
+        ).all()
         ordered_poses = sorted(
-            frame.structural_poses,
+            frame_poses,
             key=lambda p: (0 if p.role == "ligand" else 1, p.name),
         )
         choices_per_pose = _resolve_pose_choices(frame, ordered_poses, states_by_sub_id)
@@ -1512,7 +1542,12 @@ def _reconcile_one_branch(
                 lig_pose_obj.substance_state_id if lig_pose_obj else None
             )
             sys_entity.membrane = branch.membrane
-            sys_entity.cofactors = cof_pose_objs
+            session.flush()
+            replace_md_system_cofactors(
+                session,
+                md_system_id=sys_entity.id,
+                cofactor_pose_ids=[c.id for c in cof_pose_objs],
+            )
     elif branch.is_branched and branch.orig_system_id is not None:
         sys_entity = MdSystem(
             target_id=branch.target_id,
@@ -1522,9 +1557,13 @@ def _reconcile_one_branch(
             state="raw",
             membrane=branch.membrane,
         )
-        sys_entity.cofactors = cof_pose_objs
         session.add(sys_entity)
         session.flush()
+        replace_md_system_cofactors(
+            session,
+            md_system_id=sys_entity.id,
+            cofactor_pose_ids=[c.id for c in cof_pose_objs],
+        )
 
     epik_pen_val = round(sum(organic_penalties), 3) if organic_penalties else None
     has_nonzero_cof_pen = any(p > _EPIK_PH_EPS for p in cof_penalties)
@@ -1674,11 +1713,23 @@ def _cleanup_superseded_raw_entities(
             session.delete(orig_f)
     session.flush()
 
-    for raw_st in session.scalars(
-        select(SubstanceState).where(SubstanceState.state == "raw")
-    ).all():
-        if len(raw_st.structural_poses) == 0 and len(raw_st.docking_poses) == 0:
-            session.delete(raw_st)
+    orphan_raw_states = session.scalars(
+        select(SubstanceState).where(
+            SubstanceState.state == "raw",
+            ~exists(
+                select(StructuralPose.id).where(
+                    StructuralPose.substance_state_id == SubstanceState.id
+                )
+            ),
+            ~exists(
+                select(DockingPose.id).where(
+                    DockingPose.substance_state_id == SubstanceState.id
+                )
+            ),
+        )
+    ).all()
+    for raw_st in orphan_raw_states:
+        session.delete(raw_st)
 
 
 def _reconcile_phase2_manifest(

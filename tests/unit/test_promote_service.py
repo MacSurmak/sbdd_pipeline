@@ -8,6 +8,7 @@ import pytest
 from rdkit import Chem
 from rdkit.Chem import rdDistGeom
 from sqlalchemy import select
+from sqlalchemy.orm import joinedload, selectinload
 
 from sbdd.cli.main import build_parser
 from sbdd.db import (
@@ -247,7 +248,11 @@ def test_run_promote_single_pose_inherits_membrane_and_cofactors(tmp_path: Path)
     db_engine, factory = init_project_db(proj_dir / "sbdd_state.db", create_if_missing=False)
     try:
         with session_scope(factory) as session:
-            sys_obj = session.scalar(select(MdSystem).where(MdSystem.name == "ryr2_ligA_m2"))
+            sys_obj = session.scalar(
+                select(MdSystem)
+                .options(selectinload(MdSystem.cofactors))
+                .where(MdSystem.name == "ryr2_ligA_m2")
+            )
             assert sys_obj is not None
             assert sys_obj.state == "raw"
             assert sys_obj.membrane is True
@@ -363,8 +368,16 @@ def test_promote_two_modes_pins_distinct_ligand_pose_ids_for_md_setup(tmp_path: 
     db_engine, factory = init_project_db(proj_dir / "sbdd_state.db", create_if_missing=False)
     try:
         with session_scope(factory) as session:
-            sys_m1 = session.scalar(select(MdSystem).where(MdSystem.name == "sys_m1"))
-            sys_m2 = session.scalar(select(MdSystem).where(MdSystem.name == "sys_m2"))
+            sys_m1 = session.scalar(
+                select(MdSystem)
+                .options(joinedload(MdSystem.receptor_frame))
+                .where(MdSystem.name == "sys_m1")
+            )
+            sys_m2 = session.scalar(
+                select(MdSystem)
+                .options(joinedload(MdSystem.receptor_frame))
+                .where(MdSystem.name == "sys_m2")
+            )
             assert sys_m1 is not None and sys_m2 is not None
             assert sys_m1.ligand_pose_id is not None
             assert sys_m2.ligand_pose_id is not None

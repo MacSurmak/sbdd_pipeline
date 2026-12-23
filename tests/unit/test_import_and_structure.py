@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from rdkit import Chem
 from rdkit.Chem import rdDistGeom, rdForceFieldHelpers
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from sbdd.cli.main import dispatch
 from sbdd.config import DockingConfig
@@ -257,7 +258,11 @@ def test_import_receptor_persists_chain_resnum_poses_and_fails_on_duplicate_liga
         assert len(poses) == _EXPECTED_THREE_POSES
         na_coords = sorted((p.chain_id, p.resnum) for p in poses if p.res_name == "NA")
         assert na_coords == [("A", 501), ("A", 502)]
-        md_sys = session.scalar(select(MdSystem).where(MdSystem.name == "gat1_holo_LIG"))
+        md_sys = session.scalar(
+            select(MdSystem)
+            .options(selectinload(MdSystem.cofactors))
+            .where(MdSystem.name == "gat1_holo_LIG")
+        )
         assert md_sys is not None
         assert md_sys.ligand_state_id is not None
         assert len(md_sys.cofactors) == _EXPECTED_TWO_NA_IONS

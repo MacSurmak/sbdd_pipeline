@@ -23,6 +23,7 @@ from sbdd.db import (
     Substance,
     SubstanceState,
     init_project_db,
+    replace_md_system_cofactors,
     session_scope,
 )
 from sbdd.domain.chem.identity import get_microstate_identity
@@ -363,10 +364,13 @@ def _promote_single_spec(
         state="raw",
         membrane=is_membrane,
     )
-    for cof in cof_poses:
-        new_sys.cofactors.append(cof)
     session.add(new_sys)
     session.flush()
+    replace_md_system_cofactors(
+        session,
+        md_system_id=new_sys.id,
+        cofactor_pose_ids=[c.id for c in cof_poses],
+    )
 
     return PromotedSystemRecord(
         system_name=sys_name,

@@ -11,6 +11,7 @@ import pytest
 from rdkit import Chem
 from rdkit.Chem import rdDistGeom
 from sqlalchemy import select
+from sqlalchemy.orm import joinedload, selectinload
 
 from sbdd.cli.main import dispatch
 from sbdd.config import (
@@ -417,7 +418,11 @@ def test_run_prep_local_two_phase_branching_prime_and_ligprep(
 
     _, factory = init_project_db(proj_dir / "sbdd_state.db", create_if_missing=False)
     with session_scope(factory) as session:
-        epik_runs = list(session.scalars(select(EpikRun)).all())
+        epik_runs = list(
+            session.scalars(
+                select(EpikRun).options(selectinload(EpikRun.run_states))
+            ).all()
+        )
         assert len(epik_runs) == 1
         assert len(epik_runs[0].run_states) == _EXPECTED_BRANCH_COUNT
 
@@ -447,7 +452,7 @@ def test_run_prep_local_two_phase_branching_prime_and_ligprep(
         assert asp_states[0].sdf_artifact_key is not None
         assert asp_states[0].sdf_artifact_key.endswith(".sdf")
         assert asp_states[0].mae_artifact_key != asp_states[0].sdf_artifact_key
-        assert any(st.state == "ready" and st.mae_artifact_key is not None for st in aspirin.states)
+        assert any(st.state == "ready" and st.mae_artifact_key is not None for st in asp_states)
 
     res2 = run_prep(
         proj_dir,
@@ -534,7 +539,15 @@ def test_run_prep_slurm_membrane_dag_has_ppm_orient_and_apply_membrane_dependenc
     _write_3d_sdf(st_sdf, "CC(=O)O", "LIG")
     st_ref = store.put_file("prep/epik/cached/lig_state.sdf", st_sdf)
     with session_scope(factory) as session:
-        pose = session.scalar(select(StructuralPose).where(StructuralPose.role == "ligand"))
+        pose = session.scalar(
+            select(StructuralPose)
+            .options(
+                joinedload(StructuralPose.substance_state).joinedload(
+                    SubstanceState.substance
+                )
+            )
+            .where(StructuralPose.role == "ligand")
+        )
         assert pose is not None
         sub = pose.substance_state.substance
         sub.state = "ready"

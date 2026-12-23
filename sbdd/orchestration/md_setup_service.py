@@ -11,7 +11,7 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from sbdd.config import (
     ConfigRepository,
@@ -31,6 +31,7 @@ from sbdd.db import (
     SystemRestraint,
     Target,
     init_project_db,
+    md_system_cofactors,
     session_scope,
 )
 from sbdd.domain.errors import OrchestrationError
@@ -256,7 +257,11 @@ def _collect_system_components(
     frcmod_keys: list[str] = []
 
     if sys_obj.ligand_state_id is not None:
-        lig_state = session.get(SubstanceState, sys_obj.ligand_state_id)
+        lig_state = session.scalar(
+            select(SubstanceState)
+            .options(joinedload(SubstanceState.substance))
+            .where(SubstanceState.id == sys_obj.ligand_state_id)
+        )
         if lig_state is None:
             raise OrchestrationError(
                 f"MdSystem '{sys_obj.name}' points to missing ligand_state_id={sys_obj.ligand_state_id}."
@@ -303,7 +308,21 @@ def _collect_system_components(
 
     ion_resnames: list[str] = []
     cof_resnames: list[str] = []
-    for cof_pose in sorted(sys_obj.cofactors, key=lambda c: c.id):
+    cofactor_poses = session.scalars(
+        select(StructuralPose)
+        .options(
+            joinedload(StructuralPose.substance_state).joinedload(
+                SubstanceState.substance
+            )
+        )
+        .join(
+            md_system_cofactors,
+            md_system_cofactors.c.structural_pose_id == StructuralPose.id,
+        )
+        .where(md_system_cofactors.c.md_system_id == sys_obj.id)
+        .order_by(StructuralPose.id.asc())
+    ).all()
+    for cof_pose in cofactor_poses:
         cof_key = _require_store_artifact(
             store,
             cof_pose.artifact_key,
@@ -398,7 +417,11 @@ def _build_md_setup_task_for_system(
     sys_obj: MdSystem,
     urgent: bool,
 ) -> tuple[TaskSpec, ManifestMdSetupTask]:
-    frame = sys_obj.receptor_frame
+    frame = session.get(ReceptorFrame, sys_obj.receptor_frame_id)
+    if frame is None:
+        raise OrchestrationError(
+            f"ReceptorFrame id={sys_obj.receptor_frame_id} missing for MdSystem '{sys_obj.name}'."
+        )
     effective_cfg, _ = resolve_effective_config(
         base_cfg,
         raw_yaml_dict=raw_yaml,

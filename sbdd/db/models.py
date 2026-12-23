@@ -132,10 +132,14 @@ class Target(Base):
     )
 
     frames: Mapped[list[ReceptorFrame]] = relationship(
-        back_populates="target", cascade="all, delete-orphan"
+        back_populates="target", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     md_systems: Mapped[list[MdSystem]] = relationship(
-        back_populates="target", cascade="all, delete-orphan"
+        back_populates="target", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -170,15 +174,21 @@ class ReceptorFrame(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    target: Mapped[Target] = relationship(back_populates="frames")
+    target: Mapped[Target] = relationship(back_populates="frames", lazy="raise")
     structural_poses: Mapped[list[StructuralPose]] = relationship(
-        back_populates="receptor_frame", cascade="all, delete-orphan"
+        back_populates="receptor_frame", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     docking_poses: Mapped[list[DockingPose]] = relationship(
-        back_populates="receptor_frame", cascade="all, delete-orphan"
+        back_populates="receptor_frame", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     md_systems: Mapped[list[MdSystem]] = relationship(
-        back_populates="receptor_frame", cascade="all, delete-orphan"
+        back_populates="receptor_frame", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -194,7 +204,9 @@ class Library(Base):
     )
 
     substances: Mapped[list[Substance]] = relationship(
-        secondary=library_substances, back_populates="libraries"
+        secondary=library_substances, back_populates="libraries",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -223,22 +235,34 @@ class Substance(Base):
     )
 
     libraries: Mapped[list[Library]] = relationship(
-        secondary=library_substances, back_populates="substances"
+        secondary=library_substances, back_populates="substances",
+        passive_deletes=True,
+        lazy="raise",
     )
     states: Mapped[list[SubstanceState]] = relationship(
-        back_populates="substance", cascade="all, delete-orphan"
+        back_populates="substance", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     epik_runs: Mapped[list[EpikRun]] = relationship(
-        back_populates="substance", cascade="all, delete-orphan"
+        back_populates="substance", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     docking_poses: Mapped[list[DockingPose]] = relationship(
-        back_populates="substance", cascade="all, delete-orphan"
+        back_populates="substance", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     physchem_profiles: Mapped[list[SubstancePhyschem]] = relationship(
-        back_populates="substance", cascade="all, delete-orphan"
+        back_populates="substance", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     admet_profiles: Mapped[list[SubstanceAdmet]] = relationship(
-        back_populates="substance", cascade="all, delete-orphan"
+        back_populates="substance", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -248,6 +272,7 @@ class SubstanceState(Base):
     __tablename__ = "substance_states"
     __table_args__ = (
         UniqueConstraint("substance_id", "state_hash", name="uq_substance_state_hash"),
+        Index("ix_substance_state_sub", "substance_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -276,15 +301,21 @@ class SubstanceState(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    substance: Mapped[Substance] = relationship(back_populates="states")
+    substance: Mapped[Substance] = relationship(back_populates="states", lazy="raise")
     epik_run_states: Mapped[list[EpikRunState]] = relationship(
-        back_populates="substance_state", cascade="all, delete-orphan"
+        back_populates="substance_state", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     structural_poses: Mapped[list[StructuralPose]] = relationship(
-        back_populates="substance_state", cascade="all, delete-orphan"
+        back_populates="substance_state", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     docking_poses: Mapped[list[DockingPose]] = relationship(
-        back_populates="substance_state", cascade="all, delete-orphan"
+        back_populates="substance_state", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -313,9 +344,11 @@ class EpikRun(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    substance: Mapped[Substance] = relationship(back_populates="epik_runs")
+    substance: Mapped[Substance] = relationship(back_populates="epik_runs", lazy="raise")
     run_states: Mapped[list[EpikRunState]] = relationship(
-        back_populates="epik_run", cascade="all, delete-orphan"
+        back_populates="epik_run", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -325,6 +358,7 @@ class EpikRunState(Base):
     __tablename__ = "epik_run_states"
     __table_args__ = (
         UniqueConstraint("epik_run_id", "substance_state_id", name="uq_epik_run_state"),
+        Index("ix_epik_run_state_ss", "substance_state_id", "id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -340,9 +374,10 @@ class EpikRunState(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    epik_run: Mapped[EpikRun] = relationship(back_populates="run_states")
+    epik_run: Mapped[EpikRun] = relationship(back_populates="run_states", lazy="raise")
     substance_state: Mapped[SubstanceState] = relationship(
-        back_populates="epik_run_states"
+        back_populates="epik_run_states",
+        lazy="raise",
     )
 
 
@@ -350,6 +385,10 @@ class StructuralPose(Base):
     """Experimental/crystal/healed 3D pose of a ligand, cofactor, or ion in a ReceptorFrame."""
 
     __tablename__ = "structural_poses"
+    __table_args__ = (
+        Index("ix_structural_pose_frame", "receptor_frame_id"),
+        Index("ix_structural_pose_state", "substance_state_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     substance_state_id: Mapped[int] = mapped_column(
@@ -376,13 +415,17 @@ class StructuralPose(Base):
     )
 
     substance_state: Mapped[SubstanceState] = relationship(
-        back_populates="structural_poses"
+        back_populates="structural_poses",
+        lazy="raise",
     )
     receptor_frame: Mapped[ReceptorFrame] = relationship(
-        back_populates="structural_poses"
+        back_populates="structural_poses",
+        lazy="raise",
     )
     cofactor_systems: Mapped[list[MdSystem]] = relationship(
-        secondary=md_system_cofactors, back_populates="cofactors"
+        secondary=md_system_cofactors, back_populates="cofactors",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -402,7 +445,9 @@ class DockingRun(Base):
     )
 
     run_poses: Mapped[list[DockingRunPose]] = relationship(
-        back_populates="docking_run", cascade="all, delete-orphan"
+        back_populates="docking_run", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -428,6 +473,7 @@ class DockingPose(Base):
             "substance_id",
             "mode_index",
         ),
+        Index("ix_docking_pose_sub", "substance_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -453,13 +499,16 @@ class DockingPose(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    receptor_frame: Mapped[ReceptorFrame] = relationship(back_populates="docking_poses")
-    substance: Mapped[Substance] = relationship(back_populates="docking_poses")
+    receptor_frame: Mapped[ReceptorFrame] = relationship(back_populates="docking_poses", lazy="raise")
+    substance: Mapped[Substance] = relationship(back_populates="docking_poses", lazy="raise")
     substance_state: Mapped[SubstanceState | None] = relationship(
-        back_populates="docking_poses"
+        back_populates="docking_poses",
+        lazy="raise",
     )
     run_links: Mapped[list[DockingRunPose]] = relationship(
-        back_populates="docking_pose", cascade="all, delete-orphan"
+        back_populates="docking_pose", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -509,7 +558,7 @@ class SubstancePhyschem(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    substance: Mapped[Substance] = relationship(back_populates="physchem_profiles")
+    substance: Mapped[Substance] = relationship(back_populates="physchem_profiles", lazy="raise")
 
 
 class SubstanceAdmet(AdmetAiColumnsMixin, Base):
@@ -541,7 +590,7 @@ class SubstanceAdmet(AdmetAiColumnsMixin, Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    substance: Mapped[Substance] = relationship(back_populates="admet_profiles")
+    substance: Mapped[Substance] = relationship(back_populates="admet_profiles", lazy="raise")
 
 
 class DockingRunPose(Base):
@@ -560,14 +609,18 @@ class DockingRunPose(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    docking_run: Mapped[DockingRun] = relationship(back_populates="run_poses")
-    docking_pose: Mapped[DockingPose] = relationship(back_populates="run_links")
+    docking_run: Mapped[DockingRun] = relationship(back_populates="run_poses", lazy="raise")
+    docking_pose: Mapped[DockingPose] = relationship(back_populates="run_links", lazy="raise")
 
 
 class MdSystem(Base):
     """Thermodynamic MD system (ReceptorFrame + ligand + structural cofactors/ions + solvent/membrane)."""
 
     __tablename__ = "md_systems"
+    __table_args__ = (
+        Index("ix_md_system_target", "target_id"),
+        Index("ix_md_system_frame", "receptor_frame_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     target_id: Mapped[int] = mapped_column(
@@ -608,22 +661,32 @@ class MdSystem(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    target: Mapped[Target] = relationship(back_populates="md_systems")
-    receptor_frame: Mapped[ReceptorFrame] = relationship(back_populates="md_systems")
+    target: Mapped[Target] = relationship(back_populates="md_systems", lazy="raise")
+    receptor_frame: Mapped[ReceptorFrame] = relationship(back_populates="md_systems", lazy="raise")
     cofactors: Mapped[list[StructuralPose]] = relationship(
-        secondary=md_system_cofactors, back_populates="cofactor_systems"
+        secondary=md_system_cofactors, back_populates="cofactor_systems",
+        passive_deletes=True,
+        lazy="raise",
     )
     restraints: Mapped[list[SystemRestraint]] = relationship(
-        back_populates="md_system", cascade="all, delete-orphan"
+        back_populates="md_system", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     chunks: Mapped[list[TrajectoryChunk]] = relationship(
-        back_populates="md_system", cascade="all, delete-orphan"
+        back_populates="md_system", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     clustering_runs: Mapped[list[ClusteringRun]] = relationship(
-        back_populates="md_system", cascade="all, delete-orphan"
+        back_populates="md_system", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
     mmpbsa_replicates: Mapped[list[MmpbsaReplicate]] = relationship(
-        back_populates="md_system", cascade="all, delete-orphan"
+        back_populates="md_system", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -647,7 +710,7 @@ class SystemRestraint(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    md_system: Mapped[MdSystem] = relationship(back_populates="restraints")
+    md_system: Mapped[MdSystem] = relationship(back_populates="restraints", lazy="raise")
 
 
 class TrajectoryChunk(Base):
@@ -661,6 +724,7 @@ class TrajectoryChunk(Base):
             "chunk_index",
             name="uq_md_system_rep_chunk",
         ),
+        Index("ix_traj_chunk_sys_rep", "md_system_id", "replicate", "chunk_index"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -686,7 +750,7 @@ class TrajectoryChunk(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    md_system: Mapped[MdSystem] = relationship(back_populates="chunks")
+    md_system: Mapped[MdSystem] = relationship(back_populates="chunks", lazy="raise")
 
 
 class ClusteringRun(Base):
@@ -716,9 +780,11 @@ class ClusteringRun(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    md_system: Mapped[MdSystem] = relationship(back_populates="clustering_runs")
+    md_system: Mapped[MdSystem] = relationship(back_populates="clustering_runs", lazy="raise")
     clusters: Mapped[list[TrajectoryCluster]] = relationship(
-        back_populates="clustering_run", cascade="all, delete-orphan"
+        back_populates="clustering_run", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
     )
 
 
@@ -743,7 +809,7 @@ class TrajectoryCluster(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    clustering_run: Mapped[ClusteringRun] = relationship(back_populates="clusters")
+    clustering_run: Mapped[ClusteringRun] = relationship(back_populates="clusters", lazy="raise")
 
 
 class MmpbsaReplicate(Base):
@@ -776,7 +842,7 @@ class MmpbsaReplicate(Base):
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
 
-    md_system: Mapped[MdSystem] = relationship(back_populates="mmpbsa_replicates")
+    md_system: Mapped[MdSystem] = relationship(back_populates="mmpbsa_replicates", lazy="raise")
 
 
 def _validate_non_scratch_key(

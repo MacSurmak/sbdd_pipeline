@@ -192,15 +192,32 @@ def _select_target_state_ids(
             )
 
     state_ids: set[int] = set()
-    for sys_obj in systems:
-        if sys_obj.ligand_state_id is not None:
-            lig_state = session.get(SubstanceState, sys_obj.ligand_state_id)
-            if lig_state is not None and lig_state.substance.substance_type != "ion":
-                state_ids.add(int(lig_state.id))
-        for cof_pose in sys_obj.cofactors:
-            cof_state = session.get(SubstanceState, cof_pose.substance_state_id)
-            if cof_state is not None and cof_state.substance.substance_type != "ion":
-                state_ids.add(int(cof_state.id))
+    sys_ids = [s.id for s in systems]
+    if sys_ids:
+        lig_rows = session.scalars(
+            select(SubstanceState.id)
+            .join(MdSystem, MdSystem.ligand_state_id == SubstanceState.id)
+            .join(Substance, Substance.id == SubstanceState.substance_id)
+            .where(
+                MdSystem.id.in_(sys_ids),
+                Substance.substance_type != "ion",
+            )
+        ).all()
+        state_ids.update(int(sid) for sid in lig_rows)
+        cof_rows = session.scalars(
+            select(SubstanceState.id)
+            .join(StructuralPose, StructuralPose.substance_state_id == SubstanceState.id)
+            .join(
+                md_system_cofactors,
+                md_system_cofactors.c.structural_pose_id == StructuralPose.id,
+            )
+            .join(Substance, Substance.id == SubstanceState.substance_id)
+            .where(
+                md_system_cofactors.c.md_system_id.in_(sys_ids),
+                Substance.substance_type != "ion",
+            )
+        ).all()
+        state_ids.update(int(sid) for sid in cof_rows)
 
     if not state_ids and not system_names:
         rows = session.execute(

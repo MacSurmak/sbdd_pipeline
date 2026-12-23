@@ -16,6 +16,10 @@ FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 SQLITE_TIMEOUT_SECONDS: Final[float] = 30.0
 SQLITE_CACHE_SIZE_KIB: Final[int] = -262144
 SQLITE_MMAP_SIZE_BYTES: Final[int] = 2_147_418_112
+SQLITE_ANALYSIS_LIMIT: Final[int] = 1000
+PG_POOL_SIZE: Final[int] = 10
+PG_MAX_OVERFLOW: Final[int] = 20
+PG_POOL_RECYCLE_SECONDS: Final[int] = 1800
 
 
 def _configure_sqlite_connection(
@@ -31,20 +35,35 @@ def _configure_sqlite_connection(
     cursor.execute("PRAGMA temp_store=MEMORY")
     cursor.execute(f"PRAGMA cache_size={SQLITE_CACHE_SIZE_KIB}")
     cursor.execute(f"PRAGMA mmap_size={SQLITE_MMAP_SIZE_BYTES}")
+    cursor.execute(f"PRAGMA analysis_limit={SQLITE_ANALYSIS_LIMIT}")
+    cursor.close()
+
+
+def _optimize_sqlite_on_close(
+    dbapi_connection: sqlite3.Connection,
+    _connection_record: ConnectionPoolEntry,
+) -> None:
+    """Runs lightweight SQLite planner statistics refresh (`PRAGMA optimize`) on close."""
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA optimize")
     cursor.close()
 
 
 def create_db_engine(db_url: str) -> Engine:
     """Creates a dialect-agnostic SQLAlchemy 2.0 Engine (SQLite WAL or PostgreSQL)."""
     is_sqlite = db_url.startswith("sqlite:")
-    engine = (
-        create_engine(db_url, connect_args={"timeout": SQLITE_TIMEOUT_SECONDS})
-        if is_sqlite
-        else create_engine(db_url)
-    )
     if is_sqlite:
+        engine = create_engine(db_url, connect_args={"timeout": SQLITE_TIMEOUT_SECONDS})
         event.listen(engine, "connect", _configure_sqlite_connection)
-    return engine
+        event.listen(engine, "close", _optimize_sqlite_on_close)
+        return engine
+    return create_engine(
+        db_url,
+        pool_pre_ping=True,
+        pool_size=PG_POOL_SIZE,
+        max_overflow=PG_MAX_OVERFLOW,
+        pool_recycle=PG_POOL_RECYCLE_SECONDS,
+    )
 
 
 def init_project_db(

@@ -3,19 +3,22 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import case, delete, func, insert, select
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from sbdd.db.models import (
     Artifact,
+    ClusteringRun,
     ConfigOverride,
     ConfigSnapshot,
     DockingPose,
     DockingRun,
     DockingRunPose,
+    EpikRun,
     EpikRunState,
     Library,
     MdSystem,
+    MmpbsaReplicate,
     ReceptorFrame,
     StructuralPose,
     Substance,
@@ -23,6 +26,7 @@ from sbdd.db.models import (
     Target,
     TrajectoryChunk,
     library_substances,
+    md_system_cofactors,
 )
 from sbdd.domain.errors import DatabaseError
 from sbdd.storage.protocol import ArtifactRef
@@ -488,8 +492,19 @@ def upsert_substance_with_library(
         artifact_key=artifact_key,
         sdf_sha256=sdf_sha256,
     )
-    if lib not in sub.libraries:
-        sub.libraries.append(lib)
+    link_exists = session.scalar(
+        select(library_substances.c.library_id).where(
+            library_substances.c.library_id == lib.id,
+            library_substances.c.substance_id == sub.id,
+        )
+    )
+    if link_exists is None:
+        session.execute(
+            insert(library_substances).values(
+                library_id=lib.id,
+                substance_id=sub.id,
+            )
+        )
         session.flush()
     return sub
 
@@ -592,8 +607,10 @@ def upsert_md_system_for_frame(
         existing.ligand_state_id = ligand_state_id
         existing.state = "raw"
         existing.membrane = membrane
-        existing.cofactors = list(cofactors)
         session.flush()
+        replace_md_system_cofactors(
+            session, md_system_id=existing.id, cofactor_pose_ids=[c.id for c in cofactors]
+        )
         return existing
 
     sys_row = MdSystem(
@@ -604,18 +621,54 @@ def upsert_md_system_for_frame(
         state="raw",
         membrane=membrane,
     )
-    sys_row.cofactors = list(cofactors)
     session.add(sys_row)
     session.flush()
+    replace_md_system_cofactors(
+        session, md_system_id=sys_row.id, cofactor_pose_ids=[c.id for c in cofactors]
+    )
     return sys_row
+
+
+def replace_md_system_cofactors(
+    session: Session,
+    *,
+    md_system_id: int,
+    cofactor_pose_ids: Sequence[int],
+) -> None:
+    """Atomically replaces the M2M cofactor links for an MdSystem without ORM lazy loading."""
+    session.execute(
+        delete(md_system_cofactors).where(
+            md_system_cofactors.c.md_system_id == md_system_id
+        )
+    )
+    unique_ids = list(dict.fromkeys(int(pid) for pid in cofactor_pose_ids))
+    if unique_ids:
+        session.execute(
+            insert(md_system_cofactors),
+            [
+                {"md_system_id": md_system_id, "structural_pose_id": pid}
+                for pid in unique_ids
+            ],
+        )
+    session.flush()
 
 
 def query_library_substances(session: Session, library_name: str) -> list[Substance]:
     """Returns all Substance rows belonging to `library_name`, ordered by ID."""
-    lib = session.scalar(select(Library).where(Library.name == library_name))
-    if lib is None:
+    lib_id = session.scalar(select(Library.id).where(Library.name == library_name))
+    if lib_id is None:
         raise DatabaseError(f"Library '{library_name}' not found in project database.")
-    return sorted(lib.substances, key=lambda s: s.id)
+    return list(
+        session.scalars(
+            select(Substance)
+            .join(
+                library_substances,
+                library_substances.c.substance_id == Substance.id,
+            )
+            .where(library_substances.c.library_id == lib_id)
+            .order_by(Substance.id.asc())
+        ).all()
+    )
 
 
 def query_cached_docking_substance_ids(
@@ -735,17 +788,38 @@ def create_docking_run(
 def _build_substance_summary(
     session: Session, sub: Substance
 ) -> SubstanceTreeSummary:
+    states = session.scalars(
+        select(SubstanceState)
+        .where(SubstanceState.substance_id == sub.id)
+        .order_by(SubstanceState.state_hash.asc())
+    ).all()
     state_summaries: list[SubstanceStateTreeSummary] = []
-    for st in sorted(sub.states, key=lambda item: item.state_hash):
-        latest_ers = session.scalar(
-            select(EpikRunState)
+    for st in states:
+        latest_row = session.execute(
+            select(
+                EpikRun.target_ph,
+                EpikRunState.state_penalty,
+                EpikRunState.population_pct,
+            )
+            .join(EpikRun, EpikRun.id == EpikRunState.epik_run_id)
             .where(EpikRunState.substance_state_id == st.id)
             .order_by(EpikRunState.id.desc())
             .limit(1)
-        )
+        ).first()
+        pose_rows = session.execute(
+            select(
+                StructuralPose.name,
+                StructuralPose.origin,
+                StructuralPose.state,
+                ReceptorFrame.name,
+            )
+            .join(ReceptorFrame, ReceptorFrame.id == StructuralPose.receptor_frame_id)
+            .where(StructuralPose.substance_state_id == st.id)
+            .order_by(StructuralPose.name.asc())
+        ).all()
         pose_labels = tuple(
-            f"{p.name} ({p.origin}, state={p.state}) in {p.receptor_frame.name}"
-            for p in sorted(st.structural_poses, key=lambda item: item.name)
+            f"{p_name} ({p_origin}, state={p_state}) in {frame_name}"
+            for p_name, p_origin, p_state, frame_name in pose_rows
         )
         state_summaries.append(
             SubstanceStateTreeSummary(
@@ -757,15 +831,13 @@ def _build_substance_summary(
                 charge_method=st.charge_method,
                 has_topology=bool(st.mol2_artifact_key and st.frcmod_artifact_key),
                 epik_target_ph=(
-                    float(latest_ers.epik_run.target_ph)
-                    if latest_ers is not None
-                    else None
+                    float(latest_row[0]) if latest_row is not None else None
                 ),
                 epik_penalty=(
-                    float(latest_ers.state_penalty) if latest_ers is not None else None
+                    float(latest_row[1]) if latest_row is not None else None
                 ),
                 epik_pop_pct=(
-                    float(latest_ers.population_pct) if latest_ers is not None else None
+                    float(latest_row[2]) if latest_row is not None else None
                 ),
                 pose_labels=pose_labels,
             )
@@ -786,25 +858,43 @@ def _build_md_system_summary(
 ) -> MdSystemTreeSummary:
     ligand_desc: str | None = None
     if sys_obj.ligand_state_id is not None:
-        lig_state = session.get(SubstanceState, sys_obj.ligand_state_id)
-        if lig_state is not None:
-            q_str = (
-                f"q={lig_state.formal_charge:+d}"
-                if lig_state.formal_charge != 0
-                else "neutral"
+        lig_row = session.execute(
+            select(
+                Substance.name,
+                SubstanceState.state_hash,
+                SubstanceState.formal_charge,
             )
-            ligand_desc = f"{lig_state.substance.name} ({lig_state.state_hash[:8]}, {q_str})"
+            .join(Substance, Substance.id == SubstanceState.substance_id)
+            .where(SubstanceState.id == sys_obj.ligand_state_id)
+        ).first()
+        if lig_row is not None:
+            sub_name, state_hash, formal_charge = lig_row
+            q_str = f"q={formal_charge:+d}" if formal_charge != 0 else "neutral"
+            ligand_desc = f"{sub_name} ({state_hash[:8]}, {q_str})"
 
     cofactor_names = tuple(
-        sorted(c.name for c in sys_obj.cofactors)
+        session.scalars(
+            select(StructuralPose.name)
+            .join(
+                md_system_cofactors,
+                md_system_cofactors.c.structural_pose_id == StructuralPose.id,
+            )
+            .where(md_system_cofactors.c.md_system_id == sys_obj.id)
+            .order_by(StructuralPose.name.asc())
+        ).all()
     )
 
+    chunks = session.scalars(
+        select(TrajectoryChunk)
+        .where(TrajectoryChunk.md_system_id == sys_obj.id)
+        .order_by(TrajectoryChunk.replicate.asc(), TrajectoryChunk.chunk_index.asc())
+    ).all()
     chunks_by_rep: dict[int, list[TrajectoryChunk]] = {}
-    for ch in sys_obj.chunks:
+    for ch in chunks:
         chunks_by_rep.setdefault(ch.replicate, []).append(ch)
     traj_summaries: list[TrajectoryReplicateSummary] = []
     for rep in sorted(chunks_by_rep):
-        rep_chunks = sorted(chunks_by_rep[rep], key=lambda item: item.chunk_index)
+        rep_chunks = chunks_by_rep[rep]
         total_ns = max((c.end_ns for c in rep_chunks), default=0.0)
         traj_summaries.append(
             TrajectoryReplicateSummary(
@@ -815,15 +905,26 @@ def _build_md_system_summary(
             )
         )
 
+    mmpbsa_rows = session.scalars(
+        select(MmpbsaReplicate)
+        .where(MmpbsaReplicate.md_system_id == sys_obj.id)
+        .order_by(MmpbsaReplicate.replicate.asc())
+    ).all()
     mmpbsa_summaries = tuple(
         MmpbsaReplicateSummary(
             replicate=m.replicate,
             delta_g_mean=float(m.delta_g_mean),
             delta_g_sem=float(m.delta_g_sem),
         )
-        for m in sorted(sys_obj.mmpbsa_replicates, key=lambda item: item.replicate)
+        for m in mmpbsa_rows
     )
 
+    clustering_rows = session.scalars(
+        select(ClusteringRun)
+        .options(selectinload(ClusteringRun.clusters))
+        .where(ClusteringRun.md_system_id == sys_obj.id)
+        .order_by(ClusteringRun.created_at.asc())
+    ).all()
     clustering_summaries = tuple(
         ClusteringRunSummary(
             name=cr.name,
@@ -841,14 +942,23 @@ def _build_md_system_summary(
                 for cl in sorted(cr.clusters, key=lambda item: item.cluster_rank)
             ),
         )
-        for cr in sorted(sys_obj.clustering_runs, key=lambda item: item.created_at)
+        for cr in clustering_rows
+    )
+
+    frame_name = str(
+        session.scalar(
+            select(ReceptorFrame.name).where(
+                ReceptorFrame.id == sys_obj.receptor_frame_id
+            )
+        )
+        or ""
     )
 
     return MdSystemTreeSummary(
         system_id=sys_obj.id,
         name=sys_obj.name,
         state=sys_obj.state,
-        frame_name=sys_obj.receptor_frame.name,
+        frame_name=frame_name,
         ligand_desc=ligand_desc,
         cofactor_names=cofactor_names,
         membrane=bool(sys_obj.membrane),
@@ -863,45 +973,93 @@ def _build_md_system_summary(
 
 
 def _build_docking_run_summaries(session: Session) -> tuple[DockingRunSummary, ...]:
-    run_rows = session.scalars(select(DockingRun).order_by(DockingRun.id.asc())).all()
-    summaries: list[DockingRunSummary] = []
-    for run in run_rows:
-        frame_subs: dict[str, set[int]] = {}
-        frame_modes: dict[str, int] = {}
-        all_subs: set[int] = set()
-        for link in run.run_poses:
-            dp = link.docking_pose
-            f_name = dp.receptor_frame.name
-            frame_subs.setdefault(f_name, set()).add(dp.substance_id)
-            frame_modes[f_name] = frame_modes.get(f_name, 0) + 1
-            all_subs.add(dp.substance_id)
-        f_stats = tuple(
+    """Aggregates per-run and per-frame docking statistics in two SQL GROUP BY queries."""
+    run_totals_stmt = (
+        select(
+            DockingRun.id,
+            DockingRun.name,
+            DockingRun.mode,
+            func.count(DockingRunPose.docking_pose_id),
+            func.count(func.distinct(DockingPose.receptor_frame_id)),
+            func.count(func.distinct(DockingPose.substance_id)),
+        )
+        .outerjoin(DockingRunPose, DockingRunPose.docking_run_id == DockingRun.id)
+        .outerjoin(DockingPose, DockingPose.id == DockingRunPose.docking_pose_id)
+        .group_by(DockingRun.id, DockingRun.name, DockingRun.mode)
+        .order_by(DockingRun.id.asc())
+    )
+    run_totals = session.execute(run_totals_stmt).all()
+    if not run_totals:
+        return ()
+
+    frame_stats_stmt = (
+        select(
+            DockingRunPose.docking_run_id,
+            ReceptorFrame.name,
+            func.count(func.distinct(DockingPose.substance_id)),
+            func.count(DockingPose.id),
+        )
+        .join(DockingPose, DockingPose.id == DockingRunPose.docking_pose_id)
+        .join(ReceptorFrame, ReceptorFrame.id == DockingPose.receptor_frame_id)
+        .group_by(DockingRunPose.docking_run_id, ReceptorFrame.name)
+        .order_by(DockingRunPose.docking_run_id.asc(), ReceptorFrame.name.asc())
+    )
+    stats_by_run: dict[int, list[DockingRunFrameStat]] = {}
+    for run_id, f_name, sub_cnt, mode_cnt in session.execute(frame_stats_stmt).all():
+        stats_by_run.setdefault(int(run_id), []).append(
             DockingRunFrameStat(
-                frame_name=f_name,
-                substance_count=len(frame_subs[f_name]),
-                mode_count=frame_modes[f_name],
-            )
-            for f_name in sorted(frame_subs)
-        )
-        summaries.append(
-            DockingRunSummary(
-                run_id=run.id,
-                name=run.name,
-                mode=run.mode,
-                pose_count=len(run.run_poses),
-                frame_count=len(frame_subs),
-                substance_count=len(all_subs),
-                frame_stats=f_stats,
+                frame_name=str(f_name),
+                substance_count=int(sub_cnt),
+                mode_count=int(mode_cnt),
             )
         )
-    return tuple(summaries)
+
+    return tuple(
+        DockingRunSummary(
+            run_id=int(run_id),
+            name=str(run_name),
+            mode=str(run_mode),
+            pose_count=int(pose_cnt),
+            frame_count=int(frame_cnt),
+            substance_count=int(sub_cnt),
+            frame_stats=tuple(stats_by_run.get(int(run_id), ())),
+        )
+        for run_id, run_name, run_mode, pose_cnt, frame_cnt, sub_cnt in run_totals
+    )
 
 
-def _query_library_docking_evals(
-    session: Session, library_id: int
-) -> tuple[LibraryDockingEvalSummary, ...]:
+def _query_library_state_counts(
+    session: Session, library_ids: Sequence[int]
+) -> dict[int, tuple[int, int, int]]:
+    """Returns `{library_id: (total, ready, raw)}` via a single SQL GROUP BY query."""
+    if not library_ids:
+        return {}
     stmt = (
         select(
+            library_substances.c.library_id,
+            func.count(Substance.id),
+            func.coalesce(func.sum(case((Substance.state == "ready", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((Substance.state == "raw", 1), else_=0)), 0),
+        )
+        .join(Substance, Substance.id == library_substances.c.substance_id)
+        .where(library_substances.c.library_id.in_(library_ids))
+        .group_by(library_substances.c.library_id)
+    )
+    return {
+        int(lib_id): (int(tot), int(ready), int(raw))
+        for lib_id, tot, ready, raw in session.execute(stmt).all()
+    }
+
+
+def _query_all_library_docking_evals(
+    session: Session, library_ids: Sequence[int]
+) -> dict[int, tuple[LibraryDockingEvalSummary, ...]]:
+    """Aggregates docking evaluation counts across all selected libraries in one SQL query."""
+    if not library_ids:
+        return {}
+    stmt = (
+        select(
+            library_substances.c.library_id,
             DockingRun.name,
             func.count(func.distinct(DockingPose.substance_id)),
             func.count(DockingPose.id),
@@ -912,26 +1070,36 @@ def _query_library_docking_evals(
             library_substances,
             library_substances.c.substance_id == DockingPose.substance_id,
         )
-        .where(library_substances.c.library_id == library_id)
-        .group_by(DockingRun.id, DockingRun.name)
-        .order_by(DockingRun.id.asc())
+        .where(library_substances.c.library_id.in_(library_ids))
+        .group_by(library_substances.c.library_id, DockingRun.id, DockingRun.name)
+        .order_by(library_substances.c.library_id.asc(), DockingRun.id.asc())
     )
-    rows = session.execute(stmt).all()
-    return tuple(
-        LibraryDockingEvalSummary(
-            run_name=str(r[0]),
-            substance_count=int(r[1]),
-            mode_count=int(r[2]),
+    grouped: dict[int, list[LibraryDockingEvalSummary]] = {}
+    for lib_id, run_name, sub_cnt, mode_cnt in session.execute(stmt).all():
+        grouped.setdefault(int(lib_id), []).append(
+            LibraryDockingEvalSummary(
+                run_name=str(run_name),
+                substance_count=int(sub_cnt),
+                mode_count=int(mode_cnt),
+            )
         )
-        for r in rows
-    )
+    return {lib_id: tuple(items) for lib_id, items in grouped.items()}
 
 
 def query_project_tree_snapshot(
     session: Session, *, library_filter: str | None = None
 ) -> ProjectTreeSnapshot:
     """Builds a complete read-only 3NF snapshot of targets, systems, libraries, and runs."""
-    target_rows = session.scalars(select(Target).order_by(Target.name.asc())).all()
+    target_rows = session.scalars(
+        select(Target)
+        .options(
+            selectinload(Target.frames)
+            .selectinload(ReceptorFrame.structural_poses)
+            .joinedload(StructuralPose.substance_state),
+            selectinload(Target.md_systems),
+        )
+        .order_by(Target.name.asc())
+    ).all()
     targets: list[TargetTreeSummary] = []
     for t in target_rows:
         frames: list[FrameTreeSummary] = []
@@ -985,20 +1153,31 @@ def query_project_tree_snapshot(
         lib_stmt = lib_stmt.where(Library.name == clean_lib_filter)
     lib_rows = session.scalars(lib_stmt).all()
 
+    lib_ids = [lib.id for lib in lib_rows]
+    counts_by_lib = _query_library_state_counts(session, lib_ids)
+    evals_by_lib = _query_all_library_docking_evals(session, lib_ids)
+
     libraries: list[LibraryTreeSummary] = []
     for lib in lib_rows:
-        subs_sorted = sorted(lib.substances, key=lambda item: item.name)
-        total_cnt = len(subs_sorted)
-        ready_cnt = sum(1 for s in subs_sorted if s.state == "ready")
-        raw_cnt = sum(1 for s in subs_sorted if s.state == "raw")
+        total_cnt, ready_cnt, raw_cnt = counts_by_lib.get(lib.id, (0, 0, 0))
         should_expand = bool(clean_lib_filter) or (
             total_cnt <= AUTO_EXPAND_LIBRARY_MAX_SUBSTANCES
         )
-        expanded_subs = (
-            tuple(_build_substance_summary(session, s) for s in subs_sorted)
-            if should_expand
-            else ()
-        )
+        if should_expand:
+            lib_sub_rows = session.scalars(
+                select(Substance)
+                .join(
+                    library_substances,
+                    library_substances.c.substance_id == Substance.id,
+                )
+                .where(library_substances.c.library_id == lib.id)
+                .order_by(Substance.name.asc())
+            ).all()
+            expanded_subs = tuple(
+                _build_substance_summary(session, s) for s in lib_sub_rows
+            )
+        else:
+            expanded_subs = ()
         libraries.append(
             LibraryTreeSummary(
                 library_id=lib.id,
@@ -1006,7 +1185,7 @@ def query_project_tree_snapshot(
                 substance_count=total_cnt,
                 ready_count=ready_cnt,
                 raw_count=raw_cnt,
-                docking_evals=_query_library_docking_evals(session, lib.id),
+                docking_evals=evals_by_lib.get(lib.id, ()),
                 substances=expanded_subs,
             )
         )
@@ -1059,9 +1238,20 @@ def query_substance_lineage(
     if sub is None:
         return None
 
-    lib_names = tuple(sorted(lib.name for lib in sub.libraries))
+    lib_names = tuple(
+        session.scalars(
+            select(Library.name)
+            .join(
+                library_substances,
+                library_substances.c.library_id == Library.id,
+            )
+            .where(library_substances.c.substance_id == sub.id)
+            .order_by(Library.name.asc())
+        ).all()
+    )
     d_poses = session.scalars(
         select(DockingPose)
+        .options(joinedload(DockingPose.receptor_frame))
         .where(DockingPose.substance_id == sub.id)
         .order_by(
             DockingPose.receptor_frame_id.asc(),

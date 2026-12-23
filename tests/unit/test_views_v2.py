@@ -5,6 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 from rich.console import Console
+import sqlite3
+from sqlalchemy import event, insert
+from sqlalchemy.engine import Connection, ExecutionContext
 from sqlalchemy.orm import Session
 
 from sbdd.cli import dispatch
@@ -34,6 +37,7 @@ from sbdd.db import (
     TrajectoryChunk,
     TrajectoryCluster,
     init_project_db,
+    library_substances,
     query_project_tree_snapshot,
     query_substance_lineage,
     session_scope,
@@ -239,7 +243,7 @@ def _seed_big_library_and_docking(s: Session, *, frame_id: int, dock_art_key: st
             )
             s.add(sub)
             s.flush()
-            big_lib.substances.append(sub)
+            s.execute(insert(library_substances).values(library_id=big_lib.id, substance_id=sub.id))
             if idx == 1:
                 dp = DockingPose(
                     receptor_frame_id=frame_id,
@@ -491,3 +495,111 @@ def test_prep_summary_table_strictly_suppresses_empty_optional_columns() -> None
     for shown_col in ("Cofactors", "Epik Pen", "Pop %", "Prime dG", "Strain", "Total dG"):
         assert shown_col in out_holo
     assert "-60.12" in out_holo
+
+
+def test_project_tree_snapshot_avoids_n_plus_one_on_large_runs_and_libraries(
+    tmp_path: Path,
+) -> None:
+    """Verifies `query_project_tree_snapshot` uses O(1) SQL aggregations with zero N+1 hydration."""
+    db_path = tmp_path / "perf_tree.db"
+    engine, factory = init_project_db(db_path, create_if_missing=True)
+    n_substances = 25
+    modes_per_sub = 4
+    expected_ready = 20
+    expected_raw = n_substances - expected_ready
+    max_allowed_queries = 25
+
+    try:
+        with session_scope(factory) as s:
+            art_rec = Artifact(
+                key="receptors/t1/f1.pdb",
+                sha256="a" * 64,
+                size_bytes=100,
+                kind="receptor_pdb",
+            )
+            art_pose = Artifact(
+                key="docking/cache/f1/poses.sdf",
+                sha256="b" * 64,
+                size_bytes=200,
+                kind="docked_poses_sdf",
+            )
+            s.add_all([art_rec, art_pose])
+            s.flush()
+
+            target = Target(name="T1")
+            s.add(target)
+            s.flush()
+
+            frame = ReceptorFrame(
+                target_id=target.id,
+                name="T1_f1",
+                source_type="crystal",
+                state="ready",
+                artifact_key=art_rec.key,
+            )
+            lib = Library(name="big_lib")
+            run = DockingRun(name="big_screen", mode="screening")
+            s.add_all([frame, lib, run])
+            s.flush()
+
+            for i in range(n_substances):
+                sub = Substance(
+                    inchikey=f"AAAAAAAAAAAAAAAAAAAAAAAAAA{chr(65 + (i % 26))}"[:27],
+                    smiles="C",
+                    name=f"mol_{i:03d}",
+                    res_name="LIG",
+                    state="ready" if i < expected_ready else "raw",
+                    artifact_key=art_pose.key,
+                    sdf_sha256="c" * 64,
+                )
+                sub.inchikey = f"SUB{i:011d}-UHFFFAOYSA-N"
+                s.add(sub)
+                s.flush()
+                s.execute(insert(library_substances).values(library_id=lib.id, substance_id=sub.id))
+                for m_idx in range(1, modes_per_sub + 1):
+                    dp = DockingPose(
+                        receptor_frame_id=frame.id,
+                        substance_id=sub.id,
+                        engine="unidock",
+                        param_hash="d" * 64,
+                        mode_index=m_idx,
+                        vina_affinity=-8.0 + 0.1 * m_idx,
+                        artifact_key=art_pose.key,
+                    )
+                    s.add(dp)
+                    s.flush()
+                    s.add(DockingRunPose(docking_run_id=run.id, docking_pose_id=dp.id))
+
+        executed_stmts: list[str] = []
+
+        def _count_sql(
+            _conn: Connection,
+            _cursor: sqlite3.Cursor,
+            stmt: str,
+            _params: tuple[str | int | float | None, ...] | dict[str, str | int | float | None],
+            _ctx: ExecutionContext | None,
+            _executemany: bool,
+        ) -> None:
+            executed_stmts.append(stmt)
+
+        event.listen(engine, "before_cursor_execute", _count_sql)
+        try:
+            with session_scope(factory) as s:
+                snap = query_project_tree_snapshot(s)
+        finally:
+            event.remove(engine, "before_cursor_execute", _count_sql)
+
+        assert len(executed_stmts) <= max_allowed_queries
+        assert len(snap.docking_runs) == 1
+        assert snap.docking_runs[0].pose_count == n_substances * modes_per_sub
+        assert snap.docking_runs[0].substance_count == n_substances
+        assert snap.docking_runs[0].frame_count == 1
+        assert snap.docking_runs[0].frame_stats[0].mode_count == n_substances * modes_per_sub
+        assert len(snap.libraries) == 1
+        assert snap.libraries[0].substance_count == n_substances
+        assert snap.libraries[0].ready_count == expected_ready
+        assert snap.libraries[0].raw_count == expected_raw
+        assert snap.libraries[0].substances == ()
+        assert snap.libraries[0].docking_evals[0].mode_count == n_substances * modes_per_sub
+    finally:
+        engine.dispose()
