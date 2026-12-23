@@ -16,7 +16,7 @@ from sbdd.config import ConfigRepository, PipelineConfig, compute_param_hash
 from sbdd.db import (
     DbSession,
     ParamStateRow,
-    init_project_db,
+    open_project_db,
     mark_substance_state_parametrized,
     query_cofactor_state_order,
     query_param_state_rows,
@@ -34,7 +34,6 @@ from sbdd.engines.param import (
 from sbdd.orchestration.contracts import TaskInputArtifact, TaskResult, TaskSpec
 from sbdd.orchestration.import_service import (
     PROJECT_CONFIG_FILENAME,
-    PROJECT_DB_FILENAME,
 )
 from sbdd.orchestration.registry import EngineRegistry
 from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
@@ -171,8 +170,7 @@ def reconcile_param_manifest(
         raise OrchestrationError(f"Param manifest not found: {m_path}")
 
     manifest = ParamManifest.model_validate_json(m_path.read_text(encoding="utf-8"))
-    db_path = resolved_dir / PROJECT_DB_FILENAME
-    engine, factory = init_project_db(db_path, create_if_missing=False)
+    engine, factory = open_project_db(resolved_dir, create_if_missing=False)
 
     parametrized = 0
     pending: list[str] = []
@@ -381,8 +379,7 @@ def run_param(
     )
     target_ff, target_method = validate_param_combination(eff_ff, eff_method)
 
-    db_path = resolved_dir / PROJECT_DB_FILENAME
-    engine, factory = init_project_db(db_path, create_if_missing=False)
+    engine, factory = open_project_db(resolved_dir, create_if_missing=False)
     try:
         with session_scope(factory) as session:
             target_ids = query_param_target_state_ids(

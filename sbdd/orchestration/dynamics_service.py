@@ -23,7 +23,7 @@ from sbdd.config.resolver import JsonNode
 from sbdd.db import (
     DbSession,
     MdSystem,
-    init_project_db,
+    open_project_db,
     list_completed_trajectory_chunks,
     list_system_restraints,
     query_md_systems,
@@ -43,7 +43,6 @@ from sbdd.engines.gromacs import (
 from sbdd.orchestration.contracts import TaskInputArtifact, TaskResult, TaskSpec
 from sbdd.orchestration.import_service import (
     PROJECT_CONFIG_FILENAME,
-    PROJECT_DB_FILENAME,
 )
 from sbdd.orchestration.reconcile import reconcile_receipts
 from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
@@ -653,8 +652,7 @@ def reconcile_dynamics_manifest(
     for c in manifest.chunk_tasks:
         expected[c.task_id] = c.receipt_key
 
-    db_path = proj_dir / PROJECT_DB_FILENAME
-    db_engine, factory = init_project_db(db_path, create_if_missing=False)
+    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     eq_done = 0
     chunks_done = 0
     try:
@@ -792,7 +790,6 @@ def run_dynamics(
     """
     proj_dir = project_dir.expanduser().resolve()
     cfg_path = proj_dir / PROJECT_CONFIG_FILENAME
-    db_path = proj_dir / PROJECT_DB_FILENAME
     base_cfg = ConfigRepository.load_project_config(cfg_path)
     raw_yaml_loaded = json.loads(ConfigRepository.load_project_yaml_json(cfg_path))
     raw_yaml: Mapping[str, JsonNode] | None = (
@@ -805,7 +802,7 @@ def run_dynamics(
     equil_adapter = eng_registry.get("md_run", GROMACS_EQUIL_ENGINE_NAME)
     prod_adapter = eng_registry.get("md_run", GROMACS_PROD_ENGINE_NAME)
 
-    db_engine, factory = init_project_db(db_path, create_if_missing=False)
+    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     try:
         with session_scope(factory) as session:
             total_systems, branches = _plan_all_branches(
@@ -912,7 +909,7 @@ def run_dynamics(
     manifest = DynamicsManifest(equil_tasks=updated_equil, chunk_tasks=updated_chunks)
     manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
 
-    db_engine2, factory2 = init_project_db(db_path, create_if_missing=False)
+    db_engine2, factory2 = open_project_db(proj_dir, create_if_missing=False)
     try:
         with session_scope(factory2) as session:
             for c_entry in updated_chunks:

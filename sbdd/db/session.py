@@ -1,21 +1,28 @@
-"""Database engine creation, SQLite WAL Single-Writer PRAGMAs, and session lifecycle."""
+"""Database engine creation, SQLite WAL / PostgreSQL pooling, and session lifecycle."""
+
+from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import sqlite3
 from typing import Final, TypeAlias
 
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import ConnectionPoolEntry
+import yaml
 
 from sbdd.db.migrations import run_migrations
 
 DbSession: TypeAlias = Session
 
 FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
+DB_URL_ENV_VAR: Final[str] = "SBDD_DB_URL"
+DEFAULT_PROJECT_DB_FILENAME: Final[str] = "sbdd_state.db"
+DEFAULT_PROJECT_CONFIG_FILENAME: Final[str] = "project.yaml"
 SQLITE_TIMEOUT_SECONDS: Final[float] = 30.0
 SQLITE_CACHE_SIZE_KIB: Final[int] = -262144
 SQLITE_MMAP_SIZE_BYTES: Final[int] = 2_147_418_112
@@ -52,6 +59,48 @@ def _optimize_sqlite_on_close(
     cursor.close()
 
 
+def redact_db_url(db_url: str) -> str:
+    """Masks any embedded password in a SQLAlchemy URL for safe logging and CLI output."""
+    return make_url(db_url).render_as_string(hide_password=True)
+
+
+def _read_project_yaml_db_url(project_dir: Path) -> str | None:
+    cfg_path = project_dir / DEFAULT_PROJECT_CONFIG_FILENAME
+    if not cfg_path.is_file():
+        return None
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return None
+    val = raw.get("db_url")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
+def resolve_project_db_url(
+    project_dir: Path,
+    *,
+    explicit_db_url: str | None = None,
+) -> str:
+    """
+    Resolves the active SQLAlchemy database URL for a project directory:
+      1. Explicit `explicit_db_url` argument
+      2. `SBDD_DB_URL` environment variable (recommended for PostgreSQL credentials)
+      3. `db_url` key in `<project_dir>/project.yaml`
+      4. Default local SQLite file `sqlite:///<project_dir>/sbdd_state.db`
+    """
+    if explicit_db_url is not None and explicit_db_url.strip():
+        return explicit_db_url.strip()
+    if DB_URL_ENV_VAR in os.environ and os.environ[DB_URL_ENV_VAR].strip():
+        return os.environ[DB_URL_ENV_VAR].strip()
+
+    resolved_dir = project_dir.expanduser().resolve()
+    yaml_url = _read_project_yaml_db_url(resolved_dir)
+    if yaml_url is not None:
+        return yaml_url
+    return f"sqlite:///{resolved_dir / DEFAULT_PROJECT_DB_FILENAME}"
+
+
 def create_db_engine(db_url: str) -> Engine:
     """Creates a dialect-agnostic SQLAlchemy 2.0 Engine (SQLite WAL or PostgreSQL)."""
     is_sqlite = db_url.startswith("sqlite:")
@@ -69,6 +118,43 @@ def create_db_engine(db_url: str) -> Engine:
     )
 
 
+def init_db_url(
+    db_url: str,
+    *,
+    create_if_missing: bool = False,
+) -> tuple[Engine, sessionmaker[Session]]:
+    """
+    Opens or initializes a database from a SQLAlchemy URL (SQLite or PostgreSQL).
+    For file-backed SQLite URLs, enforces Codebase Immutability and No Ghost DBs.
+    """
+    parsed = make_url(db_url)
+    effective_url = db_url
+    if parsed.drivername.startswith("sqlite") and parsed.database and parsed.database != ":memory:":
+        resolved_db = Path(parsed.database).expanduser().resolve()
+        if resolved_db.is_relative_to(FRAMEWORK_DIR.resolve()):
+            raise PermissionError(
+                f"Refusing to create or open database inside pipeline codebase: {resolved_db}"
+            )
+        if not create_if_missing and not resolved_db.exists():
+            raise FileNotFoundError(
+                f"Project database not found at {resolved_db}; run project init first"
+            )
+        if create_if_missing:
+            resolved_db.parent.mkdir(parents=True, exist_ok=True)
+        effective_url = f"sqlite:///{resolved_db}"
+
+    engine = create_db_engine(effective_url)
+    run_migrations(engine)
+
+    factory: sessionmaker[Session] = sessionmaker(
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+        bind=engine,
+    )
+    return engine, factory
+
+
 def init_project_db(
     db_path: Path, *, create_if_missing: bool = False
 ) -> tuple[Engine, sessionmaker[Session]]:
@@ -79,29 +165,18 @@ def init_project_db(
     Applies idempotent incremental schema migrations automatically on open/create.
     """
     resolved_db = db_path.expanduser().resolve()
-    if resolved_db.is_relative_to(FRAMEWORK_DIR.resolve()):
-        raise PermissionError(
-            f"Refusing to create or open database inside pipeline codebase: {resolved_db}"
-        )
+    return init_db_url(f"sqlite:///{resolved_db}", create_if_missing=create_if_missing)
 
-    if not create_if_missing and not resolved_db.exists():
-        raise FileNotFoundError(
-            f"Project database not found at {resolved_db}; run project init first"
-        )
 
-    if create_if_missing:
-        resolved_db.parent.mkdir(parents=True, exist_ok=True)
-
-    engine = create_db_engine(f"sqlite:///{resolved_db}")
-    run_migrations(engine)
-
-    factory: sessionmaker[Session] = sessionmaker(
-        autocommit=False,
-        autoflush=False,
-        expire_on_commit=False,
-        bind=engine,
-    )
-    return engine, factory
+def open_project_db(
+    project_dir: Path,
+    *,
+    create_if_missing: bool = False,
+    db_url: str | None = None,
+) -> tuple[Engine, sessionmaker[Session]]:
+    """Canonical project database opener supporting SQLite WAL and PostgreSQL via `db_url`."""
+    resolved_url = resolve_project_db_url(project_dir, explicit_db_url=db_url)
+    return init_db_url(resolved_url, create_if_missing=create_if_missing)
 
 
 @contextmanager

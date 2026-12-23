@@ -41,12 +41,11 @@ from sbdd.config import (
     set_config_override,
     unset_config_override,
 )
-from sbdd.db import init_project_db, session_scope
+from sbdd.db import open_project_db, session_scope
 from sbdd.engines.gromacs import print_grompp_audit_jsonl
 from sbdd.orchestration import (
     PREP_MANIFEST_FILENAME,
     PROJECT_CONFIG_FILENAME,
-    PROJECT_DB_FILENAME,
     SlurmEngine,
     SlurmWaitSnapshot,
     format_job_id_ranges,
@@ -1222,9 +1221,8 @@ def _handle_config_command(args: argparse.Namespace, *, console: Console) -> int
         return 0
 
     cfg_path = project_dir / PROJECT_CONFIG_FILENAME
-    db_path = project_dir / PROJECT_DB_FILENAME
     base_cfg = ConfigRepository.load_project_config(cfg_path)
-    _, factory = init_project_db(db_path, create_if_missing=False)
+    _, factory = open_project_db(project_dir, create_if_missing=False)
 
     if args.config_action == "show":
         raw_yaml = json.loads(ConfigRepository.load_project_yaml_json(cfg_path))

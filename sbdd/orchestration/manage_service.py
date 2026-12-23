@@ -11,13 +11,12 @@ import subprocess
 from sbdd.config import ConfigRepository
 from sbdd.db import (
     delete_named_entity_cascade,
-    init_project_db,
+    open_project_db,
     purge_all_libraries_and_unprotected,
     session_scope,
 )
 from sbdd.orchestration.import_service import (
     PROJECT_CONFIG_FILENAME,
-    PROJECT_DB_FILENAME,
 )
 from sbdd.storage import ArtifactStore
 
@@ -70,7 +69,7 @@ def remove_entity(project_dir: Path, name: str) -> EntityRemovalResult:
         raise ValueError("Entity name must be non-empty.")
 
     resolved_dir = project_dir.expanduser().resolve()
-    _, factory = init_project_db(resolved_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     with session_scope(factory) as session:
         entity_type, detail, deleted = delete_named_entity_cascade(session, token)
     return EntityRemovalResult(
@@ -88,7 +87,7 @@ def remove_all_libraries(project_dir: Path) -> LibraryPurgeResult:
     states (mol2+frcmod), and MD Systems.
     """
     resolved_dir = project_dir.expanduser().resolve()
-    _, factory = init_project_db(resolved_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     with session_scope(factory) as session:
         n_libs, n_subs, n_runs, n_pruned = purge_all_libraries_and_unprotected(session)
 

@@ -49,7 +49,7 @@ from sbdd.db import (
     bulk_register_artifacts,
     cleanup_superseded_prep_entities,
     get_substance_state_by_id,
-    init_project_db,
+    open_project_db,
     list_epik_runs_with_states,
     list_md_systems_for_frame,
     md_system_name_exists,
@@ -88,7 +88,6 @@ from sbdd.orchestration.contracts import (
 )
 from sbdd.orchestration.import_service import (
     PROJECT_CONFIG_FILENAME,
-    PROJECT_DB_FILENAME,
 )
 from sbdd.orchestration.registry import EngineRegistry
 from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
@@ -1692,8 +1691,7 @@ def reconcile_prep_manifest(
     if not isinstance(header, dict) or "phase" not in header:
         raise OrchestrationError(f"Invalid preparation manifest JSON at {m_path}")
 
-    db_path = resolved_dir / PROJECT_DB_FILENAME
-    _, factory = init_project_db(db_path, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     with session_scope(factory) as session:
         if header["phase"] == "phase1_epik":
             return _reconcile_epik_manifest(
@@ -1771,7 +1769,7 @@ def run_prep(
     resolved_dir = project_dir.expanduser().resolve()
     project_cfg = ConfigRepository.load_project_config(resolved_dir / PROJECT_CONFIG_FILENAME)
     prep_cfg = _require_prep_cfg(project_cfg.prep)
-    _, factory = init_project_db(resolved_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
 
     active_registry = registry if registry is not None else EngineRegistry()
     if registry is None:

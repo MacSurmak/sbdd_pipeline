@@ -327,6 +327,7 @@ class ProjectConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     project_id: str = Field(min_length=1)
+    db_url: str | None = None
     conditions: ConditionsConfig = Field(default_factory=ConditionsConfig)
     prep: PrepConfig = Field(default_factory=PrepConfig)
     docking: DockingConfig = Field(default_factory=DockingConfig)
@@ -339,9 +340,23 @@ class ProjectConfig(BaseModel):
     def _check_project_id(cls, value: str) -> str:
         return _validate_identifier(value, "project_id")
 
+    @field_validator("db_url")
+    @classmethod
+    def _check_db_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("db_url must be non-empty when provided")
+        if not cleaned.startswith(("sqlite:", "postgresql://", "postgresql+")):
+            raise ValueError(
+                "db_url must use a supported dialect ('sqlite:...' or 'postgresql[+driver]://...')"
+            )
+        return cleaned
+
     def to_concise_yaml_dict(self) -> ConciseProjectDict:
         """Emits the clean, human-editable campaign project.yaml without junk or duplicated keys."""
-        return {
+        out: ConciseProjectDict = {
             "project_id": self.project_id,
             "conditions": {
                 "ph": self.conditions.ph,
@@ -375,3 +390,6 @@ class ProjectConfig(BaseModel):
                 "per_residue_decomp": self.analysis.per_residue_decomp,
             },
         }
+        if self.db_url is not None:
+            out["db_url"] = self.db_url
+        return out

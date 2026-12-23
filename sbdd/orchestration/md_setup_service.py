@@ -31,7 +31,7 @@ from sbdd.db import (
     get_receptor_frame_by_id,
     get_structural_pose_by_id,
     get_substance_state_with_substance,
-    init_project_db,
+    open_project_db,
     list_md_system_cofactor_poses,
     query_md_systems,
     replace_system_restraints,
@@ -46,7 +46,6 @@ from sbdd.engines.md_setup import (
 from sbdd.orchestration.contracts import TaskInputArtifact, TaskSpec
 from sbdd.orchestration.import_service import (
     PROJECT_CONFIG_FILENAME,
-    PROJECT_DB_FILENAME,
 )
 from sbdd.orchestration.param_service import ParamRunResult, run_param
 from sbdd.orchestration.reconcile import reconcile_receipts
@@ -530,8 +529,7 @@ def reconcile_md_setup_manifest(
     expected = {entry.task_id: entry.receipt_key for entry in manifest.tasks}
     entry_by_id = {entry.task_id: entry for entry in manifest.tasks}
 
-    db_path = proj_dir / PROJECT_DB_FILENAME
-    db_engine, factory = init_project_db(db_path, create_if_missing=False)
+    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     ready_count = 0
 
     try:
@@ -598,14 +596,13 @@ def run_md_setup(
     """
     proj_dir = project_dir.expanduser().resolve()
     cfg_path = proj_dir / PROJECT_CONFIG_FILENAME
-    db_path = proj_dir / PROJECT_DB_FILENAME
     base_cfg = ConfigRepository.load_project_config(cfg_path)
     raw_yaml_loaded = json.loads(ConfigRepository.load_project_yaml_json(cfg_path))
     raw_yaml: Mapping[str, JsonNode] | None = (
         raw_yaml_loaded if isinstance(raw_yaml_loaded, dict) else None
     )
 
-    db_engine, factory = init_project_db(db_path, create_if_missing=False)
+    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     try:
         with session_scope(factory) as session:
             candidates = _select_candidate_systems(
@@ -678,7 +675,7 @@ def run_md_setup(
 
     specs: list[TaskSpec] = []
     entries: list[ManifestMdSetupTask] = []
-    db_engine2, factory2 = init_project_db(db_path, create_if_missing=False)
+    db_engine2, factory2 = open_project_db(proj_dir, create_if_missing=False)
     try:
         with session_scope(factory2) as session:
             fresh_candidates = _select_candidate_systems(

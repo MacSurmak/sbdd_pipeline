@@ -21,7 +21,7 @@ from sbdd.db import (
     find_substance_by_name_or_inchikey,
     find_substance_state_by_hash,
     get_receptor_frame_by_name,
-    init_project_db,
+    open_project_db,
     list_frame_cofactor_poses,
     query_matching_docking_poses,
     session_scope,
@@ -31,7 +31,6 @@ from sbdd.db import (
 from sbdd.domain.chem.identity import get_microstate_identity
 from sbdd.domain.chem.sdf import write_v2000_sdf
 from sbdd.domain.errors import OrchestrationError
-from sbdd.orchestration.import_service import PROJECT_DB_FILENAME
 from sbdd.storage import ArtifactStore
 
 _DOCKING_ENGINE: Final[str] = "unidock"
@@ -372,8 +371,7 @@ def run_promote(
         ]
 
     proj_dir = project_dir.expanduser().resolve()
-    db_path = proj_dir / PROJECT_DB_FILENAME
-    db_engine, factory = init_project_db(db_path, create_if_missing=False)
+    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     promoted: list[PromotedSystemRecord] = []
     try:
         with session_scope(factory) as session:

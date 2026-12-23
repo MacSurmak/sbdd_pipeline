@@ -10,6 +10,7 @@ from typing import Final
 
 from rich.console import Console
 
+from sbdd.cli.db_cmds import handle_db_command, register_db_subcommands
 from sbdd.cli.doctor import run_doctor
 from sbdd.cli.monitor import run_monitor
 from sbdd.cli.project_cmds import (
@@ -40,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     register_project_subcommands(subparsers)
+    register_db_subcommands(subparsers)
 
     p_watch = subparsers.add_parser(
         "watch",
@@ -88,6 +90,8 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
 
     if args.subcommand in PROJECT_SUBCOMMANDS:
         return handle_project_command(args, console=Console())
+    if args.subcommand == "db":
+        return handle_db_command(args, console=Console())
     if args.subcommand == "watch":
         run_monitor(port=args.port)
         return 0

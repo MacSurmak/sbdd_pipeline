@@ -40,7 +40,7 @@ from sbdd.db import (
     delete_stale_docking_poses,
     get_or_create_docking_run,
     get_substance_by_id,
-    init_project_db,
+    open_project_db,
     query_docking_candidate_ligands,
     query_docking_pose_ids_for_pair,
     query_ranked_docking_top_rows,
@@ -77,7 +77,6 @@ from sbdd.orchestration.contracts import (
 )
 from sbdd.orchestration.import_service import (
     PROJECT_CONFIG_FILENAME,
-    PROJECT_DB_FILENAME,
 )
 from sbdd.orchestration.registry import EngineRegistry
 from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
@@ -1142,7 +1141,7 @@ def export_docking_tables(
 ) -> list[DockingTableRow]:
     """Queries ranked docking rows and optionally exports them to CSV or TSV."""
     resolved_dir = project_dir.expanduser().resolve()
-    _, factory = init_project_db(resolved_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     with session_scope(factory) as session:
         rows = query_docking_table_rows(session, run_name=run_name, mode=mode)
 
@@ -1170,7 +1169,7 @@ def reconcile_docking_manifest(
         raise FileNotFoundError(f"FATAL: Docking manifest not found: {m_path}")
 
     manifest = DockingManifest.model_validate_json(m_path.read_text(encoding="utf-8"))
-    _, factory = init_project_db(resolved_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
 
     pending: list[str] = []
     failed: list[str] = []
@@ -1450,7 +1449,7 @@ def _execute_docking_plan(
     slurm_engine: SlurmEngine | None,
     scratch_root: Path | None,
 ) -> DockingRunResult:
-    _, factory = init_project_db(resolved_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     active_registry = registry if registry is not None else EngineRegistry()
     if registry is None:
         register_docking_adapters(active_registry, unidock_bin=pipeline_cfg.tools.unidock_bin)
@@ -1603,7 +1602,7 @@ def run_dock(
     if dock_cfg is None:
         raise ValueError("FATAL: project.yaml is missing 'docking' configuration.")
     parsed_box = parse_box_dims(box_dims) if box_dims and box_dims.strip() else None
-    _, factory = init_project_db(resolved_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     with session_scope(factory) as session:
         planned = _plan_screening_pairs(
             session,
@@ -1659,7 +1658,7 @@ def run_redock(
     if dock_cfg is None:
         raise ValueError("FATAL: project.yaml is missing 'docking' configuration.")
     parsed_box = parse_box_dims(box_dims) if box_dims and box_dims.strip() else None
-    _, factory = init_project_db(resolved_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     with session_scope(factory) as session:
         planned = _plan_redock_pairs(
             session,

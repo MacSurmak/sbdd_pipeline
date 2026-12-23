@@ -23,7 +23,7 @@ from sbdd.db import (
     bulk_backfill_ligand_efficiency,
     bulk_upsert_substance_admet,
     bulk_upsert_substance_physchem,
-    init_project_db,
+    open_project_db,
     list_all_substances,
     query_cached_admet_substance_ids,
     query_cached_physchem_substance_ids,
@@ -47,7 +47,7 @@ from sbdd.engines.admet import (
     register_admet_adapters,
 )
 from sbdd.orchestration.contracts import TaskInputArtifact, TaskResult, TaskSpec
-from sbdd.orchestration.import_service import PROJECT_CONFIG_FILENAME, PROJECT_DB_FILENAME
+from sbdd.orchestration.import_service import PROJECT_CONFIG_FILENAME
 from sbdd.orchestration.registry import EngineRegistry
 from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
 from sbdd.orchestration.worker import execute_registered_task
@@ -227,7 +227,7 @@ def reconcile_profile_manifest(
         raise FileNotFoundError(f"FATAL: Profile manifest not found: {m_path}")
 
     manifest = ProfileManifest.model_validate_json(m_path.read_text(encoding="utf-8"))
-    _, factory = init_project_db(resolved_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
 
     pending: list[str] = []
     failed: list[str] = []
@@ -410,7 +410,7 @@ def run_profile(
         raise ValueError(f"FATAL: --batch-size must be a positive integer, got {batch_size}.")
 
     resolved_dir = project_dir.expanduser().resolve()
-    _, factory = init_project_db(resolved_dir / PROJECT_DB_FILENAME, create_if_missing=False)
+    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     param_hash = compute_physchem_param_hash()
     admet_hash = compute_admet_ai_param_hash()
 
