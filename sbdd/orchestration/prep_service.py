@@ -26,8 +26,6 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
 from rdkit import Chem
-from sqlalchemy import exists, select
-from sqlalchemy.orm import Session, joinedload, selectinload
 
 from sbdd.config import (
     ConfigRepository,
@@ -39,23 +37,36 @@ from sbdd.config import (
 )
 from sbdd.config.project import PrepConfig
 from sbdd.db import (
-    SQLITE_IN_BATCH_SIZE,
-    DockingPose,
+    DbSession,
     EpikRun,
-    EpikRunState,
     MdSystem,
     ReceptorFrame,
     StructuralPose,
     Substance,
-    SubstanceState,
     SubstanceStateReadyRow,
-    Target,
+    add_epik_run_state,
     bulk_mark_substances_ready,
     bulk_register_artifacts,
+    cleanup_superseded_prep_entities,
+    get_substance_state_by_id,
     init_project_db,
+    list_epik_runs_with_states,
+    list_md_systems_for_frame,
+    md_system_name_exists,
+    query_bound_organic_substances_for_frames,
+    query_raw_prep_frames,
+    query_raw_prep_ligands,
+    query_structural_poses_by_frame_ids,
+    query_substance_ids_by_names,
+    query_target_names_by_ids,
+    receptor_frame_name_exists,
     register_artifact,
-    replace_md_system_cofactors,
+    replace_epik_run_for_substance,
     session_scope,
+    structural_pose_name_exists,
+    upsert_reconciled_branch_frame,
+    upsert_reconciled_branch_pose,
+    upsert_reconciled_branch_system,
     upsert_substance_state,
 )
 from sbdd.domain.chem.identity import get_microstate_identity
@@ -423,12 +434,8 @@ def _make_task_spec(
     )
 
 
-def _get_single_raw_system(session: Session, frame: ReceptorFrame) -> MdSystem | None:
-    sys_list = list(
-        session.scalars(
-            select(MdSystem).where(MdSystem.receptor_frame_id == frame.id)
-        ).all()
-    )
+def _get_single_raw_system(session: DbSession, frame: ReceptorFrame) -> MdSystem | None:
+    sys_list = list_md_systems_for_frame(session, frame.id)
     if len(sys_list) > 1:
         names = [s.name for s in sys_list]
         raise ValueError(
@@ -439,7 +446,7 @@ def _get_single_raw_system(session: Session, frame: ReceptorFrame) -> MdSystem |
 
 
 def _cached_epik_states_for_substance(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     sub_obj: Substance,
     *,
@@ -447,19 +454,10 @@ def _cached_epik_states_for_substance(
     ph_tol: float,
     max_states: int,
 ) -> list[EpikStateEntry]:
-    candidate_runs = list(
-        session.scalars(
-            select(EpikRun)
-            .options(
-                selectinload(EpikRun.run_states).joinedload(
-                    EpikRunState.substance_state
-                )
-            )
-            .where(
-                EpikRun.substance_id == sub_obj.id,
-                EpikRun.max_states == max_states,
-            )
-        ).all()
+    candidate_runs = list_epik_runs_with_states(
+        session,
+        substance_id=sub_obj.id,
+        max_states=max_states,
     )
     matched_run: EpikRun | None = None
     for run in candidate_runs:
@@ -497,7 +495,7 @@ def _cached_epik_states_for_substance(
 
 
 def _collect_bound_organic_substances(
-    session: Session, raw_frames: Sequence[ReceptorFrame]
+    session: DbSession, raw_frames: Sequence[ReceptorFrame]
 ) -> dict[int, Substance]:
     bound: dict[int, Substance] = {}
     frame_ids: list[int] = []
@@ -506,17 +504,7 @@ def _collect_bound_organic_substances(
         frame_ids.append(frame.id)
     if not frame_ids:
         return bound
-    subs = session.scalars(
-        select(Substance)
-        .join(SubstanceState, SubstanceState.substance_id == Substance.id)
-        .join(StructuralPose, StructuralPose.substance_state_id == SubstanceState.id)
-        .where(
-            StructuralPose.receptor_frame_id.in_(frame_ids),
-            Substance.substance_type != "ion",
-        )
-        .distinct()
-    ).all()
-    for sub in subs:
+    for sub in query_bound_organic_substances_for_frames(session, frame_ids):
         bound[sub.id] = sub
     return bound
 
@@ -973,32 +961,27 @@ def _resolve_pose_choices(
 
 
 def _assert_unique_branch_names(
-    session: Session,
+    session: DbSession,
     *,
     b_frame_name: str,
     b_sys_name: str,
     planned_frame_names: set[str],
     planned_sys_names: set[str],
 ) -> None:
-    if (
-        b_frame_name in planned_frame_names
-        or session.scalar(select(ReceptorFrame).where(ReceptorFrame.name == b_frame_name))
-        is not None
+    if b_frame_name in planned_frame_names or receptor_frame_name_exists(
+        session, b_frame_name
     ):
         raise ValueError(
             f"FATAL: Branched ReceptorFrame name collision: '{b_frame_name}' already exists!"
         )
-    if (
-        b_sys_name in planned_sys_names
-        or session.scalar(select(MdSystem).where(MdSystem.name == b_sys_name)) is not None
-    ):
+    if b_sys_name in planned_sys_names or md_system_name_exists(session, b_sys_name):
         raise ValueError(
             f"FATAL: Branched MdSystem name collision: '{b_sys_name}' already exists!"
         )
 
 
 def _build_one_planned_branch(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     frame: ReceptorFrame,
@@ -1059,12 +1042,8 @@ def _build_one_planned_branch(
                 if (p_obj.chain_id is not None and p_obj.resnum is not None)
                 else f"{b_frame_name}_{p_obj.res_name}_{p_obj.origin}"
             )
-            if (
-                b_pose_name in planned_pose_names
-                or session.scalar(
-                    select(StructuralPose).where(StructuralPose.name == b_pose_name)
-                )
-                is not None
+            if b_pose_name in planned_pose_names or structural_pose_name_exists(
+                session, b_pose_name
             ):
                 raise ValueError(
                     f"FATAL: Branched StructuralPose name collision: '{b_pose_name}' already exists!"
@@ -1146,7 +1125,7 @@ def _build_one_planned_branch(
 
 
 def _plan_receptor_branches(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     project_dir: Path,
@@ -1161,29 +1140,8 @@ def _plan_receptor_branches(
 
     frame_ids = [f.id for f in raw_frames]
     target_ids = {f.target_id for f in raw_frames}
-    target_names_by_id: dict[int, str] = (
-        {
-            int(tid): str(tname)
-            for tid, tname in session.execute(
-                select(Target.id, Target.name).where(Target.id.in_(target_ids))
-            ).all()
-        }
-        if target_ids
-        else {}
-    )
-    poses_by_frame: dict[int, list[StructuralPose]] = {}
-    if frame_ids:
-        all_poses = session.scalars(
-            select(StructuralPose)
-            .options(
-                joinedload(StructuralPose.substance_state).joinedload(
-                    SubstanceState.substance
-                )
-            )
-            .where(StructuralPose.receptor_frame_id.in_(frame_ids))
-        ).all()
-        for pose in all_poses:
-            poses_by_frame.setdefault(pose.receptor_frame_id, []).append(pose)
+    target_names_by_id = query_target_names_by_ids(session, target_ids)
+    poses_by_frame = query_structural_poses_by_frame_ids(session, frame_ids)
 
     for frame in raw_frames:
         resolved_cfg, _ = resolve_effective_config(
@@ -1278,7 +1236,7 @@ def _load_task_result_if_ready(
 
 
 def _reconcile_epik_manifest(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     manifest: Phase1EpikManifest,
 ) -> PrepReconcileResult:
@@ -1303,30 +1261,14 @@ def _reconcile_epik_manifest(
         if not lines:
             raise OrchestrationError(f"Epik task {entry.task_id!r} produced empty receipt TSV.")
 
-        existing_runs = list(
-            session.scalars(
-                select(EpikRun).where(
-                    EpikRun.substance_id == entry.substance_id,
-                    EpikRun.max_states == manifest.max_states,
-                )
-            ).all()
-        )
-        for old_run in existing_runs:
-            if (
-                abs(old_run.target_ph - manifest.target_ph) <= _EPIK_PH_EPS
-                and abs(old_run.ph_tolerance - manifest.ph_tolerance) <= _EPIK_PH_EPS
-            ):
-                session.delete(old_run)
-        session.flush()
-
-        new_run = EpikRun(
+        new_run = replace_epik_run_for_substance(
+            session,
             substance_id=entry.substance_id,
             target_ph=manifest.target_ph,
             ph_tolerance=manifest.ph_tolerance,
             max_states=manifest.max_states,
+            ph_eps=_EPIK_PH_EPS,
         )
-        session.add(new_run)
-        session.flush()
 
         for row_idx, line in enumerate(lines):
             parts = line.split("\t")
@@ -1355,13 +1297,12 @@ def _reconcile_epik_manifest(
                 state="ready",
                 sdf_artifact_key=ref.key,
             )
-            session.add(
-                EpikRunState(
-                    epik_run_id=new_run.id,
-                    substance_state_id=st_row.id,
-                    state_penalty=float(r_pen_s),
-                    population_pct=float(r_pop_s),
-                )
+            add_epik_run_state(
+                session,
+                epik_run_id=new_run.id,
+                substance_state_id=st_row.id,
+                state_penalty=float(r_pen_s),
+                population_pct=float(r_pop_s),
             )
         reconciled_count += 1
 
@@ -1395,7 +1336,7 @@ def _verify_pose_protonation_no_drift(
 
 
 def _reconcile_branch_poses(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     branch: ManifestBranch,
@@ -1434,32 +1375,21 @@ def _reconcile_branch_poses(
             if pp.is_ligand and pp.epik_population_pct is not None:
                 lig_pop_pct = pp.epik_population_pct
 
-        if not branch.is_branched:
-            pose_obj = session.scalar(
-                select(StructuralPose).where(StructuralPose.id == pp.orig_pose_id)
-            )
-            if pose_obj is None:
-                raise OrchestrationError(f"StructuralPose '{pp.pose_name}' missing in DB.")
-            pose_obj.substance_state_id = pp.substance_state_id
-            pose_obj.artifact_key = sdf_ref.key
-            pose_obj.mae_artifact_key = mae_ref.key
-            pose_obj.state = "ready"
-        else:
-            pose_obj = StructuralPose(
-                substance_state_id=pp.substance_state_id,
-                receptor_frame_id=frame_obj.id,
-                name=pp.pose_name,
-                role="ligand" if pp.is_ligand else ("ion" if pp.is_ion else "cofactor"),
-                res_name=pp.res_name,
-                chain_id=pp.chain_id,
-                resnum=pp.resnum,
-                origin=pp.orig_origin,
-                state="ready",
-                artifact_key=sdf_ref.key,
-                mae_artifact_key=mae_ref.key,
-            )
-            session.add(pose_obj)
-            session.flush()
+        pose_obj = upsert_reconciled_branch_pose(
+            session,
+            is_branched=branch.is_branched,
+            orig_pose_id=pp.orig_pose_id,
+            receptor_frame_id=frame_obj.id,
+            substance_state_id=pp.substance_state_id,
+            pose_name=pp.pose_name,
+            role="ligand" if pp.is_ligand else ("ion" if pp.is_ion else "cofactor"),
+            res_name=pp.res_name,
+            chain_id=pp.chain_id,
+            resnum=pp.resnum,
+            origin=pp.orig_origin,
+            sdf_key=sdf_ref.key,
+            mae_key=mae_ref.key,
+        )
 
         if pp.is_ligand:
             lig_pose_obj = pose_obj
@@ -1470,26 +1400,20 @@ def _reconcile_branch_poses(
 
 
 def _format_branch_descriptions(
-    session: Session,
+    session: DbSession,
     lig_pose_obj: StructuralPose | None,
     cof_pose_objs: Sequence[StructuralPose],
 ) -> tuple[str, str]:
     lig_desc = "(Apo)"
     if lig_pose_obj is not None:
-        lig_st = session.scalar(
-            select(SubstanceState).where(
-                SubstanceState.id == lig_pose_obj.substance_state_id
-            )
-        )
+        lig_st = get_substance_state_by_id(session, lig_pose_obj.substance_state_id)
         if lig_st is not None:
             q_lbl = f"q={lig_st.formal_charge:+d}" if lig_st.formal_charge != 0 else "q=0"
             lig_desc = f"{lig_pose_obj.res_name} ({lig_st.state_hash[:8]} / {q_lbl})"
 
     cof_tokens: list[str] = []
     for cp in cof_pose_objs:
-        cp_st = session.scalar(
-            select(SubstanceState).where(SubstanceState.id == cp.substance_state_id)
-        )
+        cp_st = get_substance_state_by_id(session, cp.substance_state_id)
         if cp_st is not None:
             cq_lbl = f"q={cp_st.formal_charge:+d}" if cp_st.formal_charge != 0 else "q=0"
             cof_tokens.append(f"{cp.res_name}({cq_lbl})")
@@ -1497,7 +1421,7 @@ def _format_branch_descriptions(
 
 
 def _reconcile_one_branch(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     branch: ManifestBranch,
     split_res: TaskResult,
@@ -1515,30 +1439,18 @@ def _reconcile_one_branch(
     register_artifact(session, rec_pdb_ref, kind="receptor_prepared_pdb")
     register_artifact(session, rec_mae_ref, kind="receptor_prepared_mae")
 
-    if not branch.is_branched:
-        frame_obj = session.scalar(
-            select(ReceptorFrame).where(ReceptorFrame.id == branch.orig_frame_id)
-        )
-        if frame_obj is None:
-            raise OrchestrationError(f"ReceptorFrame id={branch.orig_frame_id} missing in DB.")
-        frame_obj.artifact_key = rec_pdb_ref.key
-        frame_obj.mae_artifact_key = rec_mae_ref.key
-        frame_obj.state = "ready"
-        branched_orig_to_delete: int | None = None
-    else:
-        frame_obj = ReceptorFrame(
-            target_id=branch.target_id,
-            name=branch.branch_frame_name,
-            source_type=branch.source_type,
-            state="ready",
-            parent_frame_id=branch.parent_frame_id,
-            source_cluster_id=branch.source_cluster_id,
-            artifact_key=rec_pdb_ref.key,
-            mae_artifact_key=rec_mae_ref.key,
-        )
-        session.add(frame_obj)
-        session.flush()
-        branched_orig_to_delete = branch.orig_frame_id
+    frame_obj, branched_orig_to_delete = upsert_reconciled_branch_frame(
+        session,
+        is_branched=branch.is_branched,
+        orig_frame_id=branch.orig_frame_id,
+        target_id=branch.target_id,
+        branch_frame_name=branch.branch_frame_name,
+        source_type=branch.source_type,
+        parent_frame_id=branch.parent_frame_id,
+        source_cluster_id=branch.source_cluster_id,
+        pdb_key=rec_pdb_ref.key,
+        mae_key=rec_mae_ref.key,
+    )
 
     (
         lig_pose_obj,
@@ -1550,38 +1462,17 @@ def _reconcile_one_branch(
         session, store, branch=branch, frame_obj=frame_obj, out_by_name=out_by_name
     )
 
-    sys_entity: MdSystem | None = None
-    if not branch.is_branched and branch.orig_system_id is not None:
-        sys_entity = session.scalar(
-            select(MdSystem).where(MdSystem.id == branch.orig_system_id)
-        )
-        if sys_entity is not None:
-            sys_entity.ligand_state_id = (
-                lig_pose_obj.substance_state_id if lig_pose_obj else None
-            )
-            sys_entity.membrane = branch.membrane
-            session.flush()
-            replace_md_system_cofactors(
-                session,
-                md_system_id=sys_entity.id,
-                cofactor_pose_ids=[c.id for c in cof_pose_objs],
-            )
-    elif branch.is_branched and branch.orig_system_id is not None:
-        sys_entity = MdSystem(
-            target_id=branch.target_id,
-            receptor_frame_id=frame_obj.id,
-            ligand_state_id=lig_pose_obj.substance_state_id if lig_pose_obj else None,
-            name=branch.branch_system_name,
-            state="raw",
-            membrane=branch.membrane,
-        )
-        session.add(sys_entity)
-        session.flush()
-        replace_md_system_cofactors(
-            session,
-            md_system_id=sys_entity.id,
-            cofactor_pose_ids=[c.id for c in cof_pose_objs],
-        )
+    sys_entity = upsert_reconciled_branch_system(
+        session,
+        is_branched=branch.is_branched,
+        orig_system_id=branch.orig_system_id,
+        target_id=branch.target_id,
+        receptor_frame_id=frame_obj.id,
+        ligand_state_id=lig_pose_obj.substance_state_id if lig_pose_obj else None,
+        branch_system_name=branch.branch_system_name,
+        membrane=branch.membrane,
+        cofactor_pose_ids=[c.id for c in cof_pose_objs],
+    )
 
     epik_pen_val = round(sum(organic_penalties), 3) if organic_penalties else None
     has_nonzero_cof_pen = any(p > _EPIK_PH_EPS for p in cof_penalties)
@@ -1629,22 +1520,13 @@ def _reconcile_one_branch(
 
 
 def _fetch_substance_ids_by_name(
-    session: Session, names: Sequence[str]
+    session: DbSession, names: Sequence[str]
 ) -> dict[str, int]:
-    unique_names = sorted(set(names))
-    result: dict[str, int] = {}
-    for start in range(0, len(unique_names), SQLITE_IN_BATCH_SIZE):
-        chunk = unique_names[start : start + SQLITE_IN_BATCH_SIZE]
-        rows = session.execute(
-            select(Substance.id, Substance.name).where(Substance.name.in_(chunk))
-        ).all()
-        for sub_id, sub_name in rows:
-            result[str(sub_name)] = int(sub_id)
-    return result
+    return query_substance_ids_by_names(session, names)
 
 
 def _reconcile_ligprep_batch(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     batch: ManifestLigPrepBatch,
     lp_res: TaskResult,
@@ -1723,35 +1605,13 @@ def _reconcile_ligprep_batch(
 
 
 def _cleanup_superseded_raw_entities(
-    session: Session, branched_to_delete: set[int]
+    session: DbSession, branched_to_delete: set[int]
 ) -> None:
-    for orig_fid in sorted(branched_to_delete):
-        orig_f = session.scalar(select(ReceptorFrame).where(ReceptorFrame.id == orig_fid))
-        if orig_f is not None:
-            session.delete(orig_f)
-    session.flush()
-
-    orphan_raw_states = session.scalars(
-        select(SubstanceState).where(
-            SubstanceState.state == "raw",
-            ~exists(
-                select(StructuralPose.id).where(
-                    StructuralPose.substance_state_id == SubstanceState.id
-                )
-            ),
-            ~exists(
-                select(DockingPose.id).where(
-                    DockingPose.substance_state_id == SubstanceState.id
-                )
-            ),
-        )
-    ).all()
-    for raw_st in orphan_raw_states:
-        session.delete(raw_st)
+    cleanup_superseded_prep_entities(session, branched_to_delete)
 
 
 def _reconcile_phase2_manifest(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     manifest: Phase2PrepManifest,
 ) -> PrepReconcileResult:
@@ -1885,23 +1745,12 @@ def _to_manifest_branch(b: PlannedBranch) -> ManifestBranch:
 
 
 def _select_raw_frames(
-    session: Session,
+    session: DbSession,
     *,
     target: str | None,
     frames: Sequence[str] | None,
 ) -> list[ReceptorFrame]:
-    stmt = select(ReceptorFrame).where(
-        ReceptorFrame.state == "raw",
-        ReceptorFrame.source_type != "md_centroid",
-    )
-    if target is not None:
-        t_obj = session.scalar(select(Target).where(Target.name == target))
-        if t_obj is None:
-            raise ValueError(f"FATAL: Target '{target}' not found in database.")
-        stmt = stmt.where(ReceptorFrame.target_id == t_obj.id)
-    elif frames:
-        stmt = stmt.where(ReceptorFrame.name.in_(list(frames)))
-    return list(session.scalars(stmt.order_by(ReceptorFrame.name)).all())
+    return query_raw_prep_frames(session, target=target, frames=frames)
 
 
 def run_prep(
@@ -1945,13 +1794,7 @@ def run_prep(
 
     with session_scope(factory) as session:
         raw_frames = _select_raw_frames(session, target=target, frames=frames)
-        raw_ligands = list(
-            session.scalars(
-                select(Substance)
-                .where(Substance.state == "raw", Substance.substance_type == "ligand")
-                .order_by(Substance.name)
-            ).all()
-        )
+        raw_ligands = query_raw_prep_ligands(session)
         if not raw_frames and not raw_ligands:
             return PrepRunResult(
                 phase="up_to_date",
@@ -2023,13 +1866,7 @@ def run_prep(
 
     with session_scope(factory) as session:
         raw_frames = _select_raw_frames(session, target=target, frames=frames)
-        raw_ligands = list(
-            session.scalars(
-                select(Substance)
-                .where(Substance.state == "raw", Substance.substance_type == "ligand")
-                .order_by(Substance.name)
-            ).all()
-        )
+        raw_ligands = query_raw_prep_ligands(session)
         bound_subs = _collect_bound_organic_substances(session, raw_frames)
         raw_states = {
             sub_id: _cached_epik_states_for_substance(

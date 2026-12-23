@@ -16,8 +16,6 @@ from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
 from rdkit import Chem
-from sqlalchemy import case, func, select
-from sqlalchemy.orm import Session, joinedload, selectinload
 
 from sbdd.config import (
     ConfigRepository,
@@ -28,28 +26,33 @@ from sbdd.config import (
     resolve_effective_config,
 )
 from sbdd.db import (
-    SQLITE_IN_BATCH_SIZE,
+    DbSession,
     DockedPoseBulkRow,
-    DockingPose,
     DockingRun,
-    DockingRunPose,
-    Library,
     ReceptorFrame,
-    StructuralPose,
     Substance,
-    SubstanceState,
-    Target,
     bulk_fetch_cached_docking_artifacts,
     bulk_fetch_latest_admet,
     bulk_fetch_latest_physchem,
     bulk_link_docking_run_poses,
     bulk_register_artifacts,
     bulk_replace_docked_poses,
+    delete_stale_docking_poses,
+    get_or_create_docking_run,
+    get_substance_by_id,
     init_project_db,
-    query_library_substances,
+    query_docking_candidate_ligands,
+    query_docking_pose_ids_for_pair,
+    query_ranked_docking_top_rows,
+    query_ready_frames_with_poses,
+    query_substance_ids_by_inchikeys,
+    query_substance_smiles_bulk,
+    query_substance_states_by_hash,
+    query_substance_states_map_bulk,
     register_artifact,
     session_scope,
     upsert_config_snapshot,
+    upsert_docking_pose_row,
 )
 from sbdd.domain.chem.box import cgo_box_lines, compute_autobox_geometry, parse_box_dims
 from sbdd.domain.chem.descriptors import (
@@ -294,62 +297,27 @@ def _split_csv_tokens(values: Sequence[str] | str | None) -> list[str]:
 
 
 def _select_ready_frames(
-    session: Session,
+    session: DbSession,
     *,
     target: str | None,
     frames: Sequence[str] | None,
 ) -> list[ReceptorFrame]:
-    stmt = (
-        select(ReceptorFrame)
-        .options(
-            joinedload(ReceptorFrame.target),
-            selectinload(ReceptorFrame.structural_poses)
-            .joinedload(StructuralPose.substance_state)
-            .joinedload(SubstanceState.substance),
-        )
-        .where(ReceptorFrame.state == "ready")
-    )
-    if target is not None:
-        t_obj = session.scalar(select(Target).where(Target.name == target))
-        if t_obj is None:
-            raise ValueError(f"FATAL: Target '{target}' not found in database.")
-        stmt = stmt.where(ReceptorFrame.target_id == t_obj.id)
     frame_tokens = _split_csv_tokens(frames)
-    if frame_tokens:
-        stmt = stmt.where(ReceptorFrame.name.in_(frame_tokens))
-    found = list(session.scalars(stmt.order_by(ReceptorFrame.name)).all())
-    if not found:
-        raise ValueError(
-            "FATAL: No prepared ReceptorFrame (state='ready') matched selection. Run 'sbdd prep' first."
-        )
-    return found
+    return query_ready_frames_with_poses(
+        session,
+        target=target,
+        frame_names=frame_tokens,
+    )
 
 
 def _select_ready_ligands(
-    session: Session,
+    session: DbSession,
     *,
     library: str | None,
     ligands: Sequence[str] | None,
 ) -> list[Substance]:
     lib_names = _split_csv_tokens(library)
-    if lib_names:
-        by_id: dict[int, Substance] = {}
-        for lib_name in lib_names:
-            lib_row = session.scalar(select(Library).where(Library.name == lib_name))
-            if lib_row is None:
-                raise ValueError(f"FATAL: Library '{lib_name}' not found in database.")
-            for sub in query_library_substances(session, lib_name):
-                if sub.substance_type == "ligand":
-                    by_id[sub.id] = sub
-        candidates = sorted(by_id.values(), key=lambda s: (s.name, s.inchikey))
-    else:
-        candidates = list(
-            session.scalars(
-                select(Substance)
-                .where(Substance.substance_type == "ligand")
-                .order_by(Substance.name)
-            ).all()
-        )
+    candidates = query_docking_candidate_ligands(session, library_names=lib_names)
     lig_tokens = _split_csv_tokens(ligands)
     if lig_tokens:
         wanted = set(lig_tokens)
@@ -434,7 +402,7 @@ def _write_cgo_box_artifact(
 
 
 def _partition_cached_and_delta_pairs(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     planned: Sequence[_PlannedPair],
     *,
@@ -696,32 +664,27 @@ def _stream_split_batch_sdf(
     return written
 
 
-def _link_run_poses(session: Session, run_id: int, pose_ids: Sequence[int]) -> None:
+def _link_run_poses(session: DbSession, run_id: int, pose_ids: Sequence[int]) -> None:
     bulk_link_docking_run_poses(session, docking_run_id=run_id, pose_ids=pose_ids)
 
 
 def _get_or_create_docking_run(
-    session: Session,
+    session: DbSession,
     *,
     run_name: str,
     mode: Literal["screening", "redocking"],
     config_snapshot_id: int | None,
 ) -> DockingRun:
-    existing = session.scalar(select(DockingRun).where(DockingRun.name == run_name))
-    if existing is not None:
-        return existing
-    run = DockingRun(
-        name=run_name,
+    return get_or_create_docking_run(
+        session,
+        run_name=run_name,
         mode=mode,
         config_snapshot_id=config_snapshot_id,
     )
-    session.add(run)
-    session.flush()
-    return run
 
 
 def _upsert_pose_set_for_substance(
-    session: Session,
+    session: DbSession,
     *,
     receptor_frame_id: int,
     receptor_frame_name: str,
@@ -734,12 +697,7 @@ def _upsert_pose_set_for_substance(
     run_id: int,
     force: bool,
 ) -> None:
-    states_by_hash = {
-        st.state_hash: st.id
-        for st in session.scalars(
-            select(SubstanceState).where(SubstanceState.substance_id == substance_id)
-        ).all()
-    }
+    states_by_hash = query_substance_states_by_hash(session, substance_id)
     pose_mols = read_all_sdf_mols(local_sdf, sanitize=False)
     pose_set, sorted_indices = build_docking_pose_set_with_order(
         local_sdf,
@@ -751,7 +709,7 @@ def _upsert_pose_set_for_substance(
         pose_mols=pose_mols,
     )
 
-    sub_obj = session.get(Substance, substance_id)
+    sub_obj = get_substance_by_id(session, substance_id)
     heavy_atoms = compute_heavy_atom_count(sub_obj.smiles) if sub_obj is not None else 0
     state_ids_by_mode = _resolve_pose_state_ids_from_mols(
         states_by_hash, pose_mols, sorted_indices
@@ -759,94 +717,50 @@ def _upsert_pose_set_for_substance(
     pose_ids: list[int] = []
     for rec in pose_set.poses:
         st_id = state_ids_by_mode.get(rec.mode_index)
-        existing = session.scalar(
-            select(DockingPose).where(
-                DockingPose.receptor_frame_id == receptor_frame_id,
-                DockingPose.substance_id == substance_id,
-                DockingPose.substance_state_id == st_id,
-                DockingPose.engine == _DOCKING_ENGINE,
-                DockingPose.param_hash == param_hash,
-                DockingPose.mode_index == rec.mode_index,
-            )
-        )
         rounded_aff = round(rec.vina_affinity, _FLOAT_ROUND_DIGITS)
         le_val = (
             compute_ligand_efficiency(rounded_aff, heavy_atoms) if heavy_atoms > 0 else None
         )
-        if existing is None:
-            existing = DockingPose(
-                receptor_frame_id=receptor_frame_id,
-                substance_id=substance_id,
-                substance_state_id=st_id,
-                engine=_DOCKING_ENGINE,
-                param_hash=param_hash,
-                mode_index=rec.mode_index,
-                vina_affinity=rounded_aff,
-                ligand_efficiency=le_val,
-                insitu_rmsd=rec.insitu_rmsd,
-                artifact_key=artifact_key,
-            )
-            session.add(existing)
-            session.flush()
-        elif force:
-            existing.vina_affinity = rounded_aff
-            existing.ligand_efficiency = le_val
-            existing.insitu_rmsd = rec.insitu_rmsd
-            existing.artifact_key = artifact_key
-            session.flush()
-        pose_ids.append(existing.id)
+        pose_row = upsert_docking_pose_row(
+            session,
+            receptor_frame_id=receptor_frame_id,
+            substance_id=substance_id,
+            substance_state_id=st_id,
+            engine=_DOCKING_ENGINE,
+            param_hash=param_hash,
+            mode_index=rec.mode_index,
+            vina_affinity=rounded_aff,
+            ligand_efficiency=le_val,
+            insitu_rmsd=rec.insitu_rmsd,
+            artifact_key=artifact_key,
+            force=force,
+        )
+        pose_ids.append(pose_row.id)
 
     if force:
-        stale_rows = list(
-            session.scalars(
-                select(DockingPose).where(
-                    DockingPose.receptor_frame_id == receptor_frame_id,
-                    DockingPose.substance_id == substance_id,
-                    DockingPose.engine == _DOCKING_ENGINE,
-                    DockingPose.param_hash == param_hash,
-                    DockingPose.mode_index > len(pose_set.poses),
-                )
-            ).all()
+        delete_stale_docking_poses(
+            session,
+            receptor_frame_id=receptor_frame_id,
+            substance_id=substance_id,
+            engine=_DOCKING_ENGINE,
+            param_hash=param_hash,
+            max_mode_index=len(pose_set.poses),
         )
-        for stale in stale_rows:
-            session.delete(stale)
-        if stale_rows:
-            session.flush()
 
     _link_run_poses(session, run_id, pose_ids)
 
 
 def _fetch_substance_states_map(
-    session: Session, substance_ids: Sequence[int]
+    session: DbSession, substance_ids: Sequence[int]
 ) -> dict[int, dict[str, int]]:
-    unique_ids = sorted(set(substance_ids))
-    result: dict[int, dict[str, int]] = {}
-    for start in range(0, len(unique_ids), SQLITE_IN_BATCH_SIZE):
-        chunk = unique_ids[start : start + SQLITE_IN_BATCH_SIZE]
-        rows = session.execute(
-            select(
-                SubstanceState.id,
-                SubstanceState.substance_id,
-                SubstanceState.state_hash,
-            ).where(SubstanceState.substance_id.in_(chunk))
-        ).all()
-        for st_id, sub_id, st_hash in rows:
-            result.setdefault(int(sub_id), {})[str(st_hash)] = int(st_id)
-    return result
+    return query_substance_states_map_bulk(session, substance_ids)
 
 
 def _fetch_substance_heavy_atoms(
-    session: Session, substance_ids: Sequence[int]
+    session: DbSession, substance_ids: Sequence[int]
 ) -> dict[int, int]:
-    unique_ids = sorted(set(substance_ids))
-    result: dict[int, int] = {}
-    for start in range(0, len(unique_ids), SQLITE_IN_BATCH_SIZE):
-        chunk = unique_ids[start : start + SQLITE_IN_BATCH_SIZE]
-        for sid, smi in session.execute(
-            select(Substance.id, Substance.smiles).where(Substance.id.in_(chunk))
-        ).all():
-            result[int(sid)] = compute_heavy_atom_count(str(smi))
-    return result
+    smiles_map = query_substance_smiles_bulk(session, substance_ids)
+    return {sid: compute_heavy_atom_count(smi) for sid, smi in smiles_map.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -911,7 +825,7 @@ def _prepare_one_batch_member(
 
 
 def _ingest_batch_docking_task(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     entry: ManifestDockingTask,
     batch_sdf_key: str,
@@ -1001,7 +915,7 @@ def _ingest_batch_docking_task(
 
 
 def _ingest_one_docking_task(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     entry: ManifestDockingTask,
     res_obj: TaskResult,
@@ -1054,134 +968,51 @@ def _ingest_one_docking_task(
 
 
 def query_docking_table_rows(
-    session: Session,
+    session: DbSession,
     *,
     run_name: str | None = None,
     mode: Literal["screening", "redocking"] | None = None,
 ) -> list[DockingTableRow]:
     """Queries top-1 ranked docking results via SQL window functions and scalar joins."""
-    run_stmt = select(DockingRun.id, DockingRun.name, DockingRun.mode)
-    if run_name is not None:
-        run_stmt = run_stmt.where(DockingRun.name == run_name)
-    if mode is not None:
-        run_stmt = run_stmt.where(DockingRun.mode == mode)
-    runs = session.execute(run_stmt.order_by(DockingRun.created_at.desc())).all()
-    if not runs:
+    ranked_rows = query_ranked_docking_top_rows(
+        session,
+        run_name=run_name,
+        mode=mode,
+    )
+    if not ranked_rows:
         return []
-
-    rows: list[DockingTableRow] = []
-    for run_id, r_name, r_mode in runs:
-        partition_cols = (
-            DockingPose.receptor_frame_id,
-            DockingPose.substance_id,
-            DockingPose.engine,
-            DockingPose.param_hash,
+    rows = [
+        DockingTableRow(
+            run_name=r.run_name,
+            mode=r.mode,
+            target_name=r.target_name,
+            frame_name=r.frame_name,
+            substance_name=r.substance_name,
+            inchikey=r.inchikey,
+            engine=r.engine,
+            param_hash=r.param_hash,
+            best_vina_affinity=r.best_vina_affinity,
+            ligand_efficiency=r.ligand_efficiency,
+            insitu_rmsd=r.insitu_rmsd,
+            best_mode_index=r.best_mode_index,
+            n_modes=r.n_modes,
+            artifact_key=r.artifact_key,
         )
-        if r_mode == "redocking":
-            order_cols = (
-                case((DockingPose.insitu_rmsd.is_(None), 1), else_=0),
-                DockingPose.insitu_rmsd.asc(),
-                DockingPose.vina_affinity.asc(),
-                DockingPose.mode_index.asc(),
-            )
-        else:
-            order_cols = (
-                DockingPose.vina_affinity.asc(),
-                DockingPose.mode_index.asc(),
-            )
-
-        ranked_subq = (
-            select(
-                DockingPose.receptor_frame_id.label("receptor_frame_id"),
-                DockingPose.substance_id.label("substance_id"),
-                DockingPose.engine.label("engine"),
-                DockingPose.param_hash.label("param_hash"),
-                DockingPose.vina_affinity.label("vina_affinity"),
-                DockingPose.ligand_efficiency.label("ligand_efficiency"),
-                DockingPose.insitu_rmsd.label("insitu_rmsd"),
-                DockingPose.mode_index.label("mode_index"),
-                DockingPose.artifact_key.label("artifact_key"),
-                func.row_number()
-                .over(partition_by=partition_cols, order_by=order_cols)
-                .label("rn"),
-                func.count(DockingPose.id)
-                .over(partition_by=partition_cols)
-                .label("n_modes"),
-            )
-            .join(DockingRunPose, DockingRunPose.docking_pose_id == DockingPose.id)
-            .where(DockingRunPose.docking_run_id == int(run_id))
-            .subquery()
-        )
-        top_stmt = (
-            select(
-                Target.name,
-                ReceptorFrame.name,
-                Substance.name,
-                Substance.inchikey,
-                ranked_subq.c.engine,
-                ranked_subq.c.param_hash,
-                ranked_subq.c.vina_affinity,
-                ranked_subq.c.ligand_efficiency,
-                ranked_subq.c.insitu_rmsd,
-                ranked_subq.c.mode_index,
-                ranked_subq.c.n_modes,
-                ranked_subq.c.artifact_key,
-            )
-            .join(ReceptorFrame, ReceptorFrame.id == ranked_subq.c.receptor_frame_id)
-            .join(Target, Target.id == ReceptorFrame.target_id)
-            .join(Substance, Substance.id == ranked_subq.c.substance_id)
-            .where(ranked_subq.c.rn == 1)
-        )
-        for (
-            target_name,
-            frame_name,
-            sub_name,
-            ik,
-            eng,
-            p_hash,
-            vina_aff,
-            le_val,
-            rmsd_val,
-            mode_idx,
-            n_modes,
-            art_key,
-        ) in session.execute(top_stmt).all():
-            rows.append(
-                DockingTableRow(
-                    run_name=str(r_name),
-                    mode=str(r_mode),
-                    target_name=str(target_name),
-                    frame_name=str(frame_name),
-                    substance_name=str(sub_name),
-                    inchikey=str(ik),
-                    engine=str(eng),
-                    param_hash=str(p_hash),
-                    best_vina_affinity=float(vina_aff),
-                    ligand_efficiency=float(le_val) if le_val is not None else None,
-                    insitu_rmsd=float(rmsd_val) if rmsd_val is not None else None,
-                    best_mode_index=int(mode_idx),
-                    n_modes=int(n_modes),
-                    artifact_key=str(art_key),
-                )
-            )
+        for r in ranked_rows
+    ]
     rows = _attach_profiles_to_rows(session, rows)
     rows.sort(key=lambda r: (r.best_vina_affinity, r.frame_name, r.substance_name))
     return rows
 
 
 def _attach_profiles_to_rows(
-    session: Session, rows: list[DockingTableRow]
+    session: DbSession, rows: list[DockingTableRow]
 ) -> list[DockingTableRow]:
     if not rows:
         return rows
-    iks = sorted({r.inchikey for r in rows})
-    ik_to_sub_id: dict[str, int] = {}
-    for start in range(0, len(iks), SQLITE_IN_BATCH_SIZE):
-        chunk = iks[start : start + SQLITE_IN_BATCH_SIZE]
-        for sid, ik in session.execute(
-            select(Substance.id, Substance.inchikey).where(Substance.inchikey.in_(chunk))
-        ).all():
-            ik_to_sub_id[str(ik)] = int(sid)
+    ik_to_sub_id = query_substance_ids_by_inchikeys(
+        session, [r.inchikey for r in rows]
+    )
     sub_ids = list(ik_to_sub_id.values())
     physchem_map = bulk_fetch_latest_physchem(session, sub_ids)
     admet_map = bulk_fetch_latest_admet(session, sub_ids)
@@ -1353,15 +1184,12 @@ def reconcile_docking_manifest(
             config_snapshot_id=manifest.config_snapshot_id,
         )
         for cp in manifest.cached_pairs:
-            cached_ids = list(
-                session.scalars(
-                    select(DockingPose.id).where(
-                        DockingPose.receptor_frame_id == cp.receptor_frame_id,
-                        DockingPose.substance_id == cp.substance_id,
-                        DockingPose.engine == _DOCKING_ENGINE,
-                        DockingPose.param_hash == cp.param_hash,
-                    )
-                ).all()
+            cached_ids = query_docking_pose_ids_for_pair(
+                session,
+                receptor_frame_id=cp.receptor_frame_id,
+                substance_id=cp.substance_id,
+                engine=_DOCKING_ENGINE,
+                param_hash=cp.param_hash,
             )
             _link_run_poses(session, run.id, cached_ids)
 
@@ -1402,7 +1230,7 @@ def reconcile_docking_manifest(
 
 
 def _resolve_frame_docking_config(
-    session: Session,
+    session: DbSession,
     project_cfg: ProjectConfig,
     *,
     frame_name: str,
@@ -1422,7 +1250,7 @@ def _resolve_frame_docking_config(
 
 
 def _plan_screening_pairs(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     project_cfg: ProjectConfig,
     *,
@@ -1485,7 +1313,7 @@ def _plan_screening_pairs(
 
 
 def _plan_redock_pairs(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     project_cfg: ProjectConfig,
     *,

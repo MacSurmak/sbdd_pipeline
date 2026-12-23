@@ -9,22 +9,24 @@ import tempfile
 from typing import Final
 
 from rdkit import Chem
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
 
 from sbdd.db import (
-    Artifact,
+    DbSession,
     DockingPose,
-    DockingRun,
-    DockingRunPose,
-    MdSystem,
     ReceptorFrame,
-    StructuralPose,
     Substance,
     SubstanceState,
+    create_promoted_md_system,
+    create_substance_state_row,
+    find_substance_by_name_or_inchikey,
+    find_substance_state_by_hash,
+    get_receptor_frame_by_name,
     init_project_db,
-    replace_md_system_cofactors,
+    list_frame_cofactor_poses,
+    query_matching_docking_poses,
     session_scope,
+    upsert_artifact_record,
+    upsert_promoted_structural_pose,
 )
 from sbdd.domain.chem.identity import get_microstate_identity
 from sbdd.domain.chem.sdf import write_v2000_sdf
@@ -48,7 +50,7 @@ class PromoteSpec:
 
 @dataclass(frozen=True, slots=True)
 class PromotedSystemRecord:
-    """Summary of one promoted MdSystem committed to 3NF SQLite."""
+    """Summary of one promoted MdSystem committed to 3NF database."""
 
     system_name: str
     frame_name: str
@@ -118,7 +120,7 @@ def parse_promote_csv(csv_path: Path) -> list[PromoteSpec]:
 
 
 def _resolve_docking_pose(
-    session: Session,
+    session: DbSession,
     *,
     frame: ReceptorFrame,
     sub: Substance,
@@ -126,21 +128,14 @@ def _resolve_docking_pose(
     run_name: str | None,
 ) -> DockingPose:
     """Resolves a unique cached `DockingPose` for `(frame, substance, mode_index)` fail-fast."""
-    stmt = select(DockingPose).where(
-        DockingPose.receptor_frame_id == frame.id,
-        DockingPose.substance_id == sub.id,
-        DockingPose.engine == _DOCKING_ENGINE,
-        DockingPose.mode_index == mode_index,
+    matches = query_matching_docking_poses(
+        session,
+        receptor_frame_id=frame.id,
+        substance_id=sub.id,
+        engine=_DOCKING_ENGINE,
+        mode_index=mode_index,
+        run_name=run_name,
     )
-    if run_name is not None:
-        run_obj = session.scalar(select(DockingRun).where(DockingRun.name == run_name))
-        if run_obj is None:
-            raise OrchestrationError(f"DockingRun '{run_name}' not found in project database.")
-        stmt = stmt.join(
-            DockingRunPose, DockingRunPose.docking_pose_id == DockingPose.id
-        ).where(DockingRunPose.docking_run_id == run_obj.id)
-
-    matches = list(session.scalars(stmt.order_by(DockingPose.created_at.desc())).all())
     if not matches:
         scope = f" in run '{run_name}'" if run_name is not None else ""
         raise OrchestrationError(
@@ -190,7 +185,7 @@ def _extract_mode_mol(
 
 
 def _store_mol_sdf(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     mol: Chem.Mol,
@@ -202,26 +197,18 @@ def _store_mol_sdf(
         write_v2000_sdf(out_sdf, [mol])
         ref = store.put_file(artifact_key, out_sdf)
 
-    existing = session.scalar(select(Artifact).where(Artifact.key == ref.key))
-    if existing is None:
-        session.add(
-            Artifact(
-                key=ref.key,
-                sha256=ref.sha256,
-                size_bytes=ref.size_bytes,
-                kind=kind,
-            )
-        )
-    else:
-        existing.sha256 = ref.sha256
-        existing.size_bytes = ref.size_bytes
-        existing.kind = kind
-    session.flush()
+    upsert_artifact_record(
+        session,
+        key=ref.key,
+        sha256=ref.sha256,
+        size_bytes=ref.size_bytes,
+        kind=kind,
+    )
     return ref.key
 
 
 def _upsert_substance_state(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     sub: Substance,
@@ -233,17 +220,17 @@ def _upsert_substance_state(
     state_key = (
         f"substances/{sub.inchikey[:2]}/{sub.inchikey}/states/{state_hash}/{sub.res_name}_state.sdf"
     )
-    st_obj = session.scalar(
-        select(SubstanceState).where(
-            SubstanceState.substance_id == sub.id,
-            SubstanceState.state_hash == state_hash,
-        )
+    st_obj = find_substance_state_by_hash(
+        session,
+        substance_id=sub.id,
+        state_hash=state_hash,
     )
     if st_obj is None:
         stored_key = _store_mol_sdf(
             session, store, mol=mol, artifact_key=state_key, kind="state_sdf"
         )
-        st_obj = SubstanceState(
+        st_obj = create_substance_state_row(
+            session,
             substance_id=sub.id,
             state_hash=state_hash,
             isomeric_smiles=iso_smiles,
@@ -251,18 +238,15 @@ def _upsert_substance_state(
             state="raw",
             sdf_artifact_key=stored_key,
         )
-        session.add(st_obj)
-        session.flush()
     elif not st_obj.sdf_artifact_key or not store.exists(st_obj.sdf_artifact_key):
         st_obj.sdf_artifact_key = _store_mol_sdf(
             session, store, mol=mol, artifact_key=state_key, kind="state_sdf"
         )
-        session.flush()
     return st_obj
 
 
 def _promote_single_spec(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     spec: PromoteSpec,
     *,
@@ -270,15 +254,11 @@ def _promote_single_spec(
     force: bool,
 ) -> PromotedSystemRecord:
     """Promotes one `PromoteSpec` into `SubstanceState`, `StructuralPose`, and `MdSystem`."""
-    sub = session.scalar(
-        select(Substance).where(
-            or_(Substance.name == spec.substance, Substance.inchikey == spec.substance)
-        )
-    )
+    sub = find_substance_by_name_or_inchikey(session, spec.substance)
     if sub is None:
         raise OrchestrationError(f"Substance '{spec.substance}' not found in project database.")
 
-    frame = session.scalar(select(ReceptorFrame).where(ReceptorFrame.name == spec.frame))
+    frame = get_receptor_frame_by_name(session, spec.frame)
     if frame is None:
         raise OrchestrationError(f"ReceptorFrame '{spec.frame}' not found in project database.")
     if frame.state != "ready":
@@ -311,65 +291,32 @@ def _promote_single_spec(
         session, store, mol=mol, artifact_key=pose_key, kind="pose_sdf"
     )
 
-    pose_obj = session.scalar(select(StructuralPose).where(StructuralPose.name == pose_name))
-    if pose_obj is None:
-        pose_obj = StructuralPose(
-            substance_state_id=st_obj.id,
-            receptor_frame_id=frame.id,
-            name=pose_name,
-            role="ligand",
-            res_name=sub.res_name,
-            origin="docked",
-            state="ready",
-            artifact_key=stored_pose_key,
-        )
-        session.add(pose_obj)
-        session.flush()
-    else:
-        pose_obj.substance_state_id = st_obj.id
-        pose_obj.receptor_frame_id = frame.id
-        pose_obj.role = "ligand"
-        pose_obj.origin = "docked"
-        pose_obj.state = "ready"
-        pose_obj.artifact_key = stored_pose_key
-        session.flush()
+    pose_obj = upsert_promoted_structural_pose(
+        session,
+        substance_state_id=st_obj.id,
+        receptor_frame_id=frame.id,
+        name=pose_name,
+        res_name=sub.res_name,
+        artifact_key=stored_pose_key,
+    )
 
     sys_name = spec.system_name if spec.system_name is not None else f"{frame.name}_{sub.name}"
-    existing_sys = session.scalar(select(MdSystem).where(MdSystem.name == sys_name))
-    if existing_sys is not None:
-        if not force:
-            raise OrchestrationError(
-                f"MdSystem '{sys_name}' already exists in project database; pass --force to replace it."
-            )
-        session.delete(existing_sys)
-        session.flush()
-
-    cof_poses = list(
-        session.scalars(
-            select(StructuralPose)
-            .where(
-                StructuralPose.receptor_frame_id == frame.id,
-                StructuralPose.role.in_(_COFACTOR_ROLES),
-            )
-            .order_by(StructuralPose.id)
-        ).all()
+    cof_poses = list_frame_cofactor_poses(
+        session,
+        receptor_frame_id=frame.id,
+        roles=_COFACTOR_ROLES,
     )
     is_membrane = bool(frame.membrane_preset)
-    new_sys = MdSystem(
+    create_promoted_md_system(
+        session,
         target_id=frame.target_id,
         receptor_frame_id=frame.id,
         ligand_state_id=st_obj.id,
         ligand_pose_id=pose_obj.id,
         name=sys_name,
-        state="raw",
         membrane=is_membrane,
-    )
-    session.add(new_sys)
-    session.flush()
-    replace_md_system_cofactors(
-        session,
-        md_system_id=new_sys.id,
         cofactor_pose_ids=[c.id for c in cof_poses],
+        force=force,
     )
 
     return PromotedSystemRecord(
