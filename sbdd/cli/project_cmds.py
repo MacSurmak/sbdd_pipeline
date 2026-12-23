@@ -13,6 +13,14 @@ from typing import Final
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.markup import escape
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 from rich.table import Table
 from rich.text import Text
 
@@ -59,6 +67,7 @@ from sbdd.orchestration import (
 )
 from sbdd.orchestration.docking_service import (
     DOCKING_MANIFEST_FILENAME,
+    DockingReconcileResult,
     export_docking_tables,
     reconcile_docking_manifest,
     run_dock,
@@ -835,6 +844,42 @@ def _wait_for_slurm_jobs_live(
         )
 
 
+def _reconcile_docking_with_progress(
+    proj_dir: Path,
+    store: ArtifactStore,
+    *,
+    manifest_path: Path | None,
+    console: Console,
+) -> DockingReconcileResult:
+    """Runs docking manifest reconciliation with a live Rich progress bar and ETA."""
+    with Progress(
+        TextColumn("[cyan]Reconciling docking[/cyan]"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        TextColumn("{task.fields[current]}"),
+        console=console,
+        transient=True,
+    ) as progress:
+        bar_id = progress.add_task("reconcile", total=None, current="starting")
+
+        def _on_progress(done: int, total: int, task_id: str) -> None:
+            progress.update(
+                bar_id,
+                total=total,
+                completed=done,
+                current=escape(task_id),
+            )
+
+        return reconcile_docking_manifest(
+            proj_dir,
+            store,
+            manifest_path=manifest_path,
+            progress_callback=_on_progress,
+        )
+
+
 def _handle_dock_or_redock(
     args: argparse.Namespace, *, is_redock: bool, console: Console
 ) -> int:
@@ -900,7 +945,9 @@ def _handle_dock_or_redock(
             label=f"dock:{res.run_name}",
             console=console,
         )
-        d_rec = reconcile_docking_manifest(proj_dir, store, manifest_path=res.manifest_path)
+        d_rec = _reconcile_docking_with_progress(
+            proj_dir, store, manifest_path=res.manifest_path, console=console
+        )
         console.print(
             f"[green]Reconciled docking run '{d_rec.run_name}'[/green]: "
             f"new={d_rec.reconciled_pairs}, cached={d_rec.cached_pairs}, "
@@ -1009,7 +1056,9 @@ def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> 
         return 1 if p_rec.failed_tasks else 0
 
     if stage == "docking":
-        d_rec = reconcile_docking_manifest(proj_dir, store, manifest_path=args.manifest)
+        d_rec = _reconcile_docking_with_progress(
+            proj_dir, store, manifest_path=args.manifest, console=console
+        )
         console.print(
             f"[green]Reconciled docking run '{d_rec.run_name}'[/green]: "
             f"new={d_rec.reconciled_pairs}, cached={d_rec.cached_pairs}, "

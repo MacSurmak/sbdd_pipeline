@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from pathlib import Path
+from rdkit import Chem
 import sys
 from typing import Final, Literal
 from pydantic import BaseModel, ConfigDict, Field
@@ -74,6 +76,62 @@ def _extract_pose_vina_affinity(mol_props: dict[str, str], pose_idx: int) -> flo
     return val
 
 
+def build_docking_pose_set_with_order(
+    docked_sdf: Path,
+    *,
+    receptor_frame_name: str,
+    substance_inchikey: str,
+    param_hash: str,
+    artifact_key: str,
+    reference_ligand_sdf: Path | None = None,
+    pose_mols: Sequence[Chem.Mol] | None = None,
+) -> tuple[DockingPoseSet, tuple[int, ...]]:
+    """
+    Constructs a canonical `DockingPoseSet` sorted by ascending physical energy and returns
+    the matching tuple of 0-based original SDF indices so callers can map per-pose metadata
+    (such as microstate hashes) without re-parsing the SDF.
+    """
+    loaded_mols = (
+        list(pose_mols)
+        if pose_mols is not None
+        else read_all_sdf_mols(docked_sdf, sanitize=False)
+    )
+    ref_mol = (
+        read_first_sdf_mol(reference_ligand_sdf, sanitize=False)
+        if reference_ligand_sdf is not None
+        else None
+    )
+
+    scored_rows: list[tuple[float, float | None, int]] = []
+    for orig_idx, mol in enumerate(loaded_mols):
+        props = {name: mol.GetProp(name) for name in mol.GetPropNames()}
+        affinity = _extract_pose_vina_affinity(props, orig_idx + 1)
+        insitu_rmsd: float | None = None
+        if ref_mol is not None:
+            insitu_rmsd = round(compute_symmetry_rmsd(ref_mol, mol), 3)
+        scored_rows.append((affinity, insitu_rmsd, orig_idx))
+
+    scored_rows.sort(key=lambda item: (item[0], item[2]))
+    records = tuple(
+        DockingPoseRecord(
+            mode_index=rank_idx,
+            vina_affinity=affinity,
+            insitu_rmsd=rmsd_val,
+            artifact_key=artifact_key,
+        )
+        for rank_idx, (affinity, rmsd_val, _) in enumerate(scored_rows, start=1)
+    )
+    sorted_indices = tuple(orig_idx for _, _, orig_idx in scored_rows)
+    pose_set = DockingPoseSet(
+        receptor_frame_name=receptor_frame_name,
+        substance_inchikey=substance_inchikey,
+        engine="unidock",
+        param_hash=param_hash,
+        poses=records,
+    )
+    return pose_set, sorted_indices
+
+
 def build_docking_pose_set(
     docked_sdf: Path,
     *,
@@ -88,39 +146,15 @@ def build_docking_pose_set(
     strictly sorted by ascending physical energy (`vina_affinity`) and optionally annotated
     with exact automorphism-aware in-situ heavy-atom RMSD against a reference pose.
     """
-    pose_mols = read_all_sdf_mols(docked_sdf, sanitize=False)
-    ref_mol = (
-        read_first_sdf_mol(reference_ligand_sdf, sanitize=False)
-        if reference_ligand_sdf is not None
-        else None
-    )
-
-    scored_rows: list[tuple[float, float | None]] = []
-    for idx, mol in enumerate(pose_mols, start=1):
-        props = {name: mol.GetProp(name) for name in mol.GetPropNames()}
-        affinity = _extract_pose_vina_affinity(props, idx)
-        insitu_rmsd: float | None = None
-        if ref_mol is not None:
-            insitu_rmsd = round(compute_symmetry_rmsd(ref_mol, mol), 3)
-        scored_rows.append((affinity, insitu_rmsd))
-
-    scored_rows.sort(key=lambda item: item[0])
-    records = tuple(
-        DockingPoseRecord(
-            mode_index=rank_idx,
-            vina_affinity=affinity,
-            insitu_rmsd=rmsd_val,
-            artifact_key=artifact_key,
-        )
-        for rank_idx, (affinity, rmsd_val) in enumerate(scored_rows, start=1)
-    )
-    return DockingPoseSet(
+    pose_set, _ = build_docking_pose_set_with_order(
+        docked_sdf,
         receptor_frame_name=receptor_frame_name,
         substance_inchikey=substance_inchikey,
-        engine="unidock",
         param_hash=param_hash,
-        poses=records,
+        artifact_key=artifact_key,
+        reference_ligand_sdf=reference_ligand_sdf,
     )
+    return pose_set
 
 
 class UniDockAdapter(EngineAdapter):

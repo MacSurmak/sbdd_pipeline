@@ -21,6 +21,11 @@ from sbdd.config import (
     ToolRuntimeConfig,
     set_config_override,
 )
+from rdkit.Chem import AllChem
+from sqlalchemy import text
+from sbdd.db.session import SQLITE_CACHE_SIZE_KIB, SQLITE_MMAP_SIZE_BYTES
+from sbdd.engines.docking import build_docking_pose_set_with_order
+from sbdd.orchestration.docking_service import _resolve_pose_state_ids_from_mols
 from sbdd.db import (
     DockingRunPose,
     Substance,
@@ -908,3 +913,110 @@ def test_stream_split_batch_sdf_splits_and_restamps_titles(tmp_path: Path) -> No
     assert split_txt.startswith("lig_alpha\n")
     assert "IK_ALPHA" not in split_txt
     assert "-8.5000" in split_txt and "-7.9000" in split_txt
+
+
+def test_sqlite_session_applies_large_cache_and_mmap_pragmas(tmp_path: Path) -> None:
+    """Verifies SQLite WAL sessions enable 256 MiB page cache and 2 GiB mmap window."""
+    engine, _ = init_project_db(tmp_path / "sbdd_state.db", create_if_missing=True)
+    try:
+        with engine.connect() as conn:
+            cache_size = int(conn.execute(text("PRAGMA cache_size")).scalar_one())
+            mmap_size = int(conn.execute(text("PRAGMA mmap_size")).scalar_one())
+            journal_mode = str(conn.execute(text("PRAGMA journal_mode")).scalar_one()).lower()
+        assert cache_size == SQLITE_CACHE_SIZE_KIB
+        assert mmap_size == SQLITE_MMAP_SIZE_BYTES
+        assert journal_mode == "wal"
+    finally:
+        engine.dispose()
+
+
+def test_build_pose_set_with_order_aligns_state_ids_after_energy_sort(tmp_path: Path) -> None:
+    """Ensures microstate IDs align with energy-sorted mode_index even on unsorted SDF input."""
+    unsorted_sdf = tmp_path / "unsorted.sdf"
+    mol_weak = Chem.AddHs(Chem.MolFromSmiles("CC(=O)O"))
+    embed_fn = getattr(AllChem, "EmbedMolecule")
+    embed_fn(mol_weak, randomSeed=1)
+    mol_weak.SetProp("unidock_vina_score", "-5.2")
+    mol_strong = Chem.AddHs(Chem.MolFromSmiles("CC(=O)[O-]"))
+    embed_fn(mol_strong, randomSeed=2)
+    mol_strong.SetProp("unidock_vina_score", "-9.8")
+
+    writer = Chem.SDWriter(str(unsorted_sdf))
+    writer.SetForceV3000(False)
+    writer.write(mol_weak)
+    writer.write(mol_strong)
+    writer.close()
+
+    pose_mols = read_all_sdf_mols(unsorted_sdf, sanitize=False)
+    pose_set, sorted_indices = build_docking_pose_set_with_order(
+        unsorted_sdf,
+        receptor_frame_name="frame_a",
+        substance_inchikey="QTBSBXVTEAMEQO-UHFFFAOYSA-N",
+        param_hash="a" * 64,
+        artifact_key="docking/cache/frame_a/unidock_aaaaaaaaaaaa/QT/docked_poses.sdf",
+        pose_mols=pose_mols,
+    )
+    assert sorted_indices == (1, 0)
+    assert [p.vina_affinity for p in pose_set.poses] == [-9.8, -5.2]
+
+    _, _, _, hash_weak, _, _ = get_microstate_identity(pose_mols[0])
+    _, _, _, hash_strong, _, _ = get_microstate_identity(pose_mols[1])
+    states_map = {hash_weak: 101, hash_strong: 202}
+    resolved = _resolve_pose_state_ids_from_mols(states_map, pose_mols, sorted_indices)
+    assert resolved == {1: 202, 2: 101}
+
+
+def test_reconcile_docking_manifest_reports_progress_and_supports_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies progress_callback ticks and parallel worker ingestion yield exact results."""
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    proj_dir, store = _prepare_ready_holo_project(tmp_path)
+    _seed_multi_library_ligands(proj_dir, store, tmp_path)
+    mock_ud = _write_mock_unidock_binary(tmp_path / "mock_ud_prog.py", raw_vina_1=_MOCK_RAW_VINA_1)
+    pipeline_cfg = PipelineConfig(
+        cluster_name="test",
+        storage=StorageConfig(backend="nfs", nfs_root=tmp_path / "store"),
+        slurm=SlurmClusterConfig(partition="main"),
+        tools=ToolRuntimeConfig(unidock_bin=str(mock_ud)),
+    )
+    registry = EngineRegistry()
+    register_docking_adapters(registry, python_bin=sys.executable, unidock_bin=str(mock_ud))
+
+    fake_sbatch = tmp_path / "fake_sbatch_prog.py"
+    fake_sbatch.write_text(f"#!{sys.executable}\nprint('9002')\n", encoding="utf-8")
+    fake_sbatch.chmod(fake_sbatch.stat().st_mode | stat.S_IEXEC)
+    slurm_eng = SlurmEngine(cluster_config=pipeline_cfg.slurm, sbatch_bin=str(fake_sbatch))
+
+    res = run_dock(
+        proj_dir,
+        pipeline_cfg,
+        store,
+        run_name="progress_check",
+        library="lib_alpha,lib_beta",
+        local=False,
+        registry=registry,
+        slurm_engine=slurm_eng,
+    )
+    for sub_job in res.submitted_jobs:
+        spec_key = f"_runs/dock_e2e/docking/{sub_job.task_id}_spec.json"
+        run_worker_spec_key(
+            spec_key,
+            store=store,
+            registry=registry,
+            scratch_root=tmp_path / "scratch_w",
+        )
+
+    ticks: list[tuple[int, int, str]] = []
+    rec = reconcile_docking_manifest(
+        proj_dir,
+        store,
+        manifest_path=res.manifest_path,
+        reconcile_workers=2,
+        progress_callback=lambda done, total, tid: ticks.append((done, total, tid)),
+    )
+    assert len(ticks) == len(res.submitted_jobs)
+    assert ticks[-1][0] == len(res.submitted_jobs)
+    assert ticks[-1][1] == len(res.submitted_jobs)
+    assert rec.reconciled_pairs == _EXPECTED_BATCH_PAIRS
+    assert len(rec.rows) == _EXPECTED_BATCH_PAIRS

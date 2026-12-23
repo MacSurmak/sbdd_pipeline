@@ -7,14 +7,16 @@ import hashlib
 import logging
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from rdkit import Chem
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from sbdd.config import (
@@ -60,7 +62,7 @@ from sbdd.domain.chem.sdf import read_all_sdf_mols, write_v2000_sdf
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.docking import (
     UniDockTaskConfig,
-    build_docking_pose_set,
+    build_docking_pose_set_with_order,
     register_docking_adapters,
 )
 from sbdd.orchestration.contracts import (
@@ -81,6 +83,7 @@ from sbdd.storage import ArtifactRef, ArtifactStore
 DOCKING_MANIFEST_FILENAME: Final[str] = "docking_manifest.json"
 _DOCKING_ENGINE: Final[str] = "unidock"
 _FLOAT_ROUND_DIGITS: Final[int] = 4
+DEFAULT_RECONCILE_WORKERS: Final[int] = 8
 _LOGGER: Final[logging.Logger] = logging.getLogger(__name__)
 
 
@@ -642,16 +645,16 @@ def _build_unidock_batch_task_spec(
     return spec, entry
 
 
-def _resolve_pose_state_ids(
-    mol_states_by_hash: dict[str, int],
-    docked_sdf: Path,
+def _resolve_pose_state_ids_from_mols(
+    mol_states_by_hash: Mapping[str, int],
+    pose_mols: Sequence[Chem.Mol],
+    sorted_indices: Sequence[int],
 ) -> dict[int, int | None]:
-    """Maps 1-based SDF mode index to `SubstanceState.id` in a single read pass."""
-    mols = read_all_sdf_mols(docked_sdf, sanitize=False)
+    """Maps energy-sorted 1-based `mode_index` to `SubstanceState.id` without re-reading SDF."""
     resolved: dict[int, int | None] = {}
-    for idx, mol in enumerate(mols, start=1):
-        _, _, _, st_hash, _, _ = get_microstate_identity(mol)
-        resolved[idx] = mol_states_by_hash.get(st_hash)
+    for rank_idx, orig_idx in enumerate(sorted_indices, start=1):
+        _, _, _, st_hash, _, _ = get_microstate_identity(pose_mols[orig_idx])
+        resolved[rank_idx] = mol_states_by_hash.get(st_hash)
     return resolved
 
 
@@ -727,18 +730,22 @@ def _upsert_pose_set_for_substance(
             select(SubstanceState).where(SubstanceState.substance_id == substance_id)
         ).all()
     }
-    pose_set = build_docking_pose_set(
+    pose_mols = read_all_sdf_mols(local_sdf, sanitize=False)
+    pose_set, sorted_indices = build_docking_pose_set_with_order(
         local_sdf,
         receptor_frame_name=receptor_frame_name,
         substance_inchikey=substance_inchikey,
         param_hash=param_hash,
         artifact_key=artifact_key,
         reference_ligand_sdf=ref_local,
+        pose_mols=pose_mols,
     )
 
     sub_obj = session.get(Substance, substance_id)
     heavy_atoms = compute_heavy_atom_count(sub_obj.smiles) if sub_obj is not None else 0
-    state_ids_by_mode = _resolve_pose_state_ids(states_by_hash, local_sdf)
+    state_ids_by_mode = _resolve_pose_state_ids_from_mols(
+        states_by_hash, pose_mols, sorted_indices
+    )
     pose_ids: list[int] = []
     for rec in pose_set.poses:
         st_id = state_ids_by_mode.get(rec.mode_index)
@@ -832,6 +839,67 @@ def _fetch_substance_heavy_atoms(
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedBatchMember:
+    """Thread-safe parsed output and uploaded artifact ref for one batched ligand."""
+
+    artifact_ref: ArtifactRef
+    pose_rows: tuple[DockedPoseBulkRow, ...]
+
+
+def _prepare_one_batch_member(
+    store: ArtifactStore,
+    receptor_frame_name: str,
+    member: ManifestBatchMember,
+    sub_local: Path,
+    ref_local: Path | None,
+    sub_states: Mapping[str, int],
+    member_heavy: int,
+) -> _PreparedBatchMember:
+    short_h = member.param_hash[:12]
+    ik = member.substance_inchikey
+    cache_key = (
+        f"docking/cache/{receptor_frame_name}/"
+        f"{_DOCKING_ENGINE}_{short_h}/{ik[:2]}/{ik}/docked_poses.sdf"
+    )
+    sub_ref = store.put_file(cache_key, sub_local, overwrite=True)
+    pose_mols = read_all_sdf_mols(sub_local, sanitize=False)
+    pose_set, sorted_indices = build_docking_pose_set_with_order(
+        sub_local,
+        receptor_frame_name=receptor_frame_name,
+        substance_inchikey=ik,
+        param_hash=member.param_hash,
+        artifact_key=sub_ref.key,
+        reference_ligand_sdf=ref_local if member.compute_insitu_rmsd else None,
+        pose_mols=pose_mols,
+    )
+    state_ids_by_mode = _resolve_pose_state_ids_from_mols(
+        sub_states, pose_mols, sorted_indices
+    )
+    member_rows: list[DockedPoseBulkRow] = []
+    for rec in pose_set.poses:
+        st_id = state_ids_by_mode.get(rec.mode_index)
+        rounded_aff = round(rec.vina_affinity, _FLOAT_ROUND_DIGITS)
+        le_val = (
+            compute_ligand_efficiency(rounded_aff, member_heavy)
+            if member_heavy > 0
+            else None
+        )
+        member_rows.append(
+            DockedPoseBulkRow(
+                substance_id=member.substance_id,
+                substance_state_id=st_id,
+                param_hash=member.param_hash,
+                mode_index=rec.mode_index,
+                vina_affinity=rounded_aff,
+                ligand_efficiency=le_val,
+                insitu_rmsd=rec.insitu_rmsd,
+                artifact_key=sub_ref.key,
+            )
+        )
+    return _PreparedBatchMember(artifact_ref=sub_ref, pose_rows=tuple(member_rows))
+
+
 def _ingest_batch_docking_task(
     session: Session,
     store: ArtifactStore,
@@ -840,6 +908,7 @@ def _ingest_batch_docking_task(
     run_id: int,
     *,
     force: bool,
+    reconcile_workers: int,
 ) -> int:
     with tempfile.TemporaryDirectory(prefix="sbdd_dock_batch_rec_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -853,13 +922,7 @@ def _ingest_batch_docking_task(
             ref_local = tmp_root / "ref_ligand.sdf"
             store.get_file(entry.ref_ligand_key, ref_local)
 
-        member_sub_ids = [m.substance_id for m in entry.batch_members]
-        states_by_sub = _fetch_substance_states_map(session, member_sub_ids)
-        heavy_by_sub = _fetch_substance_heavy_atoms(session, member_sub_ids)
-        sub_refs: list[ArtifactRef] = []
-        pose_rows: list[DockedPoseBulkRow] = []
-        ingested = 0
-
+        present_items: list[tuple[ManifestBatchMember, Path]] = []
         for member in entry.batch_members:
             sub_local = sdfs_by_ik.get(member.substance_inchikey)
             if sub_local is None:
@@ -870,54 +933,51 @@ def _ingest_batch_docking_task(
                     member.substance_inchikey,
                 )
                 continue
-            short_h = member.param_hash[:12]
-            ik = member.substance_inchikey
-            cache_key = (
-                f"docking/cache/{entry.receptor_frame_name}/"
-                f"{_DOCKING_ENGINE}_{short_h}/{ik[:2]}/{ik}/docked_poses.sdf"
-            )
-            sub_ref = store.put_file(cache_key, sub_local, overwrite=True)
-            sub_refs.append(sub_ref)
+            present_items.append((member, sub_local))
 
-            pose_set = build_docking_pose_set(
-                sub_local,
-                receptor_frame_name=entry.receptor_frame_name,
-                substance_inchikey=ik,
-                param_hash=member.param_hash,
-                artifact_key=sub_ref.key,
-                reference_ligand_sdf=ref_local if member.compute_insitu_rmsd else None,
-            )
-            sub_states = states_by_sub.get(member.substance_id, {})
-            state_ids_by_mode = _resolve_pose_state_ids(sub_states, sub_local)
-            member_heavy = heavy_by_sub.get(member.substance_id, 0)
-            for rec in pose_set.poses:
-                st_id = state_ids_by_mode.get(rec.mode_index)
-                rounded_aff = round(rec.vina_affinity, _FLOAT_ROUND_DIGITS)
-                le_val = (
-                    compute_ligand_efficiency(rounded_aff, member_heavy)
-                    if member_heavy > 0
-                    else None
-                )
-                pose_rows.append(
-                    DockedPoseBulkRow(
-                        substance_id=member.substance_id,
-                        substance_state_id=st_id,
-                        param_hash=member.param_hash,
-                        mode_index=rec.mode_index,
-                        vina_affinity=rounded_aff,
-                        ligand_efficiency=le_val,
-                        insitu_rmsd=rec.insitu_rmsd,
-                        artifact_key=sub_ref.key,
-                    )
-                )
-            ingested += 1
-
-        if ingested == 0:
+        if not present_items:
             raise OrchestrationError(
                 f"Batched docking task {entry.task_id!r} produced zero valid poses for all "
                 f"{len(entry.batch_members)} substance(s)."
             )
 
+        member_sub_ids = [m.substance_id for m, _ in present_items]
+        states_by_sub = _fetch_substance_states_map(session, member_sub_ids)
+        heavy_by_sub = _fetch_substance_heavy_atoms(session, member_sub_ids)
+
+        worker_count = max(1, min(reconcile_workers, len(present_items)))
+        if worker_count == 1:
+            prepared_list = [
+                _prepare_one_batch_member(
+                    store,
+                    entry.receptor_frame_name,
+                    member,
+                    sub_local,
+                    ref_local,
+                    states_by_sub.get(member.substance_id, {}),
+                    heavy_by_sub.get(member.substance_id, 0),
+                )
+                for member, sub_local in present_items
+            ]
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futures = [
+                    pool.submit(
+                        _prepare_one_batch_member,
+                        store,
+                        entry.receptor_frame_name,
+                        member,
+                        sub_local,
+                        ref_local,
+                        states_by_sub.get(member.substance_id, {}),
+                        heavy_by_sub.get(member.substance_id, 0),
+                    )
+                    for member, sub_local in present_items
+                ]
+                prepared_list = [fut.result() for fut in futures]
+
+        sub_refs = [item.artifact_ref for item in prepared_list]
+        pose_rows = [row for item in prepared_list for row in item.pose_rows]
         bulk_register_artifacts(session, sub_refs, kind="docked_poses_sdf", overwrite=force)
         bulk_replace_docked_poses(
             session,
@@ -927,7 +987,7 @@ def _ingest_batch_docking_task(
             docking_run_id=run_id,
             force=force,
         )
-        return ingested
+        return len(prepared_list)
 
 
 def _ingest_one_docking_task(
@@ -938,6 +998,7 @@ def _ingest_one_docking_task(
     run_id: int,
     *,
     force: bool,
+    reconcile_workers: int,
 ) -> int:
     out_by_name = {o.logical_name: o for o in res_obj.outputs}
     if "docked_sdf" not in out_by_name:
@@ -952,6 +1013,7 @@ def _ingest_one_docking_task(
             out_by_name["docked_sdf"].artifact_key,
             run_id,
             force=force,
+            reconcile_workers=reconcile_workers,
         )
 
     sdf_ref = store.stat(out_by_name["docked_sdf"].artifact_key)
@@ -987,63 +1049,109 @@ def query_docking_table_rows(
     run_name: str | None = None,
     mode: Literal["screening", "redocking"] | None = None,
 ) -> list[DockingTableRow]:
-    """Queries top-1 ranked docking results from 3NF SQLite sorted by ascending physical energy."""
-    run_stmt = select(DockingRun)
+    """Queries top-1 ranked docking results via SQL window functions and scalar joins."""
+    run_stmt = select(DockingRun.id, DockingRun.name, DockingRun.mode)
     if run_name is not None:
         run_stmt = run_stmt.where(DockingRun.name == run_name)
     if mode is not None:
         run_stmt = run_stmt.where(DockingRun.mode == mode)
-    runs = list(session.scalars(run_stmt.order_by(DockingRun.created_at.desc())).all())
+    runs = session.execute(run_stmt.order_by(DockingRun.created_at.desc())).all()
     if not runs:
         return []
 
     rows: list[DockingTableRow] = []
-    for run in runs:
-        poses = list(
-            session.scalars(
-                select(DockingPose)
-                .join(DockingRunPose, DockingRunPose.docking_pose_id == DockingPose.id)
-                .where(DockingRunPose.docking_run_id == run.id)
-                .order_by(DockingPose.vina_affinity.asc(), DockingPose.mode_index.asc())
-            ).all()
+    for run_id, r_name, r_mode in runs:
+        partition_cols = (
+            DockingPose.receptor_frame_id,
+            DockingPose.substance_id,
+            DockingPose.engine,
+            DockingPose.param_hash,
         )
-        grouped: dict[tuple[int, int, str, str], list[DockingPose]] = {}
-        for pose in poses:
-            key = (pose.receptor_frame_id, pose.substance_id, pose.engine, pose.param_hash)
-            grouped.setdefault(key, []).append(pose)
+        if r_mode == "redocking":
+            order_cols = (
+                case((DockingPose.insitu_rmsd.is_(None), 1), else_=0),
+                DockingPose.insitu_rmsd.asc(),
+                DockingPose.vina_affinity.asc(),
+                DockingPose.mode_index.asc(),
+            )
+        else:
+            order_cols = (
+                DockingPose.vina_affinity.asc(),
+                DockingPose.mode_index.asc(),
+            )
 
-        for (fid, sid, eng, p_hash), grp in grouped.items():
-            if run.mode == "redocking":
-                best = min(
-                    grp,
-                    key=lambda p: (
-                        p.insitu_rmsd if p.insitu_rmsd is not None else float("inf"),
-                        p.vina_affinity,
-                        p.mode_index,
-                    ),
-                )
-            else:
-                best = grp[0]
-            frame = session.get(ReceptorFrame, fid)
-            sub = session.get(Substance, sid)
-            if frame is None or sub is None:
-                continue
+        ranked_subq = (
+            select(
+                DockingPose.receptor_frame_id.label("receptor_frame_id"),
+                DockingPose.substance_id.label("substance_id"),
+                DockingPose.engine.label("engine"),
+                DockingPose.param_hash.label("param_hash"),
+                DockingPose.vina_affinity.label("vina_affinity"),
+                DockingPose.ligand_efficiency.label("ligand_efficiency"),
+                DockingPose.insitu_rmsd.label("insitu_rmsd"),
+                DockingPose.mode_index.label("mode_index"),
+                DockingPose.artifact_key.label("artifact_key"),
+                func.row_number()
+                .over(partition_by=partition_cols, order_by=order_cols)
+                .label("rn"),
+                func.count(DockingPose.id)
+                .over(partition_by=partition_cols)
+                .label("n_modes"),
+            )
+            .join(DockingRunPose, DockingRunPose.docking_pose_id == DockingPose.id)
+            .where(DockingRunPose.docking_run_id == int(run_id))
+            .subquery()
+        )
+        top_stmt = (
+            select(
+                Target.name,
+                ReceptorFrame.name,
+                Substance.name,
+                Substance.inchikey,
+                ranked_subq.c.engine,
+                ranked_subq.c.param_hash,
+                ranked_subq.c.vina_affinity,
+                ranked_subq.c.ligand_efficiency,
+                ranked_subq.c.insitu_rmsd,
+                ranked_subq.c.mode_index,
+                ranked_subq.c.n_modes,
+                ranked_subq.c.artifact_key,
+            )
+            .join(ReceptorFrame, ReceptorFrame.id == ranked_subq.c.receptor_frame_id)
+            .join(Target, Target.id == ReceptorFrame.target_id)
+            .join(Substance, Substance.id == ranked_subq.c.substance_id)
+            .where(ranked_subq.c.rn == 1)
+        )
+        for (
+            target_name,
+            frame_name,
+            sub_name,
+            ik,
+            eng,
+            p_hash,
+            vina_aff,
+            le_val,
+            rmsd_val,
+            mode_idx,
+            n_modes,
+            art_key,
+        ) in session.execute(top_stmt).all():
             rows.append(
                 DockingTableRow(
-                    run_name=run.name,
-                    mode=run.mode,
-                    target_name=frame.target.name,
-                    frame_name=frame.name,
-                    substance_name=sub.name,
-                    inchikey=sub.inchikey,
-                    engine=eng,
-                    param_hash=p_hash,
-                    best_vina_affinity=best.vina_affinity,
-                    ligand_efficiency=best.ligand_efficiency,
-                    insitu_rmsd=best.insitu_rmsd,
-                    best_mode_index=best.mode_index,
-                    n_modes=len(grp),
-                    artifact_key=best.artifact_key,
+                    run_name=str(r_name),
+                    mode=str(r_mode),
+                    target_name=str(target_name),
+                    frame_name=str(frame_name),
+                    substance_name=str(sub_name),
+                    inchikey=str(ik),
+                    engine=str(eng),
+                    param_hash=str(p_hash),
+                    best_vina_affinity=float(vina_aff),
+                    ligand_efficiency=float(le_val) if le_val is not None else None,
+                    insitu_rmsd=float(rmsd_val) if rmsd_val is not None else None,
+                    best_mode_index=int(mode_idx),
+                    n_modes=int(n_modes),
+                    artifact_key=str(art_key),
                 )
             )
     rows = _attach_profiles_to_rows(session, rows)
@@ -1207,6 +1315,8 @@ def reconcile_docking_manifest(
     store: ArtifactStore,
     *,
     manifest_path: Path | None = None,
+    reconcile_workers: int = DEFAULT_RECONCILE_WORKERS,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> DockingReconcileResult:
     """Single-Writer ACID reconciliation of completed Uni-Dock tasks into 3NF SQLite."""
     resolved_dir = project_dir.expanduser().resolve()
@@ -1245,19 +1355,28 @@ def reconcile_docking_manifest(
             )
             _link_run_poses(session, run.id, cached_ids)
 
-        for entry in manifest.delta_tasks:
+        total_tasks = len(manifest.delta_tasks)
+        for task_idx, entry in enumerate(manifest.delta_tasks, start=1):
             if not store.exists(entry.receipt_key):
                 pending.append(entry.task_id)
-                continue
-            res_obj = TaskResult.model_validate_json(
-                store.read_bytes(entry.receipt_key).decode("utf-8")
-            )
-            if res_obj.status != "succeeded":
-                failed.append(entry.task_id)
-                continue
-            reconciled_pairs += _ingest_one_docking_task(
-                session, store, entry, res_obj, run.id, force=manifest.force
-            )
+            else:
+                res_obj = TaskResult.model_validate_json(
+                    store.read_bytes(entry.receipt_key).decode("utf-8")
+                )
+                if res_obj.status != "succeeded":
+                    failed.append(entry.task_id)
+                else:
+                    reconciled_pairs += _ingest_one_docking_task(
+                        session,
+                        store,
+                        entry,
+                        res_obj,
+                        run.id,
+                        force=manifest.force,
+                        reconcile_workers=reconcile_workers,
+                    )
+            if progress_callback is not None:
+                progress_callback(task_idx, total_tasks, entry.task_id)
 
         rows = query_docking_table_rows(session, run_name=manifest.run_name)
 

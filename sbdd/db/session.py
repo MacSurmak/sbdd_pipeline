@@ -14,6 +14,8 @@ from sbdd.db.migrations import run_migrations
 
 FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 SQLITE_TIMEOUT_SECONDS: Final[float] = 30.0
+SQLITE_CACHE_SIZE_KIB: Final[int] = -262144
+SQLITE_MMAP_SIZE_BYTES: Final[int] = 2_147_418_112
 
 
 def _configure_sqlite_connection(
@@ -27,6 +29,8 @@ def _configure_sqlite_connection(
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.execute("PRAGMA temp_store=MEMORY")
+    cursor.execute(f"PRAGMA cache_size={SQLITE_CACHE_SIZE_KIB}")
+    cursor.execute(f"PRAGMA mmap_size={SQLITE_MMAP_SIZE_BYTES}")
     cursor.close()
 
 
