@@ -1,0 +1,289 @@
+"""Database repository helpers for MD setup, dynamics, restraints, and trajectory chunks."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import joinedload
+
+from sbdd.db.models import (
+    DockingPose,
+    MdSystem,
+    ReceptorFrame,
+    StructuralPose,
+    SubstanceState,
+    SystemRestraint,
+    Target,
+    TrajectoryChunk,
+    md_system_cofactors,
+)
+from sbdd.db.session import DbSession
+from sbdd.domain.errors import OrchestrationError
+
+
+def get_max_done_chunk_end_ns(
+    session: DbSession,
+    *,
+    md_system_id: int,
+    replicate: int,
+) -> float | None:
+    """Returns the maximum `end_ns` among `status == 'done'` trajectory chunks."""
+    done_end_ns = session.scalar(
+        select(func.max(TrajectoryChunk.end_ns)).where(
+            TrajectoryChunk.md_system_id == md_system_id,
+            TrajectoryChunk.replicate == replicate,
+            TrajectoryChunk.status == "done",
+        )
+    )
+    return float(done_end_ns) if done_end_ns is not None else None
+
+
+def query_md_systems(
+    session: DbSession,
+    *,
+    state_filter: str | None = None,
+    systems: Sequence[str] | None = None,
+    target: str | None = None,
+) -> list[MdSystem]:
+    """Queries MdSystems filtered by optional state, system names, or target name."""
+    stmt = select(MdSystem).order_by(MdSystem.id)
+    if state_filter is not None:
+        stmt = stmt.where(MdSystem.state == state_filter)
+    if systems:
+        cleaned = [s.strip() for s in systems if s.strip()]
+        stmt = stmt.where(MdSystem.name.in_(cleaned))
+    elif target:
+        target_obj = session.scalar(select(Target).where(Target.name == target.strip()))
+        if target_obj is None:
+            raise OrchestrationError(
+                f"Target '{target}' not found in project database."
+            )
+        stmt = stmt.where(MdSystem.target_id == target_obj.id)
+
+    rows = list(session.scalars(stmt).all())
+    if systems:
+        requested = [s.strip() for s in systems if s.strip()]
+        existing = set(
+            session.scalars(
+                select(MdSystem.name).where(MdSystem.name.in_(requested))
+            ).all()
+        )
+        missing = [n for n in requested if n not in existing]
+        if missing:
+            raise OrchestrationError(
+                f"MdSystem(s) not found in project database: {', '.join(missing)}"
+            )
+    return rows
+
+
+def list_system_restraints(
+    session: DbSession,
+    md_system_id: int,
+) -> list[SystemRestraint]:
+    """Lists ordered position-restraint ladder rows for an MdSystem."""
+    return list(
+        session.scalars(
+            select(SystemRestraint)
+            .where(SystemRestraint.md_system_id == md_system_id)
+            .order_by(SystemRestraint.step_order)
+        ).all()
+    )
+
+
+def replace_system_restraints(
+    session: DbSession,
+    *,
+    md_system_id: int,
+    force_constants_kj: Sequence[float],
+    selection_group: str,
+    duration_ps: float,
+) -> None:
+    """Replaces all SystemRestraint ladder rows for an MdSystem atomically."""
+    session.execute(
+        delete(SystemRestraint).where(SystemRestraint.md_system_id == md_system_id)
+    )
+    for idx, fc_val in enumerate(force_constants_kj, start=1):
+        session.add(
+            SystemRestraint(
+                md_system_id=md_system_id,
+                step_order=idx,
+                force_constant_kj=float(fc_val),
+                selection_group=selection_group,
+                duration_ps=duration_ps,
+            )
+        )
+
+
+def list_completed_trajectory_chunks(
+    session: DbSession,
+    *,
+    md_system_id: int,
+    replicate: int,
+) -> list[TrajectoryChunk]:
+    """Lists completed TrajectoryChunk rows for `(md_system_id, replicate)` ordered by index."""
+    return list(
+        session.scalars(
+            select(TrajectoryChunk)
+            .where(
+                TrajectoryChunk.md_system_id == md_system_id,
+                TrajectoryChunk.replicate == replicate,
+                TrajectoryChunk.status == "completed",
+            )
+            .order_by(TrajectoryChunk.chunk_index)
+        ).all()
+    )
+
+
+def upsert_trajectory_chunk(
+    session: DbSession,
+    *,
+    md_system_id: int,
+    replicate: int,
+    chunk_index: int,
+    start_ns: float,
+    end_ns: float,
+    status: str,
+    slurm_job_id: str | None = None,
+    tpr_key: str | None = None,
+    xtc_key: str | None = None,
+    cpt_key: str | None = None,
+) -> TrajectoryChunk:
+    """Idempotently inserts or updates a TrajectoryChunk row by `(md_system_id, replicate, chunk_index)`."""
+    existing = session.scalar(
+        select(TrajectoryChunk).where(
+            TrajectoryChunk.md_system_id == md_system_id,
+            TrajectoryChunk.replicate == replicate,
+            TrajectoryChunk.chunk_index == chunk_index,
+        )
+    )
+    if existing is None:
+        chunk = TrajectoryChunk(
+            md_system_id=md_system_id,
+            replicate=replicate,
+            chunk_index=chunk_index,
+            start_ns=start_ns,
+            end_ns=end_ns,
+            status=status,
+            slurm_job_id=slurm_job_id,
+            tpr_artifact_key=tpr_key,
+            xtc_artifact_key=xtc_key,
+            cpt_artifact_key=cpt_key,
+        )
+        session.add(chunk)
+        return chunk
+
+    existing.start_ns = start_ns
+    existing.end_ns = end_ns
+    existing.status = status
+    if slurm_job_id is not None:
+        existing.slurm_job_id = slurm_job_id
+    if tpr_key is not None:
+        existing.tpr_artifact_key = tpr_key
+    if xtc_key is not None:
+        existing.xtc_artifact_key = xtc_key
+    if cpt_key is not None:
+        existing.cpt_artifact_key = cpt_key
+    return existing
+
+
+def get_md_system_by_id(session: DbSession, md_system_id: int) -> MdSystem | None:
+    """Fetches an MdSystem row by primary key."""
+    return session.get(MdSystem, md_system_id)
+
+
+def get_receptor_frame_by_id(session: DbSession, frame_id: int) -> ReceptorFrame | None:
+    """Fetches a ReceptorFrame row by primary key."""
+    return session.get(ReceptorFrame, frame_id)
+
+
+def get_structural_pose_by_id(session: DbSession, pose_id: int) -> StructuralPose | None:
+    """Fetches a StructuralPose row by primary key."""
+    return session.get(StructuralPose, pose_id)
+
+
+def find_frame_ligand_structural_pose(
+    session: DbSession,
+    *,
+    receptor_frame_id: int,
+    substance_state_id: int,
+) -> StructuralPose | None:
+    """Finds the first crystal/structural ligand pose for `(frame, state)`."""
+    return session.scalar(
+        select(StructuralPose)
+        .where(
+            StructuralPose.receptor_frame_id == receptor_frame_id,
+            StructuralPose.substance_state_id == substance_state_id,
+            StructuralPose.role == "ligand",
+        )
+        .order_by(StructuralPose.id)
+    )
+
+
+def find_frame_ligand_docking_pose(
+    session: DbSession,
+    *,
+    receptor_frame_id: int,
+    substance_state_id: int,
+) -> DockingPose | None:
+    """Finds the top-ranked DockingPose for `(frame, state)`."""
+    return session.scalar(
+        select(DockingPose)
+        .where(
+            DockingPose.receptor_frame_id == receptor_frame_id,
+            DockingPose.substance_state_id == substance_state_id,
+        )
+        .order_by(DockingPose.mode_index, DockingPose.id)
+    )
+
+
+def get_substance_state_with_substance(
+    session: DbSession,
+    state_id: int,
+) -> SubstanceState | None:
+    """Fetches a SubstanceState with its parent Substance eagerly loaded."""
+    return session.scalar(
+        select(SubstanceState)
+        .options(joinedload(SubstanceState.substance))
+        .where(SubstanceState.id == state_id)
+    )
+
+
+def list_md_system_cofactor_poses(
+    session: DbSession,
+    md_system_id: int,
+) -> list[StructuralPose]:
+    """Lists cofactor/ion StructuralPoses attached to an MdSystem with state and substance eagerly loaded."""
+    return list(
+        session.scalars(
+            select(StructuralPose)
+            .options(
+                joinedload(StructuralPose.substance_state).joinedload(
+                    SubstanceState.substance
+                )
+            )
+            .join(
+                md_system_cofactors,
+                md_system_cofactors.c.structural_pose_id == StructuralPose.id,
+            )
+            .where(md_system_cofactors.c.md_system_id == md_system_id)
+            .order_by(StructuralPose.id.asc())
+        ).all()
+    )
+
+
+__all__ = [
+    "find_frame_ligand_docking_pose",
+    "find_frame_ligand_structural_pose",
+    "get_max_done_chunk_end_ns",
+    "get_md_system_by_id",
+    "get_receptor_frame_by_id",
+    "get_structural_pose_by_id",
+    "get_substance_state_with_substance",
+    "list_completed_trajectory_chunks",
+    "list_md_system_cofactor_poses",
+    "list_system_restraints",
+    "query_md_systems",
+    "replace_system_restraints",
+    "upsert_trajectory_chunk",
+]

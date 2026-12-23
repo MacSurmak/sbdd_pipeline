@@ -11,8 +11,6 @@ import tempfile
 from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
 from sbdd.config import (
     ConfigRepository,
@@ -23,12 +21,14 @@ from sbdd.config import (
 )
 from sbdd.config.resolver import JsonNode
 from sbdd.db import (
+    DbSession,
     MdSystem,
-    SystemRestraint,
-    Target,
-    TrajectoryChunk,
     init_project_db,
+    list_completed_trajectory_chunks,
+    list_system_restraints,
+    query_md_systems,
     session_scope,
+    upsert_trajectory_chunk,
 )
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.gromacs import (
@@ -154,35 +154,17 @@ def plan_chunk_windows(
 
 
 def _select_ready_systems(
-    session: Session,
+    session: DbSession,
     *,
     systems: Sequence[str] | None,
     target: str | None,
 ) -> list[MdSystem]:
-    stmt = select(MdSystem).where(MdSystem.state == "ready").order_by(MdSystem.id)
-    if systems:
-        cleaned = [s.strip() for s in systems if s.strip()]
-        stmt = stmt.where(MdSystem.name.in_(cleaned))
-    elif target:
-        target_obj = session.scalar(select(Target).where(Target.name == target.strip()))
-        if target_obj is None:
-            raise OrchestrationError(f"Target '{target}' not found in project database.")
-        stmt = stmt.where(MdSystem.target_id == target_obj.id)
-
-    rows = list(session.scalars(stmt).all())
-    if systems:
-        requested = [s.strip() for s in systems if s.strip()]
-        existing = set(
-            session.scalars(
-                select(MdSystem.name).where(MdSystem.name.in_(requested))
-            ).all()
-        )
-        missing = [n for n in requested if n not in existing]
-        if missing:
-            raise OrchestrationError(
-                f"MdSystem(s) not found in project database: {', '.join(missing)}"
-            )
-    return rows
+    return query_md_systems(
+        session,
+        state_filter="ready",
+        systems=systems,
+        target=target,
+    )
 
 
 def _require_store_key(store: ArtifactStore, key: str | None, label: str) -> str:
@@ -236,14 +218,8 @@ def _resolve_system_posre_keys(
     return tuple(pairs)
 
 
-def _load_restraint_forces(session: Session, sys_obj: MdSystem) -> tuple[int, ...]:
-    rows = list(
-        session.scalars(
-            select(SystemRestraint)
-            .where(SystemRestraint.md_system_id == sys_obj.id)
-            .order_by(SystemRestraint.step_order)
-        ).all()
-    )
+def _load_restraint_forces(session: DbSession, sys_obj: MdSystem) -> tuple[int, ...]:
+    rows = list_system_restraints(session, sys_obj.id)
     if not rows:
         raise OrchestrationError(
             f"MdSystem '{sys_obj.name}' has no SystemRestraint ladder rows in 3NF database. "
@@ -282,23 +258,17 @@ def _build_mdp_params(
 
 
 def _find_contiguous_completed_chunk(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     md_system_id: int,
     replicate: int,
 ) -> tuple[int, tuple[str, str, str] | None]:
     """Returns `(last_completed_idx, (gro_key, cpt_key, tpr_key))` for contiguous completed chunks."""
-    rows = list(
-        session.scalars(
-            select(TrajectoryChunk)
-            .where(
-                TrajectoryChunk.md_system_id == md_system_id,
-                TrajectoryChunk.replicate == replicate,
-                TrajectoryChunk.status == "completed",
-            )
-            .order_by(TrajectoryChunk.chunk_index)
-        ).all()
+    rows = list_completed_trajectory_chunks(
+        session,
+        md_system_id=md_system_id,
+        replicate=replicate,
     )
     by_idx = {int(r.chunk_index): r for r in rows}
     last_idx = 0
@@ -530,7 +500,7 @@ def _build_chunk_spec(
 
 
 def _plan_replicate_branch(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     equil_adapter: EngineAdapter,
@@ -623,7 +593,7 @@ def _plan_replicate_branch(
 
 
 def _upsert_chunk_row(
-    session: Session,
+    session: DbSession,
     entry: ManifestDynamicsChunkTask,
     *,
     status: str,
@@ -632,40 +602,19 @@ def _upsert_chunk_row(
     xtc_key: str | None = None,
     cpt_key: str | None = None,
 ) -> None:
-    existing = session.scalar(
-        select(TrajectoryChunk).where(
-            TrajectoryChunk.md_system_id == entry.md_system_id,
-            TrajectoryChunk.replicate == entry.replicate,
-            TrajectoryChunk.chunk_index == entry.chunk_index,
-        )
+    upsert_trajectory_chunk(
+        session,
+        md_system_id=entry.md_system_id,
+        replicate=entry.replicate,
+        chunk_index=entry.chunk_index,
+        start_ns=entry.start_ns,
+        end_ns=entry.end_ns,
+        status=status,
+        slurm_job_id=slurm_job_id,
+        tpr_key=tpr_key,
+        xtc_key=xtc_key,
+        cpt_key=cpt_key,
     )
-    if existing is None:
-        session.add(
-            TrajectoryChunk(
-                md_system_id=entry.md_system_id,
-                replicate=entry.replicate,
-                chunk_index=entry.chunk_index,
-                start_ns=entry.start_ns,
-                end_ns=entry.end_ns,
-                status=status,
-                slurm_job_id=slurm_job_id,
-                tpr_artifact_key=tpr_key,
-                xtc_artifact_key=xtc_key,
-                cpt_artifact_key=cpt_key,
-            )
-        )
-        return
-    existing.start_ns = entry.start_ns
-    existing.end_ns = entry.end_ns
-    existing.status = status
-    if slurm_job_id is not None:
-        existing.slurm_job_id = slurm_job_id
-    if tpr_key is not None:
-        existing.tpr_artifact_key = tpr_key
-    if xtc_key is not None:
-        existing.xtc_artifact_key = xtc_key
-    if cpt_key is not None:
-        existing.cpt_artifact_key = cpt_key
 
 
 def _collect_grompp_audit_keys(results: Sequence[TaskResult]) -> tuple[str, ...]:
@@ -765,7 +714,7 @@ def _upload_spec_to_store(store: ArtifactStore, spec: TaskSpec) -> str:
 
 
 def _plan_all_branches(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     base_cfg: ProjectConfig,

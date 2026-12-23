@@ -3,16 +3,16 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
-from pydantic import ValidationError
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
 
-from sbdd.db.models import TrajectoryChunk
+from pydantic import ValidationError
+
+from sbdd.db.md_repo import get_max_done_chunk_end_ns
 from sbdd.db.repositories import (
     get_next_chunk_index,
     query_cached_docking_entries,
     register_artifact,
 )
+from sbdd.db.session import DbSession
 from sbdd.domain.errors import OrchestrationError
 from sbdd.orchestration.contracts import TaskResult
 from sbdd.storage.protocol import ArtifactRef, ArtifactStore
@@ -30,7 +30,7 @@ class DockingDeltaPlan:
 
 
 def compute_docking_delta(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     receptor_frame_id: int,
@@ -76,7 +76,7 @@ class PlannedMdChunk:
 
 
 def compute_missing_md_chunks(
-    session: Session,
+    session: DbSession,
     *,
     md_system_id: int,
     replicate: int,
@@ -89,14 +89,12 @@ def compute_missing_md_chunks(
             f"target_total_ns ({target_total_ns}) and chunk_ns ({chunk_ns}) must be positive"
         )
 
-    done_end_ns = session.scalar(
-        select(func.max(TrajectoryChunk.end_ns)).where(
-            TrajectoryChunk.md_system_id == md_system_id,
-            TrajectoryChunk.replicate == replicate,
-            TrajectoryChunk.status == "done",
-        )
+    done_end_ns = get_max_done_chunk_end_ns(
+        session,
+        md_system_id=md_system_id,
+        replicate=replicate,
     )
-    current_ns = float(done_end_ns) if done_end_ns is not None else 0.0
+    current_ns = done_end_ns if done_end_ns is not None else 0.0
     if current_ns >= target_total_ns:
         return []
 
@@ -130,7 +128,7 @@ class ReconcileSummary:
 
 
 def reconcile_receipts(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     expected_receipts: dict[str, str],

@@ -4,13 +4,16 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
-from typing import Final
+from typing import Final, TypeAlias
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import ConnectionPoolEntry
 
 from sbdd.db.migrations import run_migrations
+
+DbSession: TypeAlias = Session
 
 FRAMEWORK_DIR: Final[Path] = Path(__file__).resolve().parent.parent.parent
 SQLITE_TIMEOUT_SECONDS: Final[float] = 30.0

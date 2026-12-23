@@ -13,7 +13,6 @@ from typing import Final, TypeAlias
 
 import yaml
 from rdkit import Chem
-from sqlalchemy.orm import Session
 
 from sbdd.config import (
     SOLUBLE_MEMBRANE_TOKEN,
@@ -23,6 +22,7 @@ from sbdd.config import (
     load_membrane_preset,
 )
 from sbdd.db import (
+    DbSession,
     ProjectTreeSnapshot,
     SubstanceBulkRow,
     SubstanceLineageSnapshot,
@@ -261,7 +261,7 @@ def _validate_membrane_import_args(
 
 
 def _extract_and_register_heterogen_group(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     target_name: str,
@@ -611,7 +611,7 @@ def _parse_smiles_entries(
 
 
 def _import_sdf_library(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     src_path: Path,
@@ -680,7 +680,7 @@ def _import_sdf_library(
 
 
 def _import_smiles_library(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     src_path: Path,

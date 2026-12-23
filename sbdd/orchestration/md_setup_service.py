@@ -10,8 +10,6 @@ import sys
 from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete, select
-from sqlalchemy.orm import Session, joinedload
 
 from sbdd.config import (
     ConfigRepository,
@@ -23,15 +21,20 @@ from sbdd.config import (
 )
 from sbdd.config.resolver import JsonNode
 from sbdd.db import (
-    DockingPose,
+    DbSession,
     MdSystem,
     ReceptorFrame,
-    StructuralPose,
     SubstanceState,
-    SystemRestraint,
-    Target,
+    find_frame_ligand_docking_pose,
+    find_frame_ligand_structural_pose,
+    get_md_system_by_id,
+    get_receptor_frame_by_id,
+    get_structural_pose_by_id,
+    get_substance_state_with_substance,
     init_project_db,
-    md_system_cofactors,
+    list_md_system_cofactor_poses,
+    query_md_systems,
+    replace_system_restraints,
     session_scope,
 )
 from sbdd.domain.errors import OrchestrationError
@@ -103,38 +106,18 @@ class MdSetupRunResult:
 
 
 def _select_candidate_systems(
-    session: Session,
+    session: DbSession,
     *,
     systems: Sequence[str] | None,
     target: str | None,
     force: bool,
 ) -> list[MdSystem]:
-    stmt = select(MdSystem).order_by(MdSystem.id)
-    if not force:
-        stmt = stmt.where(MdSystem.state == "raw")
-    if systems:
-        cleaned = [s.strip() for s in systems if s.strip()]
-        stmt = stmt.where(MdSystem.name.in_(cleaned))
-    elif target:
-        target_obj = session.scalar(select(Target).where(Target.name == target.strip()))
-        if target_obj is None:
-            raise OrchestrationError(f"Target '{target}' not found in project database.")
-        stmt = stmt.where(MdSystem.target_id == target_obj.id)
-
-    rows = list(session.scalars(stmt).all())
-    if systems:
-        requested = [s.strip() for s in systems if s.strip()]
-        all_existing = set(
-            session.scalars(
-                select(MdSystem.name).where(MdSystem.name.in_(requested))
-            ).all()
-        )
-        missing = [n for n in requested if n not in all_existing]
-        if missing:
-            raise OrchestrationError(
-                f"MdSystem(s) not found in project database: {', '.join(missing)}"
-            )
-    return rows
+    return query_md_systems(
+        session,
+        state_filter=None if force else "raw",
+        systems=systems,
+        target=target,
+    )
 
 
 def _require_store_artifact(store: ArtifactStore, key: str | None, label: str) -> str:
@@ -146,7 +129,7 @@ def _require_store_artifact(store: ArtifactStore, key: str | None, label: str) -
 
 
 def _resolve_active_ligand_pose(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     sys_obj: MdSystem,
@@ -154,7 +137,7 @@ def _resolve_active_ligand_pose(
     lig_state: SubstanceState,
 ) -> tuple[str, str]:
     if sys_obj.ligand_pose_id is not None:
-        pinned_pose = session.get(StructuralPose, sys_obj.ligand_pose_id)
+        pinned_pose = get_structural_pose_by_id(session, sys_obj.ligand_pose_id)
         if pinned_pose is None:
             raise OrchestrationError(
                 f"MdSystem '{sys_obj.name}' points to missing ligand_pose_id={sys_obj.ligand_pose_id}."
@@ -166,14 +149,10 @@ def _resolve_active_ligand_pose(
         )
         return key, pinned_pose.res_name
 
-    struct_pose = session.scalar(
-        select(StructuralPose)
-        .where(
-            StructuralPose.receptor_frame_id == frame.id,
-            StructuralPose.substance_state_id == lig_state.id,
-            StructuralPose.role == "ligand",
-        )
-        .order_by(StructuralPose.id)
+    struct_pose = find_frame_ligand_structural_pose(
+        session,
+        receptor_frame_id=frame.id,
+        substance_state_id=lig_state.id,
     )
     if struct_pose is not None:
         key = _require_store_artifact(
@@ -183,13 +162,10 @@ def _resolve_active_ligand_pose(
         )
         return key, struct_pose.res_name
 
-    dock_pose = session.scalar(
-        select(DockingPose)
-        .where(
-            DockingPose.receptor_frame_id == frame.id,
-            DockingPose.substance_state_id == lig_state.id,
-        )
-        .order_by(DockingPose.mode_index, DockingPose.id)
+    dock_pose = find_frame_ligand_docking_pose(
+        session,
+        receptor_frame_id=frame.id,
+        substance_state_id=lig_state.id,
     )
     if dock_pose is not None:
         key = _require_store_artifact(
@@ -222,7 +198,7 @@ def _make_input_artifact(
 
 
 def _collect_system_components(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     sys_obj: MdSystem,
@@ -257,10 +233,8 @@ def _collect_system_components(
     frcmod_keys: list[str] = []
 
     if sys_obj.ligand_state_id is not None:
-        lig_state = session.scalar(
-            select(SubstanceState)
-            .options(joinedload(SubstanceState.substance))
-            .where(SubstanceState.id == sys_obj.ligand_state_id)
+        lig_state = get_substance_state_with_substance(
+            session, sys_obj.ligand_state_id
         )
         if lig_state is None:
             raise OrchestrationError(
@@ -308,20 +282,7 @@ def _collect_system_components(
 
     ion_resnames: list[str] = []
     cof_resnames: list[str] = []
-    cofactor_poses = session.scalars(
-        select(StructuralPose)
-        .options(
-            joinedload(StructuralPose.substance_state).joinedload(
-                SubstanceState.substance
-            )
-        )
-        .join(
-            md_system_cofactors,
-            md_system_cofactors.c.structural_pose_id == StructuralPose.id,
-        )
-        .where(md_system_cofactors.c.md_system_id == sys_obj.id)
-        .order_by(StructuralPose.id.asc())
-    ).all()
+    cofactor_poses = list_md_system_cofactor_poses(session, sys_obj.id)
     for cof_pose in cofactor_poses:
         cof_key = _require_store_artifact(
             store,
@@ -407,7 +368,7 @@ def _collect_system_components(
 
 
 def _build_md_setup_task_for_system(
-    session: Session,
+    session: DbSession,
     store: ArtifactStore,
     *,
     adapter: EngineAdapter,
@@ -417,7 +378,7 @@ def _build_md_setup_task_for_system(
     sys_obj: MdSystem,
     urgent: bool,
 ) -> tuple[TaskSpec, ManifestMdSetupTask]:
-    frame = session.get(ReceptorFrame, sys_obj.receptor_frame_id)
+    frame = get_receptor_frame_by_id(session, sys_obj.receptor_frame_id)
     if frame is None:
         raise OrchestrationError(
             f"ReceptorFrame id={sys_obj.receptor_frame_id} missing for MdSystem '{sys_obj.name}'."
@@ -578,7 +539,7 @@ def reconcile_md_setup_manifest(
             summary = reconcile_receipts(session, store, expected_receipts=expected)
             for res in summary.succeeded_results:
                 entry = entry_by_id[res.task_id]
-                sys_obj = session.get(MdSystem, entry.md_system_id)
+                sys_obj = get_md_system_by_id(session, entry.md_system_id)
                 if sys_obj is None:
                     raise OrchestrationError(
                         f"MdSystem id={entry.md_system_id} ('{entry.system_name}') missing during reconcile."
@@ -595,21 +556,13 @@ def reconcile_md_setup_manifest(
                 sys_obj.prmtop_artifact_key = out_by_name["dry_prmtop"]
                 sys_obj.state = "ready"
 
-                session.execute(
-                    delete(SystemRestraint).where(
-                        SystemRestraint.md_system_id == sys_obj.id
-                    )
+                replace_system_restraints(
+                    session,
+                    md_system_id=sys_obj.id,
+                    force_constants_kj=entry.restraints_fc,
+                    selection_group=DEFAULT_RESTRAINT_GROUP,
+                    duration_ps=DEFAULT_RESTRAINT_DURATION_PS,
                 )
-                for idx, fc_val in enumerate(entry.restraints_fc, start=1):
-                    session.add(
-                        SystemRestraint(
-                            md_system_id=sys_obj.id,
-                            step_order=idx,
-                            force_constant_kj=float(fc_val),
-                            selection_group=DEFAULT_RESTRAINT_GROUP,
-                            duration_ps=DEFAULT_RESTRAINT_DURATION_PS,
-                        )
-                    )
                 ready_count += 1
     finally:
         db_engine.dispose()

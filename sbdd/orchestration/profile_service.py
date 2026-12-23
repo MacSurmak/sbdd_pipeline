@@ -13,26 +13,23 @@ import tempfile
 from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
 from sbdd.config import ConfigRepository, PipelineConfig
 from sbdd.db import (
-    SQLITE_IN_BATCH_SIZE,
-    DockingPose,
-    DockingRun,
-    DockingRunPose,
-    Library,
+    DbSession,
     Substance,
-    SubstanceAdmet,
     SubstanceAdmetBulkRow,
-    SubstancePhyschem,
     SubstancePhyschemBulkRow,
     bulk_backfill_ligand_efficiency,
     bulk_upsert_substance_admet,
     bulk_upsert_substance_physchem,
     init_project_db,
-    library_substances,
+    list_all_substances,
+    query_cached_admet_substance_ids,
+    query_cached_physchem_substance_ids,
+    query_substances_by_docking_run,
+    query_substances_by_libraries,
+    query_substances_by_tokens,
     register_artifact,
     session_scope,
 )
@@ -115,47 +112,8 @@ def _split_csv_tokens(raw: str) -> list[str]:
     return [tok.strip() for tok in raw.split(",") if tok.strip()]
 
 
-def _select_substances_by_run(
-    session: Session,
-    run_name: str,
-    *,
-    top_k: int | None,
-) -> list[Substance]:
-    run = session.scalar(select(DockingRun).where(DockingRun.name == run_name))
-    if run is None:
-        raise ValueError(f"FATAL: DockingRun '{run_name}' not found in project database.")
-
-    pose_rows = session.execute(
-        select(DockingPose.substance_id, DockingPose.vina_affinity)
-        .join(DockingRunPose, DockingRunPose.docking_pose_id == DockingPose.id)
-        .where(DockingRunPose.docking_run_id == run.id)
-        .order_by(DockingPose.vina_affinity.asc(), DockingPose.mode_index.asc())
-    ).all()
-
-    ordered_ids: list[int] = []
-    seen: set[int] = set()
-    for sub_id_raw, _ in pose_rows:
-        sub_id = int(sub_id_raw)
-        if sub_id in seen:
-            continue
-        seen.add(sub_id)
-        ordered_ids.append(sub_id)
-        if top_k is not None and len(ordered_ids) >= top_k:
-            break
-
-    if not ordered_ids:
-        return []
-
-    sub_by_id: dict[int, Substance] = {}
-    for start in range(0, len(ordered_ids), SQLITE_IN_BATCH_SIZE):
-        chunk = ordered_ids[start : start + SQLITE_IN_BATCH_SIZE]
-        for sub in session.scalars(select(Substance).where(Substance.id.in_(chunk))).all():
-            sub_by_id[sub.id] = sub
-    return [sub_by_id[sid] for sid in ordered_ids if sid in sub_by_id]
-
-
 def _select_target_substances(
-    session: Session,
+    session: DbSession,
     *,
     library: str | None,
     run_name: str | None,
@@ -168,76 +126,16 @@ def _select_target_substances(
         raise ValueError("FATAL: --top requires --run <docking_run_name>.")
 
     if run_name is not None:
-        return _select_substances_by_run(session, run_name, top_k=top_k)
+        return query_substances_by_docking_run(session, run_name, top_k=top_k)
 
     if library is not None:
-        lib_names = _split_csv_tokens(library)
-        libs = list(session.scalars(select(Library).where(Library.name.in_(lib_names))).all())
-        found_names = {lib.name for lib in libs}
-        missing = [n for n in lib_names if n not in found_names]
-        if missing:
-            raise ValueError(f"FATAL: Library not found: {', '.join(missing)}")
-        lib_ids = [lib.id for lib in libs]
-        return list(
-            session.scalars(
-                select(Substance)
-                .join(library_substances, library_substances.c.substance_id == Substance.id)
-                .where(library_substances.c.library_id.in_(lib_ids))
-                .distinct()
-                .order_by(Substance.id.asc())
-            ).all()
-        )
+        return query_substances_by_libraries(session, _split_csv_tokens(library))
 
     if ligands:
         tokens = [t.strip() for t in ligands if t.strip()]
-        return list(
-            session.scalars(
-                select(Substance)
-                .where((Substance.name.in_(tokens)) | (Substance.inchikey.in_(tokens)))
-                .order_by(Substance.id.asc())
-            ).all()
-        )
+        return query_substances_by_tokens(session, tokens)
 
-    return list(session.scalars(select(Substance).order_by(Substance.id.asc())).all())
-
-
-def _fetch_cached_physchem_ids(
-    session: Session,
-    substance_ids: Sequence[int],
-    param_hash: str,
-) -> set[int]:
-    cached: set[int] = set()
-    for start in range(0, len(substance_ids), SQLITE_IN_BATCH_SIZE):
-        chunk = substance_ids[start : start + SQLITE_IN_BATCH_SIZE]
-        rows = session.execute(
-            select(SubstancePhyschem.substance_id).where(
-                SubstancePhyschem.substance_id.in_(chunk),
-                SubstancePhyschem.param_hash == param_hash,
-            )
-        ).all()
-        for r in rows:
-            cached.add(int(r[0]))
-    return cached
-
-
-def _fetch_cached_admet_ids(
-    session: Session,
-    substance_ids: Sequence[int],
-    param_hash: str,
-) -> set[int]:
-    cached: set[int] = set()
-    for start in range(0, len(substance_ids), SQLITE_IN_BATCH_SIZE):
-        chunk = substance_ids[start : start + SQLITE_IN_BATCH_SIZE]
-        rows = session.execute(
-            select(SubstanceAdmet.substance_id).where(
-                SubstanceAdmet.substance_id.in_(chunk),
-                SubstanceAdmet.engine == ADMET_AI_ENGINE_NAME,
-                SubstanceAdmet.param_hash == param_hash,
-            )
-        ).all()
-        for r in rows:
-            cached.add(int(r[0]))
-    return cached
+    return list_all_substances(session)
 
 
 def _encode_admet_batch_csv(chunk: Sequence[tuple[int, str, str]]) -> bytes:
@@ -538,7 +436,7 @@ def run_profile(
         cached_ids = (
             set()
             if force
-            else _fetch_cached_physchem_ids(session, selected_ids, param_hash)
+            else query_cached_physchem_substance_ids(session, selected_ids, param_hash)
         )
 
         rows_to_write: list[SubstancePhyschemBulkRow] = []
@@ -559,7 +457,12 @@ def run_profile(
         admet_cached_ids = (
             set()
             if (physchem_only or force)
-            else _fetch_cached_admet_ids(session, selected_ids, admet_hash)
+            else query_cached_admet_substance_ids(
+                session,
+                selected_ids,
+                engine=ADMET_AI_ENGINE_NAME,
+                param_hash=admet_hash,
+            )
         )
 
     physchem_cached = len(selected_tuples) - len(rows_to_write)

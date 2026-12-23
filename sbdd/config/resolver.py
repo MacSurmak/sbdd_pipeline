@@ -10,20 +10,24 @@ from typing import Final, Literal, TypeAlias
 
 import yaml
 from pydantic import ValidationError
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
 from sbdd.config.presets import MembranePreset, load_membrane_preset
 from sbdd.config.project import ProjectConfig
-from sbdd.db.models import MdSystem, ReceptorFrame, Target
+from sbdd.db.config_repo import (
+    ConfigScopeType,
+    get_target_by_id,
+    resolve_config_scope_chain,
+)
+from sbdd.db.models import ReceptorFrame, Target
 from sbdd.db.repositories import (
     delete_config_override,
     list_config_overrides,
     upsert_config_override,
 )
+from sbdd.db.session import DbSession
 from sbdd.domain.errors import ConfigurationError
 
-ScopeType: TypeAlias = Literal["target", "frame", "system"]
+ScopeType: TypeAlias = ConfigScopeType
 JsonScalar: TypeAlias = str | int | float | bool | None
 JsonNode: TypeAlias = JsonScalar | list["JsonNode"] | dict[str, "JsonNode"]
 
@@ -94,7 +98,9 @@ def _flatten_mapping(
     return out
 
 
-def _set_dotted_key(target: dict[str, JsonNode], dotted_key: str, value: JsonNode) -> None:
+def _set_dotted_key(
+    target: dict[str, JsonNode], dotted_key: str, value: JsonNode
+) -> None:
     parts = [p.strip() for p in dotted_key.split(".") if p.strip()]
     if not parts or parts[0] == "project_id":
         raise ConfigurationError(
@@ -127,74 +133,11 @@ def parse_cli_override_value(raw_value: str) -> JsonNode:
     return parsed
 
 
-def _resolve_scope_chain(
-    session: Session,
-    *,
-    target_name: str | None = None,
-    frame_name: str | None = None,
-    system_name: str | None = None,
-) -> list[tuple[ScopeType, int, str]]:
-    specified = sum(x is not None for x in (target_name, frame_name, system_name))
-    if specified > 1:
-        raise ConfigurationError(
-            "Specify at most one scope (--target, --frame, or --system)."
-        )
-    if target_name is not None:
-        target = session.scalar(select(Target).where(Target.name == target_name))
-        if target is None:
-            raise ConfigurationError(f"Target {target_name!r} not found in project database.")
-        return [("target", target.id, f"db:target:{target.name}")]
-
-    if frame_name is not None:
-        frame_row = session.execute(
-            select(
-                ReceptorFrame.id,
-                ReceptorFrame.name,
-                ReceptorFrame.target_id,
-                Target.name,
-            )
-            .join(Target, Target.id == ReceptorFrame.target_id)
-            .where(ReceptorFrame.name == frame_name)
-        ).first()
-        if frame_row is None:
-            raise ConfigurationError(f"ReceptorFrame {frame_name!r} not found in project database.")
-        f_id, f_name, t_id, t_name = frame_row
-        return [
-            ("target", int(t_id), f"db:target:{t_name}"),
-            ("frame", int(f_id), f"db:frame:{f_name}"),
-        ]
-
-    if system_name is not None:
-        sys_row = session.execute(
-            select(
-                MdSystem.id,
-                MdSystem.name,
-                MdSystem.target_id,
-                Target.name,
-                MdSystem.receptor_frame_id,
-                ReceptorFrame.name,
-            )
-            .join(Target, Target.id == MdSystem.target_id)
-            .join(ReceptorFrame, ReceptorFrame.id == MdSystem.receptor_frame_id)
-            .where(MdSystem.name == system_name)
-        ).first()
-        if sys_row is None:
-            raise ConfigurationError(f"MdSystem {system_name!r} not found in project database.")
-        s_id, s_name, t_id, t_name, f_id, f_name = sys_row
-        return [
-            ("target", int(t_id), f"db:target:{t_name}"),
-            ("frame", int(f_id), f"db:frame:{f_name}"),
-            ("system", int(s_id), f"db:system:{s_name}"),
-        ]
-
-    return []
-
-
 def resolve_effective_config(
     base_cfg: ProjectConfig,
     *,
     raw_yaml_dict: Mapping[str, JsonNode] | None = None,
-    session: Session | None = None,
+    session: DbSession | None = None,
     target_name: str | None = None,
     frame_name: str | None = None,
     system_name: str | None = None,
@@ -206,7 +149,9 @@ def resolve_effective_config(
     merged: dict[str, JsonNode] = base_cfg.model_dump(mode="json")
     sources: dict[str, str] = {}
 
-    default_flat = _flatten_mapping(ProjectConfig(project_id=base_cfg.project_id).model_dump(mode="json"))
+    default_flat = _flatten_mapping(
+        ProjectConfig(project_id=base_cfg.project_id).model_dump(mode="json")
+    )
     for k in default_flat:
         sources[k] = "default"
 
@@ -215,14 +160,16 @@ def resolve_effective_config(
             sources[k] = "project.yaml"
 
     if session is not None:
-        chain = _resolve_scope_chain(
+        chain = resolve_config_scope_chain(
             session,
             target_name=target_name,
             frame_name=frame_name,
             system_name=system_name,
         )
         for scope_type, scope_id, label in chain:
-            rows = list_config_overrides(session, scope_type=scope_type, scope_id=scope_id)
+            rows = list_config_overrides(
+                session, scope_type=scope_type, scope_id=scope_id
+            )
             for row in rows:
                 val: JsonNode = json.loads(row.value_json)
                 _set_dotted_key(merged, row.dotted_key, val)
@@ -247,7 +194,7 @@ def resolve_effective_config(
 
 
 def set_config_override(
-    session: Session,
+    session: DbSession,
     base_cfg: ProjectConfig,
     *,
     scope_type: ScopeType,
@@ -258,7 +205,7 @@ def set_config_override(
     if not assignments:
         raise ConfigurationError("Provide at least one key=value assignment.")
 
-    chain = _resolve_scope_chain(
+    chain = resolve_config_scope_chain(
         session,
         target_name=scope_name if scope_type == "target" else None,
         frame_name=scope_name if scope_type == "frame" else None,
@@ -296,7 +243,7 @@ def set_config_override(
 
 
 def unset_config_override(
-    session: Session,
+    session: DbSession,
     *,
     scope_type: ScopeType,
     scope_name: str,
@@ -305,7 +252,7 @@ def unset_config_override(
     """Removes one or more DB config overrides from a Target, Frame, or System."""
     if not keys:
         raise ConfigurationError("Provide at least one dotted key to unset.")
-    chain = _resolve_scope_chain(
+    chain = resolve_config_scope_chain(
         session,
         target_name=scope_name if scope_type == "target" else None,
         frame_name=scope_name if scope_type == "frame" else None,
@@ -325,7 +272,7 @@ def resolve_frame_membrane(
     project_dir: Path,
     frame: ReceptorFrame,
     *,
-    session: Session | None = None,
+    session: DbSession | None = None,
 ) -> ResolvedMembraneSpec:
     """Resolves membrane preset + topology for a ReceptorFrame (inheriting from its Target)."""
     needs_target = (
@@ -340,7 +287,7 @@ def resolve_frame_membrane(
                 f"Cannot inherit membrane settings for ReceptorFrame '{frame.name}' "
                 "without an active database session."
             )
-        target = session.get(Target, frame.target_id)
+        target = get_target_by_id(session, frame.target_id)
     preset_name = (
         frame.membrane_preset
         if frame.membrane_preset is not None
