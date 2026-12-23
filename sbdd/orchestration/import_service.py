@@ -35,7 +35,7 @@ from sbdd.db import (
     query_project_tree_snapshot,
     query_substance_lineage,
     register_artifact,
-    session_scope,
+    project_session,
     update_target_sequence,
     upsert_md_system_for_frame,
     upsert_receptor_frame,
@@ -162,7 +162,8 @@ def init_project(
         project_id if project_id is not None else resolved_dir.name,
         fallback="sbdd_project",
     )
-    open_project_db(resolved_dir, create_if_missing=True)
+    db_engine, _ = open_project_db(resolved_dir, create_if_missing=True)
+    db_engine.dispose()
     copy_builtin_membrane_presets(resolved_dir, force=force)
 
     if not cfg_path.exists() or force:
@@ -416,8 +417,7 @@ def import_receptor(
             src_struct, fasta_path=fasta_path, has_gaps=ensemble_has_gaps
         )
 
-        _, factory = open_project_db(resolved_dir, create_if_missing=False)
-        with session_scope(factory) as session:
+        with project_session(resolved_dir, create_if_missing=False) as session:
             target = get_or_create_target(
                 session,
                 name=target_name,
@@ -533,10 +533,9 @@ def import_fasta(project_dir: Path, *, fasta_path: Path) -> ImportedFastaResult:
     """Imports FASTA reference sequences and associates them with existing Targets."""
     resolved_dir, _, _ = _project_paths(project_dir)
     records = parse_fasta_records(fasta_path)
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     updated: list[str] = []
     skipped: list[str] = []
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         for header, seq in records.items():
             if update_target_sequence(session, name=header, reference_sequence=seq):
                 updated.append(header)
@@ -763,8 +762,7 @@ def import_ligands(
         else src_path.stem
     )
     suffix = src_path.suffix.lower()
-    _, factory = open_project_db(project_dir, create_if_missing=False)
-    with session_scope(factory) as session:
+    with project_session(project_dir, create_if_missing=False) as session:
         if suffix == ".sdf":
             return _import_sdf_library(
                 session,
@@ -793,8 +791,7 @@ def get_project_tree_snapshot(
 ) -> ProjectTreeSnapshot:
     """Loads a read-only 3NF relational snapshot for `sbdd tree` and `sbdd status`."""
     resolved_dir, _, _ = _project_paths(project_dir)
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         return query_project_tree_snapshot(session, library_filter=library)
 
 
@@ -803,6 +800,5 @@ def get_substance_lineage(
 ) -> SubstanceLineageSnapshot | None:
     """Loads targeted 3NF lineage for `sbdd tree --substance <name|inchikey>`."""
     resolved_dir, _, _ = _project_paths(project_dir)
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         return query_substance_lineage(session, query)

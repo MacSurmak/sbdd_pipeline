@@ -13,11 +13,10 @@ from rich.console import Console
 from rich.table import Table
 
 from sbdd.config import ConfigRepository, PipelineConfig
-from sbdd.db import create_db_engine, detect_schema_drift
+from sbdd.db import create_db_engine, detect_schema_drift, redact_db_url, resolve_project_db_url
 
 _MIN_PYTHON_MINOR: Final[int] = 14
 _SLURM_BINARIES: Final[tuple[str, ...]] = ("sbatch", "squeue", "scancel")
-_PROJECT_DB_FILENAME: Final[str] = "sbdd_state.db"
 _PROJECT_YAML_FILENAME: Final[str] = "project.yaml"
 
 
@@ -104,10 +103,15 @@ def _check_python_package(name: str, module_name: str) -> DoctorCheck:
 
 def _check_project_db_schema(project_dir: Path) -> DoctorCheck | None:
     project_yaml = (project_dir / _PROJECT_YAML_FILENAME).resolve()
-    db_path = (project_dir / _PROJECT_DB_FILENAME).resolve()
-    if not project_yaml.is_file() or not db_path.is_file():
+    if not project_yaml.is_file():
         return None
-    engine = create_db_engine(f"sqlite:///{db_path}")
+    db_url = resolve_project_db_url(project_dir)
+    if db_url.startswith("sqlite:///"):
+        db_file = Path(db_url.removeprefix("sqlite:///"))
+        if not db_file.is_file():
+            return None
+    redacted = redact_db_url(db_url)
+    engine = create_db_engine(db_url)
     try:
         drift = detect_schema_drift(engine)
     finally:
@@ -116,12 +120,12 @@ def _check_project_db_schema(project_dir: Path) -> DoctorCheck | None:
         return DoctorCheck(
             name="project_db_schema",
             passed=True,
-            detail=f"{db_path} (schema up to date)",
+            detail=f"{redacted} (schema up to date)",
         )
     return DoctorCheck(
         name="project_db_schema",
         passed=False,
-        detail=f"{db_path} drift: {', '.join(drift)}",
+        detail=f"{redacted} drift: {', '.join(drift)}",
     )
 
 

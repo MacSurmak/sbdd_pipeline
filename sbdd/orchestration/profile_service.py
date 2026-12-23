@@ -23,7 +23,7 @@ from sbdd.db import (
     bulk_backfill_ligand_efficiency,
     bulk_upsert_substance_admet,
     bulk_upsert_substance_physchem,
-    open_project_db,
+    project_session,
     list_all_substances,
     query_cached_admet_substance_ids,
     query_cached_physchem_substance_ids,
@@ -31,7 +31,6 @@ from sbdd.db import (
     query_substances_by_libraries,
     query_substances_by_tokens,
     register_artifact,
-    session_scope,
 )
 from sbdd.domain.chem.descriptors import (
     ADMET_AI_ENGINE_NAME,
@@ -227,13 +226,12 @@ def reconcile_profile_manifest(
         raise FileNotFoundError(f"FATAL: Profile manifest not found: {m_path}")
 
     manifest = ProfileManifest.model_validate_json(m_path.read_text(encoding="utf-8"))
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
 
     pending: list[str] = []
     failed: list[str] = []
     ingested = 0
 
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         for entry in manifest.tasks:
             if not store.exists(entry.receipt_key):
                 pending.append(entry.task_id)
@@ -410,11 +408,10 @@ def run_profile(
         raise ValueError(f"FATAL: --batch-size must be a positive integer, got {batch_size}.")
 
     resolved_dir = project_dir.expanduser().resolve()
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     param_hash = compute_physchem_param_hash()
     admet_hash = compute_admet_ai_param_hash()
 
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         selected = _select_target_substances(
             session,
             library=library,

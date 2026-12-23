@@ -40,7 +40,7 @@ from sbdd.db import (
     delete_stale_docking_poses,
     get_or_create_docking_run,
     get_substance_by_id,
-    open_project_db,
+    project_session,
     query_docking_candidate_ligands,
     query_docking_pose_ids_for_pair,
     query_ranked_docking_top_rows,
@@ -50,7 +50,6 @@ from sbdd.db import (
     query_substance_states_by_hash,
     query_substance_states_map_bulk,
     register_artifact,
-    session_scope,
     upsert_config_snapshot,
     upsert_docking_pose_row,
 )
@@ -1141,8 +1140,7 @@ def export_docking_tables(
 ) -> list[DockingTableRow]:
     """Queries ranked docking rows and optionally exports them to CSV or TSV."""
     resolved_dir = project_dir.expanduser().resolve()
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         rows = query_docking_table_rows(session, run_name=run_name, mode=mode)
 
     if out_path is not None:
@@ -1169,13 +1167,12 @@ def reconcile_docking_manifest(
         raise FileNotFoundError(f"FATAL: Docking manifest not found: {m_path}")
 
     manifest = DockingManifest.model_validate_json(m_path.read_text(encoding="utf-8"))
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
 
     pending: list[str] = []
     failed: list[str] = []
     reconciled_pairs = 0
 
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         run = _get_or_create_docking_run(
             session,
             run_name=manifest.run_name,
@@ -1449,7 +1446,6 @@ def _execute_docking_plan(
     slurm_engine: SlurmEngine | None,
     scratch_root: Path | None,
 ) -> DockingRunResult:
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
     active_registry = registry if registry is not None else EngineRegistry()
     if registry is None:
         register_docking_adapters(active_registry, unidock_bin=pipeline_cfg.tools.unidock_bin)
@@ -1459,7 +1455,7 @@ def _execute_docking_plan(
         else SlurmEngine(cluster_config=pipeline_cfg.slurm)
     )
 
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         snap = upsert_config_snapshot(
             session,
             stage="docking",
@@ -1602,8 +1598,7 @@ def run_dock(
     if dock_cfg is None:
         raise ValueError("FATAL: project.yaml is missing 'docking' configuration.")
     parsed_box = parse_box_dims(box_dims) if box_dims and box_dims.strip() else None
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         planned = _plan_screening_pairs(
             session,
             store,
@@ -1658,8 +1653,7 @@ def run_redock(
     if dock_cfg is None:
         raise ValueError("FATAL: project.yaml is missing 'docking' configuration.")
     parsed_box = parse_box_dims(box_dims) if box_dims and box_dims.strip() else None
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         planned = _plan_redock_pairs(
             session,
             store,

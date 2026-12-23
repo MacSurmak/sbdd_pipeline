@@ -41,7 +41,7 @@ from sbdd.config import (
     set_config_override,
     unset_config_override,
 )
-from sbdd.db import open_project_db, session_scope
+from sbdd.db import project_session
 from sbdd.engines.gromacs import print_grompp_audit_jsonl
 from sbdd.orchestration import (
     PREP_MANIFEST_FILENAME,
@@ -1222,11 +1222,10 @@ def _handle_config_command(args: argparse.Namespace, *, console: Console) -> int
 
     cfg_path = project_dir / PROJECT_CONFIG_FILENAME
     base_cfg = ConfigRepository.load_project_config(cfg_path)
-    _, factory = open_project_db(project_dir, create_if_missing=False)
 
     if args.config_action == "show":
         raw_yaml = json.loads(ConfigRepository.load_project_yaml_json(cfg_path))
-        with session_scope(factory) as session:
+        with project_session(project_dir, create_if_missing=False) as session:
             _, entries = resolve_effective_config(
                 base_cfg,
                 raw_yaml_dict=raw_yaml,
@@ -1247,7 +1246,7 @@ def _handle_config_command(args: argparse.Namespace, *, console: Console) -> int
     scope_type, scope_name = _resolve_cli_config_scope(args)
     if args.config_action == "set":
         assignments = _parse_key_value_pairs(args.assignments)
-        with session_scope(factory) as session:
+        with project_session(project_dir, create_if_missing=False) as session:
             set_config_override(
                 session,
                 base_cfg,
@@ -1260,7 +1259,7 @@ def _handle_config_command(args: argparse.Namespace, *, console: Console) -> int
         )
         return 0
 
-    with session_scope(factory) as session:
+    with project_session(project_dir, create_if_missing=False) as session:
         removed = unset_config_override(
             session,
             scope_type=scope_type,

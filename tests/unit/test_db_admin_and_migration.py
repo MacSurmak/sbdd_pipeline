@@ -8,10 +8,13 @@ import pytest
 
 from sbdd.cli.main import dispatch
 from sbdd.config.project import ProjectConfig
+from sqlalchemy import select
+
 from sbdd.db import (
     DB_URL_ENV_VAR,
-    Artifact,
     FRAMEWORK_DIR,
+    Artifact,
+    ClusteringRun,
     DockingPose,
     DockingRun,
     DockingRunPose,
@@ -21,11 +24,13 @@ from sbdd.db import (
     StructuralPose,
     SubstanceState,
     Target,
+    TrajectoryCluster,
     init_db_url,
     inspect_database_status,
     migrate_database,
     open_project_db,
     optimize_database,
+    project_session,
     redact_db_url,
     resolve_project_db_url,
     session_scope,
@@ -121,9 +126,12 @@ def _seed_sample_3nf_db(proj_dir: Path) -> str:
         with session_scope(factory) as session:
             for a_key, a_kind in (
                 ("receptors/26IV/26IV_cryo.pdb", "receptor_prepared_pdb"),
+                ("receptors/26IV/26IV_c0.pdb", "receptor_prepared_pdb"),
                 ("substances/BS/aspirin/state.sdf", "state_sdf"),
                 ("substances/BS/aspirin/pose.sdf", "pose_sdf"),
                 ("docking/cache/pose.sdf", "docked_pose_sdf"),
+                ("clustering/labels.npy", "clustering_labels"),
+                ("clustering/time_map.json", "clustering_time_map"),
             ):
                 session.add(
                     Artifact(key=a_key, sha256="0" * 64, size_bytes=128, kind=a_kind)
@@ -199,17 +207,55 @@ def _seed_sample_3nf_db(proj_dir: Path) -> str:
             session.flush()
 
             session.add(DockingRunPose(docking_run_id=run.id, docking_pose_id=dp.id))
-            session.add(
-                MdSystem(
-                    target_id=target.id,
-                    receptor_frame_id=frame.id,
-                    ligand_state_id=st.id,
-                    ligand_pose_id=pose.id,
-                    name="26IV_cryo_aspirin",
-                    state="raw",
-                    membrane=False,
-                )
+            md_sys = MdSystem(
+                target_id=target.id,
+                receptor_frame_id=frame.id,
+                ligand_state_id=st.id,
+                ligand_pose_id=pose.id,
+                name="26IV_cryo_aspirin",
+                state="raw",
+                membrane=False,
             )
+            session.add(md_sys)
+            session.flush()
+
+            c_run = ClusteringRun(
+                md_system_id=md_sys.id,
+                name="pca_k3",
+                feature_group="pocket_ca",
+                align_group="protein_ca",
+                algorithm="kmeans",
+                dim_reduction="pca",
+                labels_artifact_key="clustering/labels.npy",
+                time_map_artifact_key="clustering/time_map.json",
+            )
+            session.add(c_run)
+            session.flush()
+
+            t_cluster = TrajectoryCluster(
+                clustering_run_id=c_run.id,
+                cluster_index=0,
+                cluster_rank=1,
+                population_fraction=0.65,
+                frame_count=650,
+                medoid_replicate=1,
+                medoid_frame=120,
+                medoid_time_ns=12.0,
+                compactness_spread=0.85,
+            )
+            session.add(t_cluster)
+            session.flush()
+
+            child_frame = ReceptorFrame(
+                target_id=target.id,
+                name="26IV_c0_medoid",
+                source_type="md_medoid",
+                parent_frame_id=frame.id,
+                source_cluster_id=t_cluster.id,
+                state="ready",
+                artifact_key="receptors/26IV/26IV_c0.pdb",
+            )
+            session.add(child_frame)
             upsert_config_override(
                 session,
                 scope_type="target",
@@ -240,7 +286,10 @@ def test_status_optimize_and_migrate_roundtrip(
         assert status.size_bytes is not None and status.size_bytes > 0
         counts_map = {r.table_name: r.row_count for r in status.table_counts}
         assert counts_map["targets"] == 1
-        assert counts_map["receptor_frames"] == 1
+        expected_frames = 2
+        assert counts_map["receptor_frames"] == expected_frames
+        assert counts_map["clustering_runs"] == 1
+        assert counts_map["trajectory_clusters"] == 1
         assert counts_map["substances"] == 1
         assert counts_map["docking_poses"] == 1
         assert counts_map["md_systems"] == 1
@@ -261,12 +310,23 @@ def test_status_optimize_and_migrate_roundtrip(
     assert mig.rows_copied == status.total_rows
     assert mig.rows_copied > 0
 
-    dst_engine, _ = init_db_url(dst_url, create_if_missing=False)
+    dst_engine, dst_factory = init_db_url(dst_url, create_if_missing=False)
     try:
         dst_status = inspect_database_status(dst_engine)
         assert dst_status.schema_drift == ()
         assert dst_status.total_rows == status.total_rows
         assert {r.table_name: r.row_count for r in dst_status.table_counts} == counts_map
+        with session_scope(dst_factory) as dst_session:
+            migrated_frames = {
+                rf.name: rf
+                for rf in dst_session.scalars(select(ReceptorFrame)).all()
+            }
+            parent = migrated_frames["26IV_cryo"]
+            child = migrated_frames["26IV_c0_medoid"]
+            cluster = dst_session.scalar(select(TrajectoryCluster))
+            assert cluster is not None
+            assert child.parent_frame_id == parent.id
+            assert child.source_cluster_id == cluster.id
     finally:
         dst_engine.dispose()
 
@@ -293,3 +353,46 @@ def test_cli_db_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         dispatch(["db", "migrate", "--project-dir", str(proj_dir), "--to", dst_url]) == 0
     )
     assert (tmp_path / "cli_migrated.db").is_file()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "mysql://user:pass@localhost/sbdd",
+        "http://example.com/db",
+    ],
+)
+def test_resolve_project_db_url_rejects_unsupported_scheme(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_url: str
+) -> None:
+    monkeypatch.setenv(DB_URL_ENV_VAR, bad_url)
+    with pytest.raises(ValueError, match="Unsupported database URL"):
+        resolve_project_db_url(tmp_path)
+
+    monkeypatch.delenv(DB_URL_ENV_VAR, raising=False)
+    with pytest.raises(ValueError, match="Unsupported database URL"):
+        resolve_project_db_url(tmp_path, explicit_db_url=bad_url)
+
+
+def test_project_session_commits_rolls_back_and_disposes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(DB_URL_ENV_VAR, raising=False)
+    proj_dir = tmp_path / "sess_proj"
+    proj_dir.mkdir()
+
+    with pytest.raises(FileNotFoundError, match="not found"):
+        with project_session(proj_dir, create_if_missing=False):
+            pytest.fail("Expected FileNotFoundError")
+
+    with project_session(proj_dir, create_if_missing=True) as session:
+        session.add(Target(name="GAT1"))
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with project_session(proj_dir, create_if_missing=False) as session:
+            session.add(Target(name="SHOULD_ROLLBACK"))
+            raise RuntimeError("boom")
+
+    with project_session(proj_dir, create_if_missing=False) as session:
+        names = list(session.scalars(select(Target.name)).all())
+        assert names == ["GAT1"]

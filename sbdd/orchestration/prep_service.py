@@ -49,7 +49,7 @@ from sbdd.db import (
     bulk_register_artifacts,
     cleanup_superseded_prep_entities,
     get_substance_state_by_id,
-    open_project_db,
+    project_session,
     list_epik_runs_with_states,
     list_md_systems_for_frame,
     md_system_name_exists,
@@ -62,7 +62,6 @@ from sbdd.db import (
     receptor_frame_name_exists,
     register_artifact,
     replace_epik_run_for_substance,
-    session_scope,
     structural_pose_name_exists,
     upsert_reconciled_branch_frame,
     upsert_reconciled_branch_pose,
@@ -1691,8 +1690,7 @@ def reconcile_prep_manifest(
     if not isinstance(header, dict) or "phase" not in header:
         raise OrchestrationError(f"Invalid preparation manifest JSON at {m_path}")
 
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         if header["phase"] == "phase1_epik":
             return _reconcile_epik_manifest(
                 session, store, Phase1EpikManifest.model_validate_json(raw_text)
@@ -1769,7 +1767,6 @@ def run_prep(
     resolved_dir = project_dir.expanduser().resolve()
     project_cfg = ConfigRepository.load_project_config(resolved_dir / PROJECT_CONFIG_FILENAME)
     prep_cfg = _require_prep_cfg(project_cfg.prep)
-    _, factory = open_project_db(resolved_dir, create_if_missing=False)
 
     active_registry = registry if registry is not None else EngineRegistry()
     if registry is None:
@@ -1790,7 +1787,7 @@ def run_prep(
         )
     log_dir = pipeline_cfg.storage.nfs_root / "_runs" / project_cfg.project_id / "prep" / "logs"
 
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         raw_frames = _select_raw_frames(session, target=target, frames=frames)
         raw_ligands = query_raw_prep_ligands(session)
         if not raw_frames and not raw_ligands:
@@ -1862,7 +1859,7 @@ def run_prep(
             )
         reconcile_prep_manifest(resolved_dir, store, manifest_path=manifest_path)
 
-    with session_scope(factory) as session:
+    with project_session(resolved_dir, create_if_missing=False) as session:
         raw_frames = _select_raw_frames(session, target=target, frames=frames)
         raw_ligands = query_raw_prep_ligands(session)
         bound_subs = _collect_bound_organic_substances(session, raw_frames)

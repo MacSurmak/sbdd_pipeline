@@ -77,6 +77,17 @@ def _read_project_yaml_db_url(project_dir: Path) -> str | None:
     return None
 
 
+def _validate_supported_db_url(raw_url: str, *, source: str) -> str:
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise ValueError(f"Database URL from {source} must be non-empty.")
+    if not cleaned.startswith(("sqlite:", "postgresql://", "postgresql+")):
+        raise ValueError(
+            f"Unsupported database URL scheme from {source}: expected 'sqlite:...' or 'postgresql[+driver]://...'"
+        )
+    return cleaned
+
+
 def resolve_project_db_url(
     project_dir: Path,
     *,
@@ -90,14 +101,14 @@ def resolve_project_db_url(
       4. Default local SQLite file `sqlite:///<project_dir>/sbdd_state.db`
     """
     if explicit_db_url is not None and explicit_db_url.strip():
-        return explicit_db_url.strip()
+        return _validate_supported_db_url(explicit_db_url, source="explicit_db_url")
     if DB_URL_ENV_VAR in os.environ and os.environ[DB_URL_ENV_VAR].strip():
-        return os.environ[DB_URL_ENV_VAR].strip()
+        return _validate_supported_db_url(os.environ[DB_URL_ENV_VAR], source=DB_URL_ENV_VAR)
 
     resolved_dir = project_dir.expanduser().resolve()
     yaml_url = _read_project_yaml_db_url(resolved_dir)
     if yaml_url is not None:
-        return yaml_url
+        return _validate_supported_db_url(yaml_url, source="project.yaml:db_url")
     return f"sqlite:///{resolved_dir / DEFAULT_PROJECT_DB_FILENAME}"
 
 
@@ -191,3 +202,23 @@ def session_scope(factory: sessionmaker[Session]) -> Iterator[Session]:
         raise
     finally:
         session.close()
+
+
+@contextmanager
+def project_session(
+    project_dir: Path,
+    *,
+    create_if_missing: bool = False,
+    db_url: str | None = None,
+) -> Iterator[DbSession]:
+    """Opens a project DB, yields a transactional session, and always disposes the engine."""
+    engine, factory = open_project_db(
+        project_dir,
+        create_if_missing=create_if_missing,
+        db_url=db_url,
+    )
+    try:
+        with session_scope(factory) as session:
+            yield session
+    finally:
+        engine.dispose()
