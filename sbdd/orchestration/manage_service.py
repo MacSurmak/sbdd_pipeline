@@ -93,6 +93,27 @@ def _delete_scope_overrides(
         session.delete(row)
 
 
+def _cleanup_empty_epik_runs(
+    session: Session, affected_epik_run_ids: set[int]
+) -> None:
+    if not affected_epik_run_ids:
+        return
+    non_empty_er_ids = set(
+        session.scalars(
+            select(EpikRunState.epik_run_id)
+            .where(EpikRunState.epik_run_id.in_(affected_epik_run_ids))
+            .distinct()
+        ).all()
+    )
+    empty_er_ids = sorted(affected_epik_run_ids - non_empty_er_ids)
+    if not empty_er_ids:
+        return
+    for er_obj in session.scalars(
+        select(EpikRun).where(EpikRun.id.in_(empty_er_ids))
+    ).all():
+        session.delete(er_obj)
+
+
 def _delete_substance_state_cascade(
     session: Session, st: SubstanceState, name: str
 ) -> EntityRemovalResult:
@@ -132,13 +153,17 @@ def _delete_substance_state_cascade(
         candidate_frames = session.scalars(
             select(ReceptorFrame).where(ReceptorFrame.id.in_(candidate_frame_ids))
         ).all()
+        sys_rows = session.execute(
+            select(MdSystem.receptor_frame_id, MdSystem.id).where(
+                MdSystem.receptor_frame_id.in_(candidate_frame_ids)
+            )
+        ).all()
+        sys_by_frame: dict[int, list[int]] = {}
+        for fid, sid in sys_rows:
+            sys_by_frame.setdefault(int(fid), []).append(int(sid))
         for f_obj in candidate_frames:
             remaining_sys_ids = [
-                sid
-                for sid in session.scalars(
-                    select(MdSystem.id).where(MdSystem.receptor_frame_id == f_obj.id)
-                ).all()
-                if sid not in sys_ids_to_del
+                sid for sid in sys_by_frame.get(f_obj.id, ()) if sid not in sys_ids_to_del
             ]
             if not remaining_sys_ids:
                 frames_to_del.append(f_obj)
@@ -167,16 +192,7 @@ def _delete_substance_state_cascade(
     session.delete(st)
     session.flush()
 
-    for er_id in sorted(affected_epik_run_ids):
-        has_states = session.scalar(
-            select(EpikRunState.id)
-            .where(EpikRunState.epik_run_id == er_id)
-            .limit(1)
-        )
-        if has_states is None:
-            er_obj = session.get(EpikRun, er_id)
-            if er_obj is not None:
-                session.delete(er_obj)
+    _cleanup_empty_epik_runs(session, affected_epik_run_ids)
 
     return EntityRemovalResult(
         entity_type="SubstanceState",

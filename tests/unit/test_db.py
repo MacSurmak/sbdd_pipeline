@@ -680,15 +680,37 @@ def test_run_migrations_creates_missing_hot_path_indexes_on_legacy_db(tmp_path: 
     try:
         with engine.begin() as conn:
             conn.execute(text("DROP INDEX ix_docking_pose_sub"))
+            conn.execute(text("DROP INDEX ix_docking_pose_state"))
             conn.execute(text("DROP INDEX ix_substance_state_sub"))
+            conn.execute(text("DROP INDEX ix_receptor_frame_target"))
+            conn.execute(text("DROP INDEX ix_md_system_cofactor_pose"))
+            conn.execute(text("DROP INDEX ix_md_system_lig_state"))
+            conn.execute(text("DROP INDEX ix_md_system_lig_pose"))
+            conn.execute(text("DROP INDEX ix_traj_cluster_run"))
 
         drift_before = detect_schema_drift(engine)
-        assert "missing_index:docking_poses.ix_docking_pose_sub" in drift_before
-        assert "missing_index:substance_states.ix_substance_state_sub" in drift_before
+        expected_missing = (
+            "missing_index:docking_poses.ix_docking_pose_sub",
+            "missing_index:docking_poses.ix_docking_pose_state",
+            "missing_index:substance_states.ix_substance_state_sub",
+            "missing_index:receptor_frames.ix_receptor_frame_target",
+            "missing_index:md_system_cofactors.ix_md_system_cofactor_pose",
+            "missing_index:md_systems.ix_md_system_lig_state",
+            "missing_index:md_systems.ix_md_system_lig_pose",
+            "missing_index:trajectory_clusters.ix_traj_cluster_run",
+        )
+        for item in expected_missing:
+            assert item in drift_before
 
         applied = run_migrations(engine)
         assert "add_idx:docking_poses.ix_docking_pose_sub" in applied
+        assert "add_idx:docking_poses.ix_docking_pose_state" in applied
         assert "add_idx:substance_states.ix_substance_state_sub" in applied
+        assert "add_idx:receptor_frames.ix_receptor_frame_target" in applied
+        assert "add_idx:md_system_cofactors.ix_md_system_cofactor_pose" in applied
+        assert "add_idx:md_systems.ix_md_system_lig_state" in applied
+        assert "add_idx:md_systems.ix_md_system_lig_pose" in applied
+        assert "add_idx:trajectory_clusters.ix_traj_cluster_run" in applied
         assert detect_schema_drift(engine) == ()
 
         # Second run must be a strict no-op

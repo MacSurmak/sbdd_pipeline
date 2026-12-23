@@ -59,6 +59,7 @@ class PoseTreeSummary:
 
 
 AUTO_EXPAND_LIBRARY_MAX_SUBSTANCES: int = 5
+_SQL_IN_CHUNK_SIZE: int = 900
 
 
 @dataclass(frozen=True, slots=True)
@@ -785,191 +786,277 @@ def create_docking_run(
     return run
 
 
-def _build_substance_summary(
-    session: Session, sub: Substance
-) -> SubstanceTreeSummary:
-    states = session.scalars(
-        select(SubstanceState)
-        .where(SubstanceState.substance_id == sub.id)
-        .order_by(SubstanceState.state_hash.asc())
-    ).all()
-    state_summaries: list[SubstanceStateTreeSummary] = []
-    for st in states:
-        latest_row = session.execute(
+def _chunk_ids(ids: Sequence[int]) -> list[list[int]]:
+    return [
+        list(ids[i : i + _SQL_IN_CHUNK_SIZE])
+        for i in range(0, len(ids), _SQL_IN_CHUNK_SIZE)
+    ]
+
+
+def _load_latest_epik_by_state(
+    session: Session, state_ids: Sequence[int]
+) -> dict[int, tuple[float, float, float]]:
+    latest: dict[int, tuple[int, float, float, float]] = {}
+    for chunk in _chunk_ids(state_ids):
+        rows = session.execute(
             select(
+                EpikRunState.substance_state_id,
+                EpikRunState.id,
                 EpikRun.target_ph,
                 EpikRunState.state_penalty,
                 EpikRunState.population_pct,
             )
             .join(EpikRun, EpikRun.id == EpikRunState.epik_run_id)
-            .where(EpikRunState.substance_state_id == st.id)
-            .order_by(EpikRunState.id.desc())
-            .limit(1)
-        ).first()
-        pose_rows = session.execute(
+            .where(EpikRunState.substance_state_id.in_(chunk))
+        ).all()
+        for sid, ers_id, ph, pen, pop in rows:
+            sid_int = int(sid)
+            ers_int = int(ers_id)
+            prev = latest.get(sid_int)
+            if prev is None or ers_int > prev[0]:
+                latest[sid_int] = (ers_int, float(ph), float(pen), float(pop))
+    return {sid: (ph, pen, pop) for sid, (_eid, ph, pen, pop) in latest.items()}
+
+
+def _load_pose_labels_by_state(
+    session: Session, state_ids: Sequence[int]
+) -> dict[int, tuple[str, ...]]:
+    grouped: dict[int, list[str]] = {}
+    for chunk in _chunk_ids(state_ids):
+        rows = session.execute(
             select(
+                StructuralPose.substance_state_id,
                 StructuralPose.name,
                 StructuralPose.origin,
                 StructuralPose.state,
                 ReceptorFrame.name,
             )
             .join(ReceptorFrame, ReceptorFrame.id == StructuralPose.receptor_frame_id)
-            .where(StructuralPose.substance_state_id == st.id)
+            .where(StructuralPose.substance_state_id.in_(chunk))
             .order_by(StructuralPose.name.asc())
         ).all()
-        pose_labels = tuple(
-            f"{p_name} ({p_origin}, state={p_state}) in {frame_name}"
-            for p_name, p_origin, p_state, frame_name in pose_rows
-        )
-        state_summaries.append(
-            SubstanceStateTreeSummary(
-                state_hash=st.state_hash,
-                state=st.state,
-                formal_charge=st.formal_charge,
-                isomeric_smiles=st.isomeric_smiles,
-                forcefield=st.forcefield,
-                charge_method=st.charge_method,
-                has_topology=bool(st.mol2_artifact_key and st.frcmod_artifact_key),
-                epik_target_ph=(
-                    float(latest_row[0]) if latest_row is not None else None
-                ),
-                epik_penalty=(
-                    float(latest_row[1]) if latest_row is not None else None
-                ),
-                epik_pop_pct=(
-                    float(latest_row[2]) if latest_row is not None else None
-                ),
-                pose_labels=pose_labels,
+        for sid, p_name, p_origin, p_state, frame_name in rows:
+            grouped.setdefault(int(sid), []).append(
+                f"{p_name} ({p_origin}, state={p_state}) in {frame_name}"
+            )
+    return {sid: tuple(labels) for sid, labels in grouped.items()}
+
+
+def _build_substance_summaries_bulk(
+    session: Session, substances: Sequence[Substance]
+) -> tuple[SubstanceTreeSummary, ...]:
+    """Builds SubstanceTreeSummary tuples in O(1) batched SQL queries (zero N+1)."""
+    if not substances:
+        return ()
+    sub_ids = list(dict.fromkeys(sub.id for sub in substances))
+    states_by_sub: dict[int, list[SubstanceState]] = {}
+    all_state_ids: list[int] = []
+    for chunk in _chunk_ids(sub_ids):
+        chunk_states = session.scalars(
+            select(SubstanceState)
+            .where(SubstanceState.substance_id.in_(chunk))
+            .order_by(SubstanceState.substance_id.asc(), SubstanceState.state_hash.asc())
+        ).all()
+        for st in chunk_states:
+            states_by_sub.setdefault(st.substance_id, []).append(st)
+            all_state_ids.append(st.id)
+
+    epik_by_state = _load_latest_epik_by_state(session, all_state_ids)
+    poses_by_state = _load_pose_labels_by_state(session, all_state_ids)
+
+    summaries: list[SubstanceTreeSummary] = []
+    for sub in substances:
+        state_summaries: list[SubstanceStateTreeSummary] = []
+        for st in states_by_sub.get(sub.id, ()):
+            epik_info = epik_by_state.get(st.id)
+            state_summaries.append(
+                SubstanceStateTreeSummary(
+                    state_hash=st.state_hash,
+                    state=st.state,
+                    formal_charge=st.formal_charge,
+                    isomeric_smiles=st.isomeric_smiles,
+                    forcefield=st.forcefield,
+                    charge_method=st.charge_method,
+                    has_topology=bool(st.mol2_artifact_key and st.frcmod_artifact_key),
+                    epik_target_ph=epik_info[0] if epik_info is not None else None,
+                    epik_penalty=epik_info[1] if epik_info is not None else None,
+                    epik_pop_pct=epik_info[2] if epik_info is not None else None,
+                    pose_labels=poses_by_state.get(st.id, ()),
+                )
+            )
+        summaries.append(
+            SubstanceTreeSummary(
+                substance_id=sub.id,
+                name=sub.name,
+                inchikey=sub.inchikey,
+                smiles=sub.smiles,
+                substance_type=sub.substance_type,
+                state=sub.state,
+                states=tuple(state_summaries),
             )
         )
-    return SubstanceTreeSummary(
-        substance_id=sub.id,
-        name=sub.name,
-        inchikey=sub.inchikey,
-        smiles=sub.smiles,
-        substance_type=sub.substance_type,
-        state=sub.state,
-        states=tuple(state_summaries),
+    return tuple(summaries)
+
+
+def _build_substance_summary(
+    session: Session, sub: Substance
+) -> SubstanceTreeSummary:
+    return _build_substance_summaries_bulk(session, [sub])[0]
+
+
+def _load_md_system_aux_bulk(
+    session: Session, systems: Sequence[MdSystem]
+) -> tuple[
+    dict[int, str],
+    dict[int, tuple[str, ...]],
+    dict[int, tuple[TrajectoryReplicateSummary, ...]],
+    dict[int, tuple[MmpbsaReplicateSummary, ...]],
+    dict[int, tuple[ClusteringRunSummary, ...]],
+]:
+    sys_ids = [s.id for s in systems]
+    lig_state_ids = list(
+        dict.fromkeys(s.ligand_state_id for s in systems if s.ligand_state_id is not None)
     )
-
-
-def _build_md_system_summary(
-    session: Session, sys_obj: MdSystem
-) -> MdSystemTreeSummary:
-    ligand_desc: str | None = None
-    if sys_obj.ligand_state_id is not None:
-        lig_row = session.execute(
+    lig_desc_by_state: dict[int, str] = {}
+    if lig_state_ids:
+        for sid, sub_name, state_hash, formal_charge in session.execute(
             select(
+                SubstanceState.id,
                 Substance.name,
                 SubstanceState.state_hash,
                 SubstanceState.formal_charge,
             )
             .join(Substance, Substance.id == SubstanceState.substance_id)
-            .where(SubstanceState.id == sys_obj.ligand_state_id)
-        ).first()
-        if lig_row is not None:
-            sub_name, state_hash, formal_charge = lig_row
-            q_str = f"q={formal_charge:+d}" if formal_charge != 0 else "neutral"
-            ligand_desc = f"{sub_name} ({state_hash[:8]}, {q_str})"
+            .where(SubstanceState.id.in_(lig_state_ids))
+        ).all():
+            q_str = f"q={int(formal_charge):+d}" if int(formal_charge) != 0 else "neutral"
+            lig_desc_by_state[int(sid)] = f"{sub_name} ({str(state_hash)[:8]}, {q_str})"
 
-    cofactor_names = tuple(
-        session.scalars(
-            select(StructuralPose.name)
-            .join(
-                md_system_cofactors,
-                md_system_cofactors.c.structural_pose_id == StructuralPose.id,
-            )
-            .where(md_system_cofactors.c.md_system_id == sys_obj.id)
-            .order_by(StructuralPose.name.asc())
-        ).all()
-    )
+    cof_grouped: dict[int, list[str]] = {}
+    for mid, cname in session.execute(
+        select(md_system_cofactors.c.md_system_id, StructuralPose.name)
+        .join(
+            StructuralPose,
+            StructuralPose.id == md_system_cofactors.c.structural_pose_id,
+        )
+        .where(md_system_cofactors.c.md_system_id.in_(sys_ids))
+        .order_by(StructuralPose.name.asc())
+    ).all():
+        cof_grouped.setdefault(int(mid), []).append(str(cname))
 
-    chunks = session.scalars(
+    chunks_by_sys_rep: dict[int, dict[int, list[TrajectoryChunk]]] = {}
+    for ch in session.scalars(
         select(TrajectoryChunk)
-        .where(TrajectoryChunk.md_system_id == sys_obj.id)
-        .order_by(TrajectoryChunk.replicate.asc(), TrajectoryChunk.chunk_index.asc())
-    ).all()
-    chunks_by_rep: dict[int, list[TrajectoryChunk]] = {}
-    for ch in chunks:
-        chunks_by_rep.setdefault(ch.replicate, []).append(ch)
-    traj_summaries: list[TrajectoryReplicateSummary] = []
-    for rep in sorted(chunks_by_rep):
-        rep_chunks = chunks_by_rep[rep]
-        total_ns = max((c.end_ns for c in rep_chunks), default=0.0)
-        traj_summaries.append(
+        .where(TrajectoryChunk.md_system_id.in_(sys_ids))
+        .order_by(
+            TrajectoryChunk.md_system_id.asc(),
+            TrajectoryChunk.replicate.asc(),
+            TrajectoryChunk.chunk_index.asc(),
+        )
+    ).all():
+        chunks_by_sys_rep.setdefault(ch.md_system_id, {}).setdefault(
+            ch.replicate, []
+        ).append(ch)
+    traj_by_sys: dict[int, tuple[TrajectoryReplicateSummary, ...]] = {}
+    for mid, rep_map in chunks_by_sys_rep.items():
+        traj_by_sys[mid] = tuple(
             TrajectoryReplicateSummary(
                 replicate=rep,
                 chunk_count=len(rep_chunks),
-                total_ns=float(total_ns),
+                total_ns=float(max((c.end_ns for c in rep_chunks), default=0.0)),
                 latest_status=rep_chunks[-1].status,
             )
+            for rep, rep_chunks in sorted(rep_map.items())
         )
 
-    mmpbsa_rows = session.scalars(
+    mmpbsa_grouped: dict[int, list[MmpbsaReplicateSummary]] = {}
+    for m in session.scalars(
         select(MmpbsaReplicate)
-        .where(MmpbsaReplicate.md_system_id == sys_obj.id)
-        .order_by(MmpbsaReplicate.replicate.asc())
-    ).all()
-    mmpbsa_summaries = tuple(
-        MmpbsaReplicateSummary(
-            replicate=m.replicate,
-            delta_g_mean=float(m.delta_g_mean),
-            delta_g_sem=float(m.delta_g_sem),
-        )
-        for m in mmpbsa_rows
-    )
-
-    clustering_rows = session.scalars(
-        select(ClusteringRun)
-        .options(selectinload(ClusteringRun.clusters))
-        .where(ClusteringRun.md_system_id == sys_obj.id)
-        .order_by(ClusteringRun.created_at.asc())
-    ).all()
-    clustering_summaries = tuple(
-        ClusteringRunSummary(
-            name=cr.name,
-            algorithm=cr.algorithm,
-            feature_group=cr.feature_group,
-            align_group=cr.align_group,
-            clusters=tuple(
-                ClusterBasinSummary(
-                    cluster_rank=cl.cluster_rank,
-                    population_fraction=float(cl.population_fraction),
-                    frame_count=cl.frame_count,
-                    medoid_replicate=cl.medoid_replicate,
-                    medoid_time_ns=float(cl.medoid_time_ns),
-                )
-                for cl in sorted(cr.clusters, key=lambda item: item.cluster_rank)
-            ),
-        )
-        for cr in clustering_rows
-    )
-
-    frame_name = str(
-        session.scalar(
-            select(ReceptorFrame.name).where(
-                ReceptorFrame.id == sys_obj.receptor_frame_id
+        .where(MmpbsaReplicate.md_system_id.in_(sys_ids))
+        .order_by(MmpbsaReplicate.md_system_id.asc(), MmpbsaReplicate.replicate.asc())
+    ).all():
+        mmpbsa_grouped.setdefault(m.md_system_id, []).append(
+            MmpbsaReplicateSummary(
+                replicate=m.replicate,
+                delta_g_mean=float(m.delta_g_mean),
+                delta_g_sem=float(m.delta_g_sem),
             )
         )
-        or ""
+
+    clust_grouped: dict[int, list[ClusteringRunSummary]] = {}
+    for cr in session.scalars(
+        select(ClusteringRun)
+        .options(selectinload(ClusteringRun.clusters))
+        .where(ClusteringRun.md_system_id.in_(sys_ids))
+        .order_by(ClusteringRun.md_system_id.asc(), ClusteringRun.created_at.asc())
+    ).all():
+        clust_grouped.setdefault(cr.md_system_id, []).append(
+            ClusteringRunSummary(
+                name=cr.name,
+                algorithm=cr.algorithm,
+                feature_group=cr.feature_group,
+                align_group=cr.align_group,
+                clusters=tuple(
+                    ClusterBasinSummary(
+                        cluster_rank=cl.cluster_rank,
+                        population_fraction=float(cl.population_fraction),
+                        frame_count=cl.frame_count,
+                        medoid_replicate=cl.medoid_replicate,
+                        medoid_time_ns=float(cl.medoid_time_ns),
+                    )
+                    for cl in sorted(cr.clusters, key=lambda item: item.cluster_rank)
+                ),
+            )
+        )
+
+    return (
+        lig_desc_by_state,
+        {k: tuple(v) for k, v in cof_grouped.items()},
+        traj_by_sys,
+        {k: tuple(v) for k, v in mmpbsa_grouped.items()},
+        {k: tuple(v) for k, v in clust_grouped.items()},
     )
 
-    return MdSystemTreeSummary(
-        system_id=sys_obj.id,
-        name=sys_obj.name,
-        state=sys_obj.state,
-        frame_name=frame_name,
-        ligand_desc=ligand_desc,
-        cofactor_names=cofactor_names,
-        membrane=bool(sys_obj.membrane),
-        epik_state_penalty=sys_obj.epik_state_penalty,
-        prime_mmgbsa_dg=sys_obj.prime_mmgbsa_dg,
-        prime_lig_strain=sys_obj.prime_lig_strain,
-        prime_total_dg=sys_obj.prime_total_dg,
-        trajectories=tuple(traj_summaries),
-        mmpbsa_replicates=mmpbsa_summaries,
-        clustering_runs=clustering_summaries,
-    )
+
+def _build_md_system_summaries_bulk(
+    session: Session,
+    systems: Sequence[MdSystem],
+    *,
+    frame_names_by_id: dict[int, str],
+) -> dict[int, MdSystemTreeSummary]:
+    """Builds MdSystemTreeSummary map in O(1) batched SQL queries (zero N+1)."""
+    if not systems:
+        return {}
+    (
+        lig_desc_by_state,
+        cof_by_sys,
+        traj_by_sys,
+        mmpbsa_by_sys,
+        clust_by_sys,
+    ) = _load_md_system_aux_bulk(session, systems)
+    return {
+        sys_obj.id: MdSystemTreeSummary(
+            system_id=sys_obj.id,
+            name=sys_obj.name,
+            state=sys_obj.state,
+            frame_name=frame_names_by_id.get(sys_obj.receptor_frame_id, ""),
+            ligand_desc=(
+                lig_desc_by_state.get(sys_obj.ligand_state_id)
+                if sys_obj.ligand_state_id is not None
+                else None
+            ),
+            cofactor_names=cof_by_sys.get(sys_obj.id, ()),
+            membrane=bool(sys_obj.membrane),
+            epik_state_penalty=sys_obj.epik_state_penalty,
+            prime_mmgbsa_dg=sys_obj.prime_mmgbsa_dg,
+            prime_lig_strain=sys_obj.prime_lig_strain,
+            prime_total_dg=sys_obj.prime_total_dg,
+            trajectories=traj_by_sys.get(sys_obj.id, ()),
+            mmpbsa_replicates=mmpbsa_by_sys.get(sys_obj.id, ()),
+            clustering_runs=clust_by_sys.get(sys_obj.id, ()),
+        )
+        for sys_obj in systems
+    }
 
 
 def _build_docking_run_summaries(session: Session) -> tuple[DockingRunSummary, ...]:
@@ -1100,6 +1187,14 @@ def query_project_tree_snapshot(
         )
         .order_by(Target.name.asc())
     ).all()
+    frame_names_by_id: dict[int, str] = {
+        f.id: f.name for t in target_rows for f in t.frames
+    }
+    all_systems = [s for t in target_rows for s in t.md_systems]
+    sys_summaries_by_id = _build_md_system_summaries_bulk(
+        session, all_systems, frame_names_by_id=frame_names_by_id
+    )
+
     targets: list[TargetTreeSummary] = []
     for t in target_rows:
         frames: list[FrameTreeSummary] = []
@@ -1131,7 +1226,7 @@ def query_project_tree_snapshot(
                 )
             )
         md_systems = tuple(
-            _build_md_system_summary(session, s)
+            sys_summaries_by_id[s.id]
             for s in sorted(t.md_systems, key=lambda item: item.name)
         )
         targets.append(
@@ -1173,9 +1268,7 @@ def query_project_tree_snapshot(
                 .where(library_substances.c.library_id == lib.id)
                 .order_by(Substance.name.asc())
             ).all()
-            expanded_subs = tuple(
-                _build_substance_summary(session, s) for s in lib_sub_rows
-            )
+            expanded_subs = _build_substance_summaries_bulk(session, lib_sub_rows)
         else:
             expanded_subs = ()
         libraries.append(
@@ -1200,8 +1293,8 @@ def query_project_tree_snapshot(
         .where(Substance.id.in_(structural_sub_ids_stmt))
         .order_by(Substance.name.asc())
     ).all()
-    structural_substances = tuple(
-        _build_substance_summary(session, s) for s in structural_subs_rows
+    structural_substances = _build_substance_summaries_bulk(
+        session, structural_subs_rows
     )
 
     docking_runs = _build_docking_run_summaries(session)

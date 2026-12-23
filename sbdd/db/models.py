@@ -79,6 +79,7 @@ md_system_cofactors: Final[Table] = Table(
         ForeignKey("structural_poses.id", ondelete="CASCADE"),
         primary_key=True,
     ),
+    Index("ix_md_system_cofactor_pose", "structural_pose_id"),
 )
 
 
@@ -147,6 +148,7 @@ class ReceptorFrame(Base):
     """Specific 3D conformation of a Target (crystal, healed, NMR, MD medoid)."""
 
     __tablename__ = "receptor_frames"
+    __table_args__ = (Index("ix_receptor_frame_target", "target_id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     target_id: Mapped[int] = mapped_column(
@@ -474,6 +476,7 @@ class DockingPose(Base):
             "mode_index",
         ),
         Index("ix_docking_pose_sub", "substance_id"),
+        Index("ix_docking_pose_state", "substance_state_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -620,6 +623,8 @@ class MdSystem(Base):
     __table_args__ = (
         Index("ix_md_system_target", "target_id"),
         Index("ix_md_system_frame", "receptor_frame_id"),
+        Index("ix_md_system_lig_state", "ligand_state_id"),
+        Index("ix_md_system_lig_pose", "ligand_pose_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -792,6 +797,7 @@ class TrajectoryCluster(Base):
     """Conformational macro-basin medoid identified within a ClusteringRun."""
 
     __tablename__ = "trajectory_clusters"
+    __table_args__ = (Index("ix_traj_cluster_run", "clustering_run_id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     clustering_run_id: Mapped[int] = mapped_column(

@@ -1002,6 +1002,7 @@ def _build_one_planned_branch(
     store: ArtifactStore,
     *,
     frame: ReceptorFrame,
+    target_name: str,
     sys_obj: MdSystem | None,
     membrane: bool,
     membrane_ppm_type: str | None,
@@ -1111,7 +1112,6 @@ def _build_one_planned_branch(
             )
         )
 
-    target_name = str(session.scalar(select(Target.name).where(Target.id == frame.target_id)) or "unknown")
     b_prefix = f"prep/receptors/{target_name}/{b_frame_name}"
     poses_spec_ref = store.put_bytes(
         f"{b_prefix}/poses_spec.json",
@@ -1159,6 +1159,32 @@ def _plan_receptor_branches(
     planned_sys_names: set[str] = set()
     planned_pose_names: set[str] = set()
 
+    frame_ids = [f.id for f in raw_frames]
+    target_ids = {f.target_id for f in raw_frames}
+    target_names_by_id: dict[int, str] = (
+        {
+            int(tid): str(tname)
+            for tid, tname in session.execute(
+                select(Target.id, Target.name).where(Target.id.in_(target_ids))
+            ).all()
+        }
+        if target_ids
+        else {}
+    )
+    poses_by_frame: dict[int, list[StructuralPose]] = {}
+    if frame_ids:
+        all_poses = session.scalars(
+            select(StructuralPose)
+            .options(
+                joinedload(StructuralPose.substance_state).joinedload(
+                    SubstanceState.substance
+                )
+            )
+            .where(StructuralPose.receptor_frame_id.in_(frame_ids))
+        ).all()
+        for pose in all_poses:
+            poses_by_frame.setdefault(pose.receptor_frame_id, []).append(pose)
+
     for frame in raw_frames:
         resolved_cfg, _ = resolve_effective_config(
             project_cfg, session=session, frame_name=frame.name
@@ -1167,17 +1193,8 @@ def _plan_receptor_branches(
         mem_spec = resolve_frame_membrane(project_dir, frame, session=session)
         membrane = mem_spec.is_membrane
         sys_obj = _get_single_raw_system(session, frame)
-        frame_poses = session.scalars(
-            select(StructuralPose)
-            .options(
-                joinedload(StructuralPose.substance_state).joinedload(
-                    SubstanceState.substance
-                )
-            )
-            .where(StructuralPose.receptor_frame_id == frame.id)
-        ).all()
         ordered_poses = sorted(
-            frame_poses,
+            poses_by_frame.get(frame.id, ()),
             key=lambda p: (0 if p.role == "ligand" else 1, p.name),
         )
         choices_per_pose = _resolve_pose_choices(frame, ordered_poses, states_by_sub_id)
@@ -1194,6 +1211,7 @@ def _plan_receptor_branches(
                     session,
                     store,
                     frame=frame,
+                    target_name=target_names_by_id.get(frame.target_id, "unknown"),
                     sys_obj=sys_obj,
                     membrane=membrane,
                     membrane_ppm_type=mem_spec.preset.ppm_type if mem_spec.preset is not None else None,

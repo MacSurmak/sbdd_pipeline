@@ -497,78 +497,115 @@ def test_prep_summary_table_strictly_suppresses_empty_optional_columns() -> None
     assert "-60.12" in out_holo
 
 
+def _seed_perf_tree_data(
+    s: Session,
+    *,
+    n_substances: int,
+    modes_per_sub: int,
+    expected_ready: int,
+    n_systems: int,
+) -> None:
+    art_rec = Artifact(
+        key="receptors/t1/f1.pdb",
+        sha256="a" * 64,
+        size_bytes=100,
+        kind="receptor_pdb",
+    )
+    art_pose = Artifact(
+        key="docking/cache/f1/poses.sdf",
+        sha256="b" * 64,
+        size_bytes=200,
+        kind="docked_poses_sdf",
+    )
+    s.add_all([art_rec, art_pose])
+    s.flush()
+
+    target = Target(name="T1")
+    s.add(target)
+    s.flush()
+
+    frame = ReceptorFrame(
+        target_id=target.id,
+        name="T1_f1",
+        source_type="crystal",
+        state="ready",
+        artifact_key=art_rec.key,
+    )
+    lib = Library(name="big_lib")
+    run = DockingRun(name="big_screen", mode="screening")
+    s.add_all([frame, lib, run])
+    s.flush()
+
+    for i in range(n_substances):
+        sub = Substance(
+            inchikey=f"SUB{i:011d}-UHFFFAOYSA-N",
+            smiles="C",
+            name=f"mol_{i:03d}",
+            res_name="LIG",
+            state="ready" if i < expected_ready else "raw",
+            artifact_key=art_pose.key,
+            sdf_sha256="c" * 64,
+        )
+        s.add(sub)
+        s.flush()
+        s.execute(insert(library_substances).values(library_id=lib.id, substance_id=sub.id))
+        st = SubstanceState(
+            substance_id=sub.id,
+            state_hash=f"statehash{i:055d}",
+            isomeric_smiles="C",
+            formal_charge=0,
+            state="ready" if i < expected_ready else "raw",
+            sdf_artifact_key=art_pose.key,
+        )
+        s.add(st)
+        s.flush()
+        if i < n_systems:
+            s.add(
+                MdSystem(
+                    target_id=target.id,
+                    receptor_frame_id=frame.id,
+                    ligand_state_id=st.id,
+                    name=f"sys_{i:02d}",
+                    state="raw",
+                )
+            )
+        for m_idx in range(1, modes_per_sub + 1):
+            dp = DockingPose(
+                receptor_frame_id=frame.id,
+                substance_id=sub.id,
+                engine="unidock",
+                param_hash="d" * 64,
+                mode_index=m_idx,
+                vina_affinity=-8.0 + 0.1 * m_idx,
+                artifact_key=art_pose.key,
+            )
+            s.add(dp)
+            s.flush()
+            s.add(DockingRunPose(docking_run_id=run.id, docking_pose_id=dp.id))
+
+
 def test_project_tree_snapshot_avoids_n_plus_one_on_large_runs_and_libraries(
     tmp_path: Path,
 ) -> None:
-    """Verifies `query_project_tree_snapshot` uses O(1) SQL aggregations with zero N+1 hydration."""
+    """Verifies `query_project_tree_snapshot` uses O(1) SQL queries for both collapsed and expanded trees."""
     db_path = tmp_path / "perf_tree.db"
     engine, factory = init_project_db(db_path, create_if_missing=True)
     n_substances = 25
     modes_per_sub = 4
     expected_ready = 20
     expected_raw = n_substances - expected_ready
-    max_allowed_queries = 25
+    n_systems = 5
+    max_allowed_queries = 30
 
     try:
         with session_scope(factory) as s:
-            art_rec = Artifact(
-                key="receptors/t1/f1.pdb",
-                sha256="a" * 64,
-                size_bytes=100,
-                kind="receptor_pdb",
+            _seed_perf_tree_data(
+                s,
+                n_substances=n_substances,
+                modes_per_sub=modes_per_sub,
+                expected_ready=expected_ready,
+                n_systems=n_systems,
             )
-            art_pose = Artifact(
-                key="docking/cache/f1/poses.sdf",
-                sha256="b" * 64,
-                size_bytes=200,
-                kind="docked_poses_sdf",
-            )
-            s.add_all([art_rec, art_pose])
-            s.flush()
-
-            target = Target(name="T1")
-            s.add(target)
-            s.flush()
-
-            frame = ReceptorFrame(
-                target_id=target.id,
-                name="T1_f1",
-                source_type="crystal",
-                state="ready",
-                artifact_key=art_rec.key,
-            )
-            lib = Library(name="big_lib")
-            run = DockingRun(name="big_screen", mode="screening")
-            s.add_all([frame, lib, run])
-            s.flush()
-
-            for i in range(n_substances):
-                sub = Substance(
-                    inchikey=f"AAAAAAAAAAAAAAAAAAAAAAAAAA{chr(65 + (i % 26))}"[:27],
-                    smiles="C",
-                    name=f"mol_{i:03d}",
-                    res_name="LIG",
-                    state="ready" if i < expected_ready else "raw",
-                    artifact_key=art_pose.key,
-                    sdf_sha256="c" * 64,
-                )
-                sub.inchikey = f"SUB{i:011d}-UHFFFAOYSA-N"
-                s.add(sub)
-                s.flush()
-                s.execute(insert(library_substances).values(library_id=lib.id, substance_id=sub.id))
-                for m_idx in range(1, modes_per_sub + 1):
-                    dp = DockingPose(
-                        receptor_frame_id=frame.id,
-                        substance_id=sub.id,
-                        engine="unidock",
-                        param_hash="d" * 64,
-                        mode_index=m_idx,
-                        vina_affinity=-8.0 + 0.1 * m_idx,
-                        artifact_key=art_pose.key,
-                    )
-                    s.add(dp)
-                    s.flush()
-                    s.add(DockingRunPose(docking_run_id=run.id, docking_pose_id=dp.id))
 
         executed_stmts: list[str] = []
 
@@ -586,10 +623,16 @@ def test_project_tree_snapshot_avoids_n_plus_one_on_large_runs_and_libraries(
         try:
             with session_scope(factory) as s:
                 snap = query_project_tree_snapshot(s)
+            collapsed_queries = len(executed_stmts)
+            executed_stmts.clear()
+            with session_scope(factory) as s:
+                expanded_snap = query_project_tree_snapshot(s, library_filter="big_lib")
+            expanded_queries = len(executed_stmts)
         finally:
             event.remove(engine, "before_cursor_execute", _count_sql)
 
-        assert len(executed_stmts) <= max_allowed_queries
+        assert collapsed_queries <= max_allowed_queries
+        assert expanded_queries <= max_allowed_queries
         assert len(snap.docking_runs) == 1
         assert snap.docking_runs[0].pose_count == n_substances * modes_per_sub
         assert snap.docking_runs[0].substance_count == n_substances
@@ -601,5 +644,7 @@ def test_project_tree_snapshot_avoids_n_plus_one_on_large_runs_and_libraries(
         assert snap.libraries[0].raw_count == expected_raw
         assert snap.libraries[0].substances == ()
         assert snap.libraries[0].docking_evals[0].mode_count == n_substances * modes_per_sub
+        assert len(expanded_snap.libraries[0].substances) == n_substances
+        assert len(expanded_snap.targets[0].md_systems) == n_systems
     finally:
         engine.dispose()

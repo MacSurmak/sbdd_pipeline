@@ -70,7 +70,7 @@ def _build_add_column_sql(engine: Engine, table: Table, col_name: str) -> str:
 
 
 def detect_schema_drift(engine: Engine) -> tuple[str, ...]:
-    """Returns missing tables or columns relative to SQLAlchemy `Base.metadata`."""
+    """Returns missing tables, columns, or indexes relative to SQLAlchemy `Base.metadata`."""
     insp = inspect(engine)
     existing_tables = set(insp.get_table_names())
     drift: list[str] = []
@@ -100,7 +100,8 @@ def run_migrations(engine: Engine) -> tuple[str, ...]:
       2. Ensures `schema_migrations` audit table exists.
       3. Adds any missing additive (nullable or scalar-defaulted) columns via
          dialect-safe `ALTER TABLE ... ADD COLUMN` and records each migration ID.
-      4. Fails loudly if a missing column is non-nullable without a safe default.
+      4. Creates any missing ORM indexes idempotently (`checkfirst=True`).
+      5. Fails loudly if a missing column is non-nullable without a safe default.
     """
     Base.metadata.create_all(engine)
 
@@ -124,17 +125,10 @@ def run_migrations(engine: Engine) -> tuple[str, ...]:
                 pending_indexes.append((f"add_idx:{table.name}.{idx.name}", idx))
 
     applied: list[str] = []
-    record_sql = (
-        text(
-            f"INSERT OR REPLACE INTO {SCHEMA_MIGRATIONS_TABLE} (id, applied_at) "
-            "VALUES (:mig_id, :applied_at)"
-        )
-        if engine.dialect.name == "sqlite"
-        else text(
-            f"INSERT INTO {SCHEMA_MIGRATIONS_TABLE} (id, applied_at) "
-            "VALUES (:mig_id, :applied_at) "
-            "ON CONFLICT (id) DO UPDATE SET applied_at = EXCLUDED.applied_at"
-        )
+    record_sql = text(
+        f"INSERT INTO {SCHEMA_MIGRATIONS_TABLE} (id, applied_at) "
+        "VALUES (:mig_id, :applied_at) "
+        "ON CONFLICT (id) DO UPDATE SET applied_at = EXCLUDED.applied_at"
     )
     with engine.begin() as conn:
         _ensure_migrations_table(conn)

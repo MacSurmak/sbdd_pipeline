@@ -328,9 +328,19 @@ def resolve_frame_membrane(
     session: Session | None = None,
 ) -> ResolvedMembraneSpec:
     """Resolves membrane preset + topology for a ReceptorFrame (inheriting from its Target)."""
-    target: Target | None = (
-        session.get(Target, frame.target_id) if session is not None else frame.target
+    needs_target = (
+        frame.membrane_preset is None
+        or frame.membrane_chains is None
+        or frame.membrane_topo is None
     )
+    target: Target | None = None
+    if needs_target:
+        if session is None:
+            raise ConfigurationError(
+                f"Cannot inherit membrane settings for ReceptorFrame '{frame.name}' "
+                "without an active database session."
+            )
+        target = session.get(Target, frame.target_id)
     preset_name = (
         frame.membrane_preset
         if frame.membrane_preset is not None
