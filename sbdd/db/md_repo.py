@@ -135,6 +135,23 @@ def list_completed_trajectory_chunks(
     )
 
 
+def has_completed_trajectory_chunks(
+    session: DbSession,
+    *,
+    md_system_id: int,
+) -> bool:
+    """Returns True if any replicate of `md_system_id` has a completed TrajectoryChunk row."""
+    stmt = (
+        select(TrajectoryChunk.id)
+        .where(
+            TrajectoryChunk.md_system_id == md_system_id,
+            TrajectoryChunk.status == "completed",
+        )
+        .limit(1)
+    )
+    return session.execute(stmt).scalar_one_or_none() is not None
+
+
 def upsert_trajectory_chunk(
     session: DbSession,
     *,

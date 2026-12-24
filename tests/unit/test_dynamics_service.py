@@ -27,6 +27,7 @@ from sbdd.db import (
     Target,
     TrajectoryChunk,
     init_project_db,
+    open_project_db,
     session_scope,
 )
 from sbdd.domain.errors import OrchestrationError, SubprocessExecutionError
@@ -759,3 +760,127 @@ def test_md_gpu_sharding_default_exclusive_and_non_divisor_fail_fast(tmp_path: P
     )
     with pytest.raises(ValueError, match="must evenly divide"):
         run_dynamics(proj_bad, store_bad, pipe_bad, dry_run=True)
+
+
+def test_scientific_hashes_ignore_hardware_scheduling_fields(tmp_path: Path) -> None:
+    """Changing cpus, jobs_per_gpu (gpu_shards), or maxwarn must NEVER change equil/chunk hashes."""
+    for sub in ("run_a", "run_b"):
+        (tmp_path / sub).mkdir()
+    proj_a, store_a, pipe_a = _seed_ready_project(
+        tmp_path / "run_a", replicates=1, total_time_ns=10.0, chunk_size_ns=10.0, membrane=False
+    )
+    proj_b, store_b, pipe_b = _seed_ready_project(
+        tmp_path / "run_b", replicates=1, total_time_ns=10.0, chunk_size_ns=10.0, membrane=False
+    )
+    cfg_b = proj_b / "project.yaml"
+    cfg_b.write_text(
+        cfg_b.read_text(encoding="utf-8").replace(
+            "  replicates: 1\n",
+            "  replicates: 1\n  cpus: 12\n  jobs_per_gpu: 1\n",
+        ),
+        encoding="utf-8",
+    )
+
+    slurm_a = SlurmEngine(process_runner=_FakeSbatchRunner(), cluster_config=pipe_a.slurm)
+    slurm_b = SlurmEngine(process_runner=_FakeSbatchRunner(), cluster_config=pipe_b.slurm)
+    res_a = run_dynamics(proj_a, store_a, pipe_a, slurm_engine=slurm_a, maxwarn="0")
+    res_b = run_dynamics(proj_b, store_b, pipe_b, slurm_engine=slurm_b, maxwarn="1")
+    assert [s.task_id for s in res_a.submitted_jobs] == [s.task_id for s in res_b.submitted_jobs]
+
+
+def test_split_equilibration_guard_and_prior_manifest_reuse(tmp_path: Path) -> None:
+    """Reuses completed prior-manifest equilibration and fails fast rather than mixing equilibrations."""
+    proj_dir, store, pipeline_cfg = _seed_ready_project(
+        tmp_path, replicates=2, total_time_ns=10.0, chunk_size_ns=10.0, membrane=False
+    )
+    old_prefix = "systems/ryr2_lig1/md/equil/legacyhash01"
+    for name in ("eq_final.gro", "eq_final.cpt", "eq_final.tpr"):
+        store.put_bytes(f"{old_prefix}/{name}", b"equil-data", overwrite=True)
+    receipt_key = f"{old_prefix}/equil_ryr2_lig1_legacy01_result.json"
+    dummy_sha = "0" * 64
+    receipt = {
+        "task_id": "equil_ryr2_lig1_legacy01",
+        "stage": "md_run",
+        "engine": "gromacs_equil",
+        "param_hash": "a" * 64,
+        "status": "succeeded",
+        "exit_code": 0,
+        "duration_seconds": 12.5,
+        "outputs": [
+            {
+                "logical_name": "eq_final_gro",
+                "artifact_key": f"{old_prefix}/eq_final.gro",
+                "sha256": dummy_sha,
+                "size_bytes": 10,
+                "kind": "gro",
+            },
+            {
+                "logical_name": "eq_final_cpt",
+                "artifact_key": f"{old_prefix}/eq_final.cpt",
+                "sha256": dummy_sha,
+                "size_bytes": 10,
+                "kind": "cpt",
+            },
+            {
+                "logical_name": "eq_final_tpr",
+                "artifact_key": f"{old_prefix}/eq_final.tpr",
+                "sha256": dummy_sha,
+                "size_bytes": 10,
+                "kind": "tpr",
+            },
+        ],
+    }
+    store.put_bytes(receipt_key, json.dumps(receipt).encode("utf-8"), overwrite=True)
+    manifest_data = {
+        "equil_tasks": [
+            {
+                "task_id": "equil_ryr2_lig1_legacy01",
+                "md_system_id": 1,
+                "system_name": "ryr2_lig1",
+                "replicate": None,
+                "receipt_key": receipt_key,
+            }
+        ],
+        "chunk_tasks": [],
+    }
+    manifest_path = proj_dir / "dynamics_manifest.json"
+    manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+    fake_runner = _FakeSbatchRunner()
+    slurm = SlurmEngine(process_runner=fake_runner, cluster_config=pipeline_cfg.slurm)
+    res = run_dynamics(proj_dir, store, pipeline_cfg, slurm_engine=slurm)
+    assert res.total_equil_tasks == 0
+    expected_chunks = 2
+    assert res.total_chunk_tasks == expected_chunks
+
+    # Second restart after manifest overwrite still finds the promoted canonical equilibration.
+    res_second = run_dynamics(proj_dir, store, pipeline_cfg, dry_run=True)
+    assert res_second.total_equil_tasks == 0
+
+    # Separate project with completed chunk in DB but missing equilibration must fail fast.
+    guard_root = tmp_path / "guard"
+    guard_root.mkdir()
+    proj_guard, store_guard, pipe_guard = _seed_ready_project(
+        guard_root, replicates=2, total_time_ns=10.0, chunk_size_ns=10.0, membrane=False
+    )
+    db_engine, factory = open_project_db(proj_guard, create_if_missing=False)
+    try:
+        with session_scope(factory) as session:
+            session.add(
+                TrajectoryChunk(
+                    md_system_id=1,
+                    replicate=1,
+                    chunk_index=1,
+                    start_ns=0.0,
+                    end_ns=10.0,
+                    status="completed",
+                    tpr_artifact_key=None,
+                    xtc_artifact_key=None,
+                    cpt_artifact_key=None,
+                )
+            )
+    finally:
+        db_engine.dispose()
+
+    with pytest.raises(OrchestrationError, match="Refusing to run a new equilibration"):
+        run_dynamics(proj_guard, store_guard, pipe_guard, dry_run=True)

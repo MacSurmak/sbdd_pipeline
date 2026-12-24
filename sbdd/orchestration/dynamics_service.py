@@ -23,6 +23,7 @@ from sbdd.config.resolver import JsonNode
 from sbdd.db import (
     DbSession,
     MdSystem,
+    has_completed_trajectory_chunks,
     open_project_db,
     list_completed_trajectory_chunks,
     list_system_restraints,
@@ -320,6 +321,97 @@ def resolve_md_gpu_shards(total_gpu_shards: int, jobs_per_gpu: int) -> int:
     return total_gpu_shards // jobs_per_gpu
 
 
+class _EquilScientificHashPayload(BaseModel):
+    """Hardware-independent scientific identity for shared equilibration caching."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    sys_name: str
+    water: str
+    posre_count: int
+    mdp_params: GromacsMdpParams
+
+
+class _ChunkScientificHashPayload(BaseModel):
+    """Hardware-independent scientific identity for one production MD chunk."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    sys_name: str
+    water: str
+    chunk_ns: float
+    chunk_idx: int
+    posre_count: int
+    mdp_params: GromacsMdpParams
+
+
+def _compute_equil_scientific_hash(eq_cfg: GromacsEquilTaskConfig) -> str:
+    """Computes a hardware-independent scientific cache hash for shared equilibration."""
+    return compute_param_hash(
+        _EquilScientificHashPayload(
+            sys_name=eq_cfg.sys_name,
+            water=eq_cfg.water,
+            posre_count=eq_cfg.posre_count,
+            mdp_params=eq_cfg.mdp_params,
+        )
+    )
+
+
+def _compute_chunk_scientific_hash(chunk_cfg: GromacsProdChunkTaskConfig) -> str:
+    """Computes a hardware-independent scientific cache hash for one production MD chunk."""
+    return compute_param_hash(
+        _ChunkScientificHashPayload(
+            sys_name=chunk_cfg.sys_name,
+            water=chunk_cfg.water,
+            chunk_ns=chunk_cfg.chunk_ns,
+            chunk_idx=chunk_cfg.chunk_idx,
+            posre_count=chunk_cfg.posre_count,
+            mdp_params=chunk_cfg.mdp_params,
+        )
+    )
+
+
+def _promote_equil_triplet(
+    store: ArtifactStore,
+    src_triplet: tuple[str, str, str],
+    dst_triplet: tuple[str, str, str],
+) -> None:
+    """Copies a verified legacy equilibration triplet to the canonical scientific hash prefix."""
+    for src_key, dst_key in zip(src_triplet, dst_triplet, strict=True):
+        if src_key != dst_key and not store.exists(dst_key):
+            store.put_bytes(dst_key, store.read_bytes(src_key), overwrite=False)
+
+
+def _resolve_prior_manifest_equil_triplet(
+    store: ArtifactStore,
+    manifest_path: Path,
+    md_system_id: int,
+) -> tuple[str, str, str] | None:
+    """Reuses a verified completed equilibration triplet from an existing dynamics manifest."""
+    if not manifest_path.is_file():
+        return None
+    manifest = DynamicsManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+    for eq_entry in manifest.equil_tasks:
+        if eq_entry.md_system_id != md_system_id:
+            continue
+        if not store.exists(eq_entry.receipt_key):
+            continue
+        result = TaskResult.model_validate_json(
+            store.read_bytes(eq_entry.receipt_key).decode("utf-8")
+        )
+        if result.status != "succeeded":
+            continue
+        out_by_name = {out.logical_name: out.artifact_key for out in result.outputs}
+        required = ("eq_final_gro", "eq_final_cpt", "eq_final_tpr")
+        if all(name in out_by_name and store.exists(out_by_name[name]) for name in required):
+            return (
+                out_by_name["eq_final_gro"],
+                out_by_name["eq_final_cpt"],
+                out_by_name["eq_final_tpr"],
+            )
+    return None
+
+
 def _build_equil_spec(
     *,
     equil_adapter: EngineAdapter,
@@ -352,7 +444,7 @@ def _build_equil_spec(
         maxwarn=maxwarn,
         mdp_params=mdp_params,
     )
-    eq_hash = compute_param_hash(eq_cfg)
+    eq_hash = _compute_equil_scientific_hash(eq_cfg)
     task_id = f"equil_{sys_obj.name}_{eq_hash[:8]}"
     output_prefix = f"systems/{sys_obj.name}/md/equil/{eq_hash[:12]}"
     receipt_key = f"{output_prefix}/{task_id}_result.json"
@@ -452,7 +544,7 @@ def _build_chunk_spec(
         maxwarn=maxwarn,
         mdp_params=mdp_params,
     )
-    chunk_hash = compute_param_hash(chunk_cfg)
+    chunk_hash = _compute_chunk_scientific_hash(chunk_cfg)
     task_id = f"md_{sys_obj.name}_rep{replicate}_c{chunk_idx:03d}_{chunk_hash[:8]}"
     output_prefix = (
         f"systems/{sys_obj.name}/md/rep_{replicate}/chunk_{chunk_idx:04d}/{chunk_hash[:12]}"
@@ -740,9 +832,11 @@ def _plan_all_systems(
     systems: Sequence[str] | None,
     target: str | None,
     total_gpu_shards: int,
+    manifest_path: Path,
     maxwarn: str | None,
     force: bool,
     urgent: bool,
+    dry_run: bool,
 ) -> tuple[int, list[_PlannedSystem]]:
     ready_systems = _select_ready_systems(session, systems=systems, target=target)
     valid_names = {s.name for s in ready_systems}
@@ -778,6 +872,22 @@ def _plan_all_systems(
             urgent=urgent,
         )
         eq_cached = (not force) and all(store.exists(k) for k in eq_triplet)
+        if not eq_cached and not force:
+            prior_triplet = _resolve_prior_manifest_equil_triplet(
+                store, manifest_path, int(sys_obj.id)
+            )
+            if prior_triplet is not None:
+                if not dry_run:
+                    _promote_equil_triplet(store, prior_triplet, eq_triplet)
+                else:
+                    eq_triplet = prior_triplet
+                eq_cached = True
+        if not eq_cached and not force and has_completed_trajectory_chunks(session, md_system_id=int(sys_obj.id)):
+            raise OrchestrationError(
+                f"Refusing to run a new equilibration for '{sys_obj.name}' while completed "
+                "production chunks already exist from a prior equilibration! "
+                "Re-run with --force to recompute the entire system consistently."
+            )
 
         sys_branches: list[_PlannedBranch] = []
         for rep_idx in range(1, effective_cfg.md.replicates + 1):
@@ -937,9 +1047,11 @@ def run_dynamics(
                 systems=systems,
                 target=target,
                 total_gpu_shards=pipeline_cfg.slurm.gpu_shards,
+                manifest_path=existing_manifest,
                 maxwarn=maxwarn,
                 force=force,
                 urgent=urgent,
+                dry_run=dry_run,
             )
     finally:
         db_engine.dispose()
