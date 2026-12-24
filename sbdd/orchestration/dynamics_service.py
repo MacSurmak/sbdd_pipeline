@@ -707,7 +707,7 @@ def _upload_spec_to_store(store: ArtifactStore, spec: TaskSpec) -> str:
     with tempfile.TemporaryDirectory(prefix="sbdd_dyn_spec_") as tmp_dir:
         tmp_path = Path(tmp_dir) / f"{spec.task_id}.json"
         tmp_path.write_text(spec.model_dump_json(indent=2), encoding="utf-8")
-        store.put_file(spec_key, tmp_path)
+        store.put_file(spec_key, tmp_path, overwrite=True)
     return spec_key
 
 

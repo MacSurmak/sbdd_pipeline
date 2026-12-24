@@ -673,3 +673,29 @@ def test_run_dynamics_auto_reconciles_interrupted_manifest_without_losing_chunks
     expected_remaining_chunks = 2
     assert res.total_chunk_tasks == expected_remaining_chunks
     assert res.completed_chunks == expected_remaining_chunks
+
+
+def test_upload_spec_to_store_overwrites_stale_spec_after_code_upgrade(
+    tmp_path: Path,
+) -> None:
+    """Verifies re-submitting dynamics overwrites stale spec JSONs in ArtifactStore."""
+    proj_dir, store, pipeline_cfg = _seed_ready_project(
+        tmp_path, replicates=1, total_time_ns=10.0, chunk_size_ns=10.0, membrane=False
+    )
+    fake_runner_1 = _FakeSbatchRunner()
+    slurm_1 = SlurmEngine(process_runner=fake_runner_1, cluster_config=pipeline_cfg.slurm)
+    first = run_dynamics(proj_dir, store, pipeline_cfg, slurm_engine=slurm_1)
+    assert first.manifest_path is not None
+
+    # Mutate a spec file on disk in ArtifactStore to simulate a prior pipeline version's argv
+    equil_task_id = first.submitted_jobs[0].task_id
+    spec_key = f"specs/dynamics/{equil_task_id}.json"
+    stale = tmp_path / "stale.json"
+    stale.write_text('{"stale": true}', encoding="utf-8")
+    store.put_file(spec_key, stale, overwrite=True)
+
+    # Re-running run_dynamics must overwrite the stale spec cleanly without StorageError
+    fake_runner_2 = _FakeSbatchRunner()
+    slurm_2 = SlurmEngine(process_runner=fake_runner_2, cluster_config=pipeline_cfg.slurm)
+    second = run_dynamics(proj_dir, store, pipeline_cfg, slurm_engine=slurm_2)
+    assert len(second.submitted_jobs) == len(first.submitted_jobs)
