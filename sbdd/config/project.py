@@ -196,7 +196,8 @@ class MdConfig(BaseModel):
     total_time_ns: float = Field(default=100.0, gt=0.0)
     chunk_size_ns: float = Field(default=10.0, gt=0.0)
     replicates: int = Field(default=3, ge=1, le=50)
-    cpus: int = Field(default=8, ge=1, le=64)
+    cpus: int = Field(default=6, ge=1, le=64)
+    jobs_per_gpu: int = Field(default=4, ge=1, le=12)
     restraint_forces: tuple[float, ...] = Field(
         default=EQUIL_RESTRAINT_LADDER_KJ, min_length=1
     )

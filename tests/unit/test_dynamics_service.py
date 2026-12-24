@@ -528,6 +528,7 @@ def test_md_config_custom_cpus_and_prod_restraints_propagate(tmp_path: Path) -> 
     assert len(fake_runner.submitted_argvs) == expected_jobs
     for argv in fake_runner.submitted_argvs:
         assert "--cpus-per-task=16" in argv
+        assert "--gres=shard:3" in argv
     for sub in res.submitted_jobs:
         spec_key = f"specs/dynamics/{sub.task_id}.json"
         spec_file = tmp_path / f"{sub.task_id}.json"
@@ -699,3 +700,62 @@ def test_upload_spec_to_store_overwrites_stale_spec_after_code_upgrade(
     slurm_2 = SlurmEngine(process_runner=fake_runner_2, cluster_config=pipeline_cfg.slurm)
     second = run_dynamics(proj_dir, store, pipeline_cfg, slurm_engine=slurm_2)
     assert len(second.submitted_jobs) == len(first.submitted_jobs)
+
+
+def test_md_gpu_sharding_default_exclusive_and_non_divisor_fail_fast(tmp_path: Path) -> None:
+    """Verifies default 4-way MPS sharding (`shard:3`, `cpus=6`), exclusive `jobs_per_gpu=1`, and fail-fast."""
+    for sub in ("default_sharded", "exclusive", "bad_divisor"):
+        (tmp_path / sub).mkdir()
+    proj_dir, store, pipeline_cfg = _seed_ready_project(
+        tmp_path / "default_sharded",
+        replicates=1,
+        total_time_ns=10.0,
+        chunk_size_ns=10.0,
+        membrane=False,
+    )
+    fake_runner = _FakeSbatchRunner()
+    slurm = SlurmEngine(process_runner=fake_runner, cluster_config=pipeline_cfg.slurm)
+    run_dynamics(proj_dir, store, pipeline_cfg, slurm_engine=slurm)
+    assert len(fake_runner.submitted_argvs) > 0
+    for argv in fake_runner.submitted_argvs:
+        assert "--cpus-per-task=6" in argv
+        assert "--gres=shard:3" in argv
+
+    # Explicit jobs_per_gpu: 1 -> exclusive physical GPU (--gres=gpu:1)
+    proj_excl, store_excl, pipe_excl = _seed_ready_project(
+        tmp_path / "exclusive",
+        replicates=1,
+        total_time_ns=10.0,
+        chunk_size_ns=10.0,
+        membrane=False,
+    )
+    cfg_excl = proj_excl / "project.yaml"
+    cfg_excl.write_text(
+        cfg_excl.read_text(encoding="utf-8").replace(
+            "  replicates: 1\n", "  replicates: 1\n  jobs_per_gpu: 1\n"
+        ),
+        encoding="utf-8",
+    )
+    fake_excl = _FakeSbatchRunner()
+    slurm_excl = SlurmEngine(process_runner=fake_excl, cluster_config=pipe_excl.slurm)
+    run_dynamics(proj_excl, store_excl, pipe_excl, slurm_engine=slurm_excl)
+    for argv in fake_excl.submitted_argvs:
+        assert "--gres=gpu:1" in argv
+
+    # Non-divisor jobs_per_gpu: 5 for slurm.gpu_shards=12 must fail fast
+    proj_bad, store_bad, pipe_bad = _seed_ready_project(
+        tmp_path / "bad_divisor",
+        replicates=1,
+        total_time_ns=10.0,
+        chunk_size_ns=10.0,
+        membrane=False,
+    )
+    cfg_bad = proj_bad / "project.yaml"
+    cfg_bad.write_text(
+        cfg_bad.read_text(encoding="utf-8").replace(
+            "  replicates: 1\n", "  replicates: 1\n  jobs_per_gpu: 5\n"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="must evenly divide"):
+        run_dynamics(proj_bad, store_bad, pipe_bad, dry_run=True)

@@ -40,6 +40,7 @@ class SlurmClusterConfig(BaseModel):
     partition: str = Field(min_length=1)
     default_qos: str | None = None
     gres_gpu: str = Field(default="gpu:1", min_length=1)
+    gpu_shards: int = Field(default=12, ge=1, le=128)
     max_concurrent_jobs: int = Field(default=8, ge=1)
     tmpdir_env_var: str = Field(default="SLURM_TMPDIR", min_length=1)
     worker_log_dir: Path = Field(default=Path("/tmp"))

@@ -168,9 +168,15 @@ def test_gromacs_adapters_registration_and_command_specs(tmp_path: Path) -> None
     prod_adapter = registry.get("md_run", GROMACS_PROD_ENGINE_NAME)
     assert isinstance(equil_adapter, GromacsEquilAdapter)
     assert isinstance(prod_adapter, GromacsProdChunkAdapter)
-    assert equil_adapter.default_resources().gpus == 1
+    expected_default_shards = 3
+    expected_default_cpus = 6
+    assert equil_adapter.default_resources().gpus == 0
+    assert equil_adapter.default_resources().gpu_shards == expected_default_shards
+    assert equil_adapter.default_resources().cpus == expected_default_cpus
     assert equil_adapter.default_resources().requeue is True
-    assert prod_adapter.default_resources().gpus == 1
+    assert prod_adapter.default_resources().gpus == 0
+    assert prod_adapter.default_resources().gpu_shards == expected_default_shards
+    assert prod_adapter.default_resources().cpus == expected_default_cpus
     assert prod_adapter.default_resources().requeue is True
 
     mdp = _sample_mdp_params(is_membrane=True)
@@ -195,7 +201,12 @@ def test_gromacs_adapters_registration_and_command_specs(tmp_path: Path) -> None
     assert eq_spec.resources is not None
     expected_eq_cpus = 12
     assert eq_spec.resources.cpus == expected_eq_cpus
-    assert eq_spec.resources.gpus == 1
+    assert (eq_spec.resources.gpus, eq_spec.resources.gpu_shards) == (0, expected_default_shards)
+    eq_spec_excl = equil_adapter.build_command(
+        staged_eq, tmp_path, eq_cfg.model_copy(update={"gpu_shards": 0})
+    )
+    assert eq_spec_excl.resources is not None
+    assert (eq_spec_excl.resources.gpus, eq_spec_excl.resources.gpu_shards) == (1, 0)
     assert "--gmx_bin" in eq_spec.argv
     assert "/opt/containers/bin/gmx" in eq_spec.argv
     assert str(tmp_path / "posre_prot.itp") in eq_spec.argv

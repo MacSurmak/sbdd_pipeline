@@ -17,7 +17,8 @@ GROMACS_EQUIL_ENGINE_NAME: Final[str] = "gromacs_equil"
 GROMACS_PROD_ENGINE_NAME: Final[str] = "gromacs_prod"
 _EQUIL_WORKER_MODULE: Final[str] = "sbdd.engines.gromacs.equilibrate"
 _PROD_WORKER_MODULE: Final[str] = "sbdd.engines.gromacs.prod_chunk"
-_DEFAULT_MD_CPUS: Final[int] = 8
+_DEFAULT_MD_CPUS: Final[int] = 6
+_DEFAULT_MD_GPU_SHARDS: Final[int] = 3
 _DEFAULT_MD_MEM_GB: Final[int] = 16
 _EQUIL_WALLTIME_MIN: Final[int] = 720
 _PROD_WALLTIME_MIN: Final[int] = 1440
@@ -62,6 +63,7 @@ class GromacsEquilTaskConfig(BaseModel):
     sys_name: str = Field(min_length=1, max_length=128)
     water: Literal["opc", "opc3"] = "opc"
     cpus: int = Field(default=_DEFAULT_MD_CPUS, ge=1, le=64)
+    gpu_shards: int = Field(default=_DEFAULT_MD_GPU_SHARDS, ge=0, le=12)
     posre_count: int = Field(ge=1)
     minim_flags: str = Field(min_length=1)
     eq_flags: str = Field(min_length=1)
@@ -85,6 +87,7 @@ class GromacsProdChunkTaskConfig(BaseModel):
     chunk_ns: float = Field(gt=0.0)
     chunk_idx: int = Field(ge=1)
     cpus: int = Field(default=_DEFAULT_MD_CPUS, ge=1, le=64)
+    gpu_shards: int = Field(default=_DEFAULT_MD_GPU_SHARDS, ge=0, le=12)
     posre_count: int = Field(ge=1)
     prod_flags: str = Field(min_length=1)
     maxwarn: int = Field(default=0, ge=0)
@@ -95,6 +98,13 @@ class GromacsProdChunkTaskConfig(BaseModel):
     def _validate_gpu_flags(self) -> GromacsProdChunkTaskConfig:
         _assert_safe_water_gpu_flags(self.water, self.prod_flags, "prod_flags")
         return self
+
+
+def _resolve_gpu_allocation(gpu_shards: int) -> tuple[int, int]:
+    """Maps `gpu_shards` (`0` = exclusive whole GPU, `> 0` = MPS shard count) to `(gpus, gpu_shards)`."""
+    if gpu_shards == 0:
+        return 1, 0
+    return 0, gpu_shards
 
 
 def _require_input(staged_inputs: dict[str, Path], key: str, engine: str) -> Path:
@@ -144,9 +154,11 @@ class GromacsEquilAdapter(EngineAdapter):
         return GromacsEquilTaskConfig
 
     def default_resources(self) -> ResourceSpec:
+        gpus, shards = _resolve_gpu_allocation(_DEFAULT_MD_GPU_SHARDS)
         return ResourceSpec(
             cpus=_DEFAULT_MD_CPUS,
-            gpus=1,
+            gpus=gpus,
+            gpu_shards=shards,
             mem_gb=_DEFAULT_MD_MEM_GB,
             walltime_minutes=_EQUIL_WALLTIME_MIN,
             requeue=True,
@@ -192,12 +204,14 @@ class GromacsEquilAdapter(EngineAdapter):
             "--mdp_params_json",
             cfg.mdp_params.model_dump_json(),
         )
+        gpus, shards = _resolve_gpu_allocation(cfg.gpu_shards)
         return CommandSpec(
             argv=argv,
             timeout_seconds=_EQUIL_TIMEOUT_S,
             resources=ResourceSpec(
                 cpus=cfg.cpus,
-                gpus=1,
+                gpus=gpus,
+                gpu_shards=shards,
                 mem_gb=_DEFAULT_MD_MEM_GB,
                 walltime_minutes=_EQUIL_WALLTIME_MIN,
                 requeue=True,
@@ -251,9 +265,11 @@ class GromacsProdChunkAdapter(EngineAdapter):
         return GromacsProdChunkTaskConfig
 
     def default_resources(self) -> ResourceSpec:
+        gpus, shards = _resolve_gpu_allocation(_DEFAULT_MD_GPU_SHARDS)
         return ResourceSpec(
             cpus=_DEFAULT_MD_CPUS,
-            gpus=1,
+            gpus=gpus,
+            gpu_shards=shards,
             mem_gb=_DEFAULT_MD_MEM_GB,
             walltime_minutes=_PROD_WALLTIME_MIN,
             requeue=True,
@@ -310,12 +326,14 @@ class GromacsProdChunkAdapter(EngineAdapter):
             "--out_meta",
             cfg.out_meta,
         )
+        gpus, shards = _resolve_gpu_allocation(cfg.gpu_shards)
         return CommandSpec(
             argv=argv,
             timeout_seconds=_PROD_TIMEOUT_S,
             resources=ResourceSpec(
                 cpus=cfg.cpus,
-                gpus=1,
+                gpus=gpus,
+                gpu_shards=shards,
                 mem_gb=_DEFAULT_MD_MEM_GB,
                 walltime_minutes=_PROD_WALLTIME_MIN,
                 requeue=True,

@@ -301,6 +301,25 @@ def _find_contiguous_completed_chunk(
     return last_idx, last_triplet
 
 
+def resolve_md_gpu_shards(total_gpu_shards: int, jobs_per_gpu: int) -> int:
+    """
+    Computes MPS Slurm shard count per MD job (`0` signals exclusive `gpu:1`).
+    Fails fast if `jobs_per_gpu` does not evenly divide `total_gpu_shards`.
+    """
+    if total_gpu_shards <= 0 or jobs_per_gpu <= 0:
+        raise ValueError(
+            f"FATAL: slurm.gpu_shards ({total_gpu_shards}) and md.jobs_per_gpu ({jobs_per_gpu}) must be positive!"
+        )
+    if jobs_per_gpu == 1:
+        return 0
+    if total_gpu_shards % jobs_per_gpu != 0:
+        raise ValueError(
+            f"FATAL: md.jobs_per_gpu ({jobs_per_gpu}) must evenly divide "
+            f"slurm.gpu_shards ({total_gpu_shards})!"
+        )
+    return total_gpu_shards // jobs_per_gpu
+
+
 def _build_equil_spec(
     *,
     equil_adapter: EngineAdapter,
@@ -311,6 +330,7 @@ def _build_equil_spec(
     top_key: str,
     ndx_key: str,
     posre_pairs: tuple[tuple[str, str], ...],
+    gpu_shards: int,
     maxwarn: int,
     urgent: bool,
 ) -> tuple[TaskSpec, ManifestDynamicsEquilTask, tuple[str, str, str]]:
@@ -325,6 +345,7 @@ def _build_equil_spec(
         sys_name=sys_obj.name,
         water=effective_cfg.conditions.water,
         cpus=effective_cfg.md.cpus,
+        gpu_shards=gpu_shards,
         posre_count=len(posre_pairs),
         minim_flags=minim_flags,
         eq_flags=eq_flags,
@@ -408,6 +429,7 @@ def _build_chunk_spec(
     top_key: str,
     ndx_key: str,
     posre_pairs: tuple[tuple[str, str], ...],
+    gpu_shards: int,
     maxwarn: int,
     urgent: bool,
 ) -> tuple[TaskSpec, ManifestDynamicsChunkTask, tuple[str, str, str]]:
@@ -424,6 +446,7 @@ def _build_chunk_spec(
         chunk_ns=duration_ns,
         chunk_idx=chunk_idx,
         cpus=effective_cfg.md.cpus,
+        gpu_shards=gpu_shards,
         posre_count=len(posre_pairs),
         prod_flags=prod_flags,
         maxwarn=maxwarn,
@@ -521,6 +544,7 @@ def _plan_replicate_branch(
     top_key: str,
     ndx_key: str,
     posre_pairs: tuple[tuple[str, str], ...],
+    gpu_shards: int,
     maxwarn: int,
     force: bool,
     urgent: bool,
@@ -568,6 +592,7 @@ def _plan_replicate_branch(
             top_key=top_key,
             ndx_key=ndx_key,
             posre_pairs=posre_pairs,
+            gpu_shards=gpu_shards,
             maxwarn=maxwarn,
             urgent=urgent,
         )
@@ -714,6 +739,7 @@ def _plan_all_systems(
     prod_adapter: EngineAdapter,
     systems: Sequence[str] | None,
     target: str | None,
+    total_gpu_shards: int,
     maxwarn: str | None,
     force: bool,
     urgent: bool,
@@ -736,6 +762,7 @@ def _plan_all_systems(
         posre_pairs = _resolve_system_posre_keys(store, sys_obj)
         restraint_forces = _load_restraint_forces(session, sys_obj)
         sys_maxwarn = maxwarn_map[sys_obj.name] if sys_obj.name in maxwarn_map else 0
+        sys_gpu_shards = resolve_md_gpu_shards(total_gpu_shards, effective_cfg.md.jobs_per_gpu)
 
         eq_spec, eq_entry, eq_triplet = _build_equil_spec(
             equil_adapter=equil_adapter,
@@ -746,6 +773,7 @@ def _plan_all_systems(
             top_key=top_key,
             ndx_key=ndx_key,
             posre_pairs=posre_pairs,
+            gpu_shards=sys_gpu_shards,
             maxwarn=sys_maxwarn,
             urgent=urgent,
         )
@@ -766,6 +794,7 @@ def _plan_all_systems(
                 top_key=top_key,
                 ndx_key=ndx_key,
                 posre_pairs=posre_pairs,
+                gpu_shards=sys_gpu_shards,
                 maxwarn=sys_maxwarn,
                 force=force,
                 urgent=urgent,
@@ -907,6 +936,7 @@ def run_dynamics(
                 prod_adapter=prod_adapter,
                 systems=systems,
                 target=target,
+                total_gpu_shards=pipeline_cfg.slurm.gpu_shards,
                 maxwarn=maxwarn,
                 force=force,
                 urgent=urgent,
