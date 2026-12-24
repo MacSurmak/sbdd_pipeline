@@ -38,41 +38,69 @@ class GromppAuditRecord:
     notes: tuple[str, ...]
 
 
+def _parse_maxwarn_per_system_token(
+    token: str,
+    valid_systems: set[str],
+    overrides: dict[str, int],
+) -> None:
+    """Parses one `SYS=N` entry into `overrides` with strict validation."""
+    sys_key, val_str = token.split("=", 1)
+    sys_name = sys_key.strip()
+    val_clean = val_str.strip()
+    if not sys_name or not val_clean.isdigit():
+        raise ValueError(
+            f"FATAL: Invalid --maxwarn entry '{token}'. Expected non-negative integer in 'SYS=N'!"
+        )
+    if sys_name not in valid_systems:
+        raise ValueError(
+            f"FATAL: Unknown system '{sys_name}' in --maxwarn! "
+            f"Dispatched systems: {sorted(valid_systems)}"
+        )
+    if sys_name in overrides:
+        raise ValueError(
+            f"FATAL: Duplicate system '{sys_name}' in --maxwarn specification!"
+        )
+    overrides[sys_name] = int(val_clean)
+
+
 def parse_maxwarn_spec(
     raw_spec: str | None, valid_systems: set[str]
 ) -> dict[str, int]:
     """
-    Parses an explicit per-system `--maxwarn` CLI specification (`SYS=N[,SYS2=M]`).
-    Fails fast on malformed entries, negative counts, duplicate systems, or unknown systems.
+    Parses a `--maxwarn` CLI specification supporting:
+      - global integer (`N`, applied to every dispatched system),
+      - explicit per-system pairs (`SYS=N[,SYS2=M]`),
+      - combined global default plus per-system overrides (`N,SYS=M`).
+    Fails fast on malformed entries, negative counts, duplicate globals/systems, or unknown systems.
     """
     if raw_spec is None or raw_spec.strip() == "":
         return {}
-    result: dict[str, int] = {}
+    global_default: int | None = None
+    overrides: dict[str, int] = {}
     for raw_token in raw_spec.split(","):
         token = raw_token.strip()
         if not token:
             continue
         if "=" not in token:
-            raise ValueError(
-                f"FATAL: Invalid --maxwarn entry '{token}'. Expected strict per-system format 'SYS=N'!"
-            )
-        sys_key, val_str = token.split("=", 1)
-        sys_name = sys_key.strip()
-        val_clean = val_str.strip()
-        if not sys_name or not val_clean.isdigit():
-            raise ValueError(
-                f"FATAL: Invalid --maxwarn entry '{token}'. Expected non-negative integer in 'SYS=N'!"
-            )
-        if sys_name not in valid_systems:
-            raise ValueError(
-                f"FATAL: Unknown system '{sys_name}' in --maxwarn! "
-                f"Dispatched systems: {sorted(valid_systems)}"
-            )
-        if sys_name in result:
-            raise ValueError(
-                f"FATAL: Duplicate system '{sys_name}' in --maxwarn specification!"
-            )
-        result[sys_name] = int(val_clean)
+            if not token.isdigit():
+                raise ValueError(
+                    f"FATAL: Invalid --maxwarn entry '{token}'. "
+                    "Expected a non-negative integer 'N' or per-system 'SYS=N'!"
+                )
+            if global_default is not None:
+                raise ValueError(
+                    f"FATAL: Duplicate global integer '{token}' in --maxwarn specification!"
+                )
+            global_default = int(token)
+            continue
+        _parse_maxwarn_per_system_token(token, valid_systems, overrides)
+
+    result: dict[str, int] = (
+        {sys_name: global_default for sys_name in valid_systems}
+        if global_default is not None
+        else {}
+    )
+    result.update(overrides)
     return result
 
 
@@ -169,7 +197,12 @@ def run_grompp_audited(
             flush=True,
         )
         for w in warnings:
-            print(f"  [GROMPP WARNING] {w}", flush=True)
+            warn_status = (
+                f"SKIPPED via maxwarn={maxwarn}"
+                if res.returncode == 0
+                else f"FAILED exit={res.returncode}"
+            )
+            print(f"  [GROMPP WARNING ({warn_status})] {w}", flush=True)
         for n in notes:
             print(f"  [GROMPP NOTE] {n}", flush=True)
 
@@ -188,8 +221,13 @@ def run_grompp_audited(
     return res
 
 
-def print_grompp_audit_jsonl(audit_file: Path, console: Console) -> None:
-    """Prints all captured grompp WARNING and NOTE diagnostics from the collected JSONL receipt."""
+def print_grompp_audit_jsonl(
+    audit_file: Path,
+    console: Console,
+    *,
+    warnings_only: bool = False,
+) -> None:
+    """Prints captured grompp WARNING (and optionally NOTE) diagnostics from a JSONL receipt."""
     if not audit_file.exists() or audit_file.stat().st_size == 0:
         return
 
@@ -200,7 +238,7 @@ def print_grompp_audit_jsonl(audit_file: Path, console: Console) -> None:
             continue
         data = json.loads(line)
         warnings = tuple(str(x) for x in data["warnings"])
-        notes = tuple(str(x) for x in data["notes"])
+        notes = () if warnings_only else tuple(str(x) for x in data["notes"])
         if warnings or notes:
             records.append(
                 GromppAuditRecord(
@@ -216,9 +254,14 @@ def print_grompp_audit_jsonl(audit_file: Path, console: Console) -> None:
     if not records:
         return
 
-    console.rule("[bold yellow]GROMPP Diagnostics Audit (WARNING / NOTE)[/bold yellow]")
+    header = (
+        "[bold yellow]GROMPP Warnings Audit[/bold yellow]"
+        if warnings_only
+        else "[bold yellow]GROMPP Diagnostics Audit (WARNING / NOTE)[/bold yellow]"
+    )
+    console.rule(header)
     for rec in records:
-        tag = f"{escape(rec.sys_name)} [{escape(rec.stage)}] (maxwarn={rec.maxwarn})"
+        tag = escape(f"{rec.sys_name} [{rec.stage}] (maxwarn={rec.maxwarn})")
         for w in rec.warnings:
             status = (
                 f"SKIPPED via maxwarn={rec.maxwarn}"

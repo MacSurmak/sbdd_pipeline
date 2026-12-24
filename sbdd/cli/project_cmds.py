@@ -336,7 +336,7 @@ def _register_dynamics_subcommand(
     p_dyn.add_argument(
         "--maxwarn",
         default=None,
-        help="Explicit grompp maxwarn override per system (e.g. 'sysA=1,sysB=2')",
+        help="Allow up to N grompp warnings globally (e.g. '1') or per system (e.g. 'sysA=1,sysB=2' or '1,sysB=2')",
     )
     p_dyn.add_argument(
         "--force",
@@ -621,6 +621,7 @@ def _print_store_grompp_audits(
     audit_keys: Sequence[str],
     *,
     console: Console,
+    warnings_only: bool = False,
 ) -> None:
     if not audit_keys:
         return
@@ -631,7 +632,7 @@ def _print_store_grompp_audits(
                 continue
             local_audit = tmp_root / f"audit_{idx}.jsonl"
             store.get_file(key, local_audit)
-            print_grompp_audit_jsonl(local_audit, console)
+            print_grompp_audit_jsonl(local_audit, console, warnings_only=warnings_only)
 
 
 def _print_store_log_tail(
@@ -1543,10 +1544,22 @@ def _handle_dynamics_command(args: argparse.Namespace, *, console: Console) -> i
         f"logs={res.slurm_log_dir})."
     )
     if job_ids:
+        seen_audit_keys: set[str] = set()
+
+        def _flush_new_grompp_warnings(audit_keys: Sequence[str]) -> None:
+            new_keys = [k for k in audit_keys if k not in seen_audit_keys]
+            if not new_keys:
+                return
+            seen_audit_keys.update(new_keys)
+            _print_store_grompp_audits(
+                store, new_keys, console=console, warnings_only=True
+            )
+
         def _reconcile_dynamics_live() -> tuple[str, int]:
             live_rec = reconcile_dynamics_manifest(
                 proj_dir, store, manifest_path=res.manifest_path
             )
+            _flush_new_grompp_warnings(live_rec.grompp_audit_keys)
             n_fail = len(live_rec.failed_tasks)
             detail = (
                 f"eq={live_rec.equilibrated_replicates}, "
@@ -1563,7 +1576,7 @@ def _handle_dynamics_command(args: argparse.Namespace, *, console: Console) -> i
             on_done_increment=_reconcile_dynamics_live,
         )
         rec = reconcile_dynamics_manifest(proj_dir, store, manifest_path=res.manifest_path)
-        _print_store_grompp_audits(store, rec.grompp_audit_keys, console=console)
+        _flush_new_grompp_warnings(rec.grompp_audit_keys)
         console.print(
             f"[green]Reconciled MD dynamics[/green]: "
             f"equilibrated={rec.equilibrated_replicates}, "

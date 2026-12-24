@@ -322,10 +322,24 @@ def test_grompp_maxwarn_diagnostics_and_audited_runner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert grompp.parse_maxwarn_spec(None, {"sys1"}) == {}
+    assert grompp.parse_maxwarn_spec("1", {"sys1", "sys2"}) == {
+        "sys1": 1,
+        "sys2": 1,
+    }
+    assert grompp.parse_maxwarn_spec("1, sys2=2", {"sys1", "sys2"}) == {
+        "sys1": 1,
+        "sys2": 2,
+    }
     assert grompp.parse_maxwarn_spec("sys1=2, sys2=0", {"sys1", "sys2"}) == {
         "sys1": 2,
         "sys2": 0,
     }
+    with pytest.raises(ValueError, match="Duplicate global integer"):
+        grompp.parse_maxwarn_spec("1,2", {"sys1"})
+    with pytest.raises(ValueError, match="non-negative integer"):
+        grompp.parse_maxwarn_spec("-1", {"sys1"})
+    with pytest.raises(ValueError, match="non-negative integer"):
+        grompp.parse_maxwarn_spec("abc", {"sys1"})
     with pytest.raises(ValueError, match="Unknown system"):
         grompp.parse_maxwarn_spec("ghost=1", {"sys1"})
     with pytest.raises(ValueError, match="Duplicate system"):
@@ -384,8 +398,19 @@ def test_grompp_maxwarn_diagnostics_and_audited_runner(
     grompp.print_grompp_audit_jsonl(audit_path, console)
     rendered = buf.getvalue()
     assert "GROMPP Diagnostics Audit" in rendered
+    assert "SKIPPED via maxwarn=1" in rendered
+    assert "sys1 [prod]" in rendered
     assert "Test warning body" in rendered
     assert "Test note body" in rendered
+
+    buf_warn_only = io.StringIO()
+    console_warn_only = Console(file=buf_warn_only, force_terminal=False, width=120)
+    grompp.print_grompp_audit_jsonl(audit_path, console_warn_only, warnings_only=True)
+    rendered_warn = buf_warn_only.getvalue()
+    assert "GROMPP Warnings Audit" in rendered_warn
+    assert "SKIPPED via maxwarn=1" in rendered_warn
+    assert "Test warning body" in rendered_warn
+    assert "Test note body" not in rendered_warn
 
     def _fake_subprocess_fail(
         cmd: list[str],
