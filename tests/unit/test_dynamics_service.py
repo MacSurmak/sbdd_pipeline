@@ -356,6 +356,8 @@ def test_run_dynamics_slurm_afterok_branch_isolation_and_dry_run(tmp_path: Path)
     assert res.execution_mode == "slurm"
     assert len(res.submitted_jobs) == expected_jobs
     assert res.manifest_path is not None and res.manifest_path.is_file()
+    assert pipeline_cfg.storage.nfs_root is not None
+    assert res.slurm_log_dir == pipeline_cfg.storage.nfs_root / "_runs" / "dyn_test" / "dynamics" / "logs"
 
     # Branch 1: jobs 0..3 (5001 -> 5002 -> 5003 -> 5004)
     assert res.submitted_jobs[0].dependency_job_ids == ()

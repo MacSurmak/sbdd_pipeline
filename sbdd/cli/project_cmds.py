@@ -696,8 +696,12 @@ def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
             )
             prep_manifest = res.manifest_path
 
-            def _reconcile_prep_live(*, manifest: Path | None = prep_manifest) -> None:
-                reconcile_prep_manifest(proj_dir, store, manifest_path=manifest)
+            def _reconcile_prep_live(
+                *, manifest: Path | None = prep_manifest
+            ) -> tuple[str, int]:
+                p_rec = reconcile_prep_manifest(proj_dir, store, manifest_path=manifest)
+                n_fail = len(p_rec.failed_tasks)
+                return f"failed={n_fail}", n_fail
 
             _wait_for_slurm_jobs_live(
                 slurm_engine,
@@ -745,11 +749,20 @@ def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
 _MAX_VISIBLE_RUNNING_JOBS: Final[int] = 20
 
 
-def _render_slurm_wait_view(label: str, snap: SlurmWaitSnapshot) -> RenderableType:
+def _render_slurm_wait_view(
+    label: str,
+    snap: SlurmWaitSnapshot,
+    *,
+    detail: str | None = None,
+    failed_count: int = 0,
+) -> RenderableType:
     """Builds a compact live Rich view of Slurm progress, active nodes, and running jobs."""
     header = Text()
     header.append(f"[{label}] ", style="bold cyan")
-    header.append(f"Done: {snap.done}/{snap.total}", style="bold green")
+    done_style = "bold red" if failed_count > 0 else "bold green"
+    header.append(f"Done: {snap.done}/{snap.total}", style=done_style)
+    if detail:
+        header.append(f" ({detail})", style="bold red" if failed_count > 0 else "green")
     header.append(f" | Running: {snap.running}", style="bold yellow")
     header.append(f" | Pending: {snap.pending}", style="dim")
     if snap.other > 0:
@@ -792,7 +805,7 @@ def _wait_for_slurm_jobs_live(
     cwd: Path,
     label: str,
     console: Console,
-    on_done_increment: Callable[[], None] | None = None,
+    on_done_increment: Callable[[], tuple[str, int] | None] | None = None,
     on_interrupt: Callable[[], None] | None = None,
 ) -> None:
     initial = SlurmWaitSnapshot(
@@ -805,12 +818,23 @@ def _wait_for_slurm_jobs_live(
         nodes_summary=(),
     )
     last_done = [0]
+    live_detail: list[str | None] = [None]
+    live_failed = [0]
 
     def _on_poll(snap: SlurmWaitSnapshot) -> None:
-        live.update(_render_slurm_wait_view(label, snap))
         if on_done_increment is not None and snap.done > last_done[0]:
             last_done[0] = snap.done
-            on_done_increment()
+            status_info = on_done_increment()
+            if status_info is not None:
+                live_detail[0], live_failed[0] = status_info
+        live.update(
+            _render_slurm_wait_view(
+                label,
+                snap,
+                detail=live_detail[0],
+                failed_count=live_failed[0],
+            )
+        )
 
     with Live(
         _render_slurm_wait_view(label, initial),
@@ -1039,8 +1063,10 @@ def _handle_profile_command(args: argparse.Namespace, *, console: Console) -> in
         f"(cached={res.admet_cached}, jobs={format_job_id_ranges(job_ids)}, "
         f"logs={res.slurm_log_dir})."
     )
-    def _reconcile_profile_live() -> None:
-        reconcile_profile_manifest(proj_dir, store, manifest_path=res.manifest_path)
+    def _reconcile_profile_live() -> tuple[str, int]:
+        pr_rec = reconcile_profile_manifest(proj_dir, store, manifest_path=res.manifest_path)
+        n_fail = len(pr_rec.failed_tasks)
+        return f"ingested={pr_rec.admet_ingested}, failed={n_fail}", n_fail
 
     _wait_for_slurm_jobs_live(
         slurm_engine,
@@ -1263,8 +1289,10 @@ def _handle_param_command(args: argparse.Namespace, *, console: Console) -> int:
         f"jobs={format_job_id_ranges(job_ids)}, logs={res.slurm_log_dir})."
     )
     if job_ids:
-        def _reconcile_param_live() -> None:
-            reconcile_param_manifest(proj_dir, store, manifest_path=res.manifest_path)
+        def _reconcile_param_live() -> tuple[str, int]:
+            pm_rec = reconcile_param_manifest(proj_dir, store, manifest_path=res.manifest_path)
+            n_fail = len(pm_rec.failed_tasks)
+            return f"states={pm_rec.parametrized_states}, failed={n_fail}", n_fail
 
         _wait_for_slurm_jobs_live(
             slurm_engine,
@@ -1333,8 +1361,10 @@ def _handle_md_setup_command(args: argparse.Namespace, *, console: Console) -> i
         if p_jobs:
             param_manifest = res.param_result.manifest_path
 
-            def _reconcile_lazy_param_live() -> None:
-                reconcile_param_manifest(proj_dir, store, manifest_path=param_manifest)
+            def _reconcile_lazy_param_live() -> tuple[str, int]:
+                pm_rec = reconcile_param_manifest(proj_dir, store, manifest_path=param_manifest)
+                n_fail = len(pm_rec.failed_tasks)
+                return f"states={pm_rec.parametrized_states}, failed={n_fail}", n_fail
 
             _wait_for_slurm_jobs_live(
                 slurm_engine,
@@ -1383,8 +1413,10 @@ def _handle_md_setup_command(args: argparse.Namespace, *, console: Console) -> i
         f"logs={res.slurm_log_dir})."
     )
     if job_ids:
-        def _reconcile_md_setup_live() -> None:
-            reconcile_md_setup_manifest(proj_dir, store, manifest_path=res.manifest_path)
+        def _reconcile_md_setup_live() -> tuple[str, int]:
+            md_rec = reconcile_md_setup_manifest(proj_dir, store, manifest_path=res.manifest_path)
+            n_fail = len(md_rec.failed_tasks)
+            return f"ready={md_rec.ready_systems}, failed={n_fail}", n_fail
 
         _wait_for_slurm_jobs_live(
             slurm_engine,
@@ -1463,8 +1495,16 @@ def _handle_dynamics_command(args: argparse.Namespace, *, console: Console) -> i
         f"logs={res.slurm_log_dir})."
     )
     if job_ids:
-        def _reconcile_dynamics_live() -> None:
-            reconcile_dynamics_manifest(proj_dir, store, manifest_path=res.manifest_path)
+        def _reconcile_dynamics_live() -> tuple[str, int]:
+            live_rec = reconcile_dynamics_manifest(
+                proj_dir, store, manifest_path=res.manifest_path
+            )
+            n_fail = len(live_rec.failed_tasks)
+            detail = (
+                f"eq={live_rec.equilibrated_replicates}, "
+                f"chunks={live_rec.completed_chunks}, failed={n_fail}"
+            )
+            return detail, n_fail
 
         _wait_for_slurm_jobs_live(
             slurm_engine,
