@@ -55,14 +55,14 @@ _CHUNK_EPSILON_NS: Final[float] = 1e-6
 
 
 class ManifestDynamicsEquilTask(BaseModel):
-    """Manifest entry for one GPU equilibration task of an `(MdSystem, replicate)` branch."""
+    """Manifest entry for the single shared GPU equilibration task of an `MdSystem`."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     task_id: str
     md_system_id: int
     system_name: str
-    replicate: int
+    replicate: int | None = None
     receipt_key: str
     slurm_job_id: str | None = None
 
@@ -121,13 +121,23 @@ class DynamicsRunResult:
 
 @dataclass(frozen=True, slots=True)
 class _PlannedBranch:
-    """Ordered TaskSpec chain (`[equil?, chunk_k..chunk_N]`) for one `(MdSystem, replicate)`."""
+    """Ordered production chunk chain (`[chunk_k..chunk_N]`) for one `(MdSystem, replicate)`."""
 
     system_name: str
     replicate: int
     specs: tuple[TaskSpec, ...]
-    equil_entry: ManifestDynamicsEquilTask | None
     chunk_entries: tuple[ManifestDynamicsChunkTask, ...]
+    depends_on_equil: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedSystem:
+    """Shared per-system equilibration (if needed) plus all missing replicate chunk chains."""
+
+    system_name: str
+    equil_spec: TaskSpec | None
+    equil_entry: ManifestDynamicsEquilTask | None
+    branches: tuple[_PlannedBranch, ...]
 
 
 def plan_chunk_windows(
@@ -295,7 +305,6 @@ def _build_equil_spec(
     *,
     equil_adapter: EngineAdapter,
     sys_obj: MdSystem,
-    replicate: int,
     effective_cfg: ProjectConfig,
     restraint_forces: tuple[int, ...],
     gro_key: str,
@@ -313,7 +322,7 @@ def _build_equil_spec(
         restraint_forces=restraint_forces,
     )
     eq_cfg = GromacsEquilTaskConfig(
-        sys_name=f"{sys_obj.name}_rep{replicate}",
+        sys_name=sys_obj.name,
         water=effective_cfg.conditions.water,
         cpus=effective_cfg.md.cpus,
         posre_count=len(posre_pairs),
@@ -323,8 +332,8 @@ def _build_equil_spec(
         mdp_params=mdp_params,
     )
     eq_hash = compute_param_hash(eq_cfg)
-    task_id = f"equil_{sys_obj.name}_rep{replicate}_{eq_hash[:8]}"
-    output_prefix = f"systems/{sys_obj.name}/md/rep_{replicate}/equil/{eq_hash[:12]}"
+    task_id = f"equil_{sys_obj.name}_{eq_hash[:8]}"
+    output_prefix = f"systems/{sys_obj.name}/md/equil/{eq_hash[:12]}"
     receipt_key = f"{output_prefix}/{task_id}_result.json"
 
     inputs: list[TaskInputArtifact] = [
@@ -373,7 +382,7 @@ def _build_equil_spec(
         task_id=task_id,
         md_system_id=int(sys_obj.id),
         system_name=sys_obj.name,
-        replicate=replicate,
+        replicate=None,
         receipt_key=receipt_key,
     )
     out_triplet = (
@@ -502,13 +511,13 @@ def _plan_replicate_branch(
     session: DbSession,
     store: ArtifactStore,
     *,
-    equil_adapter: EngineAdapter,
     prod_adapter: EngineAdapter,
     sys_obj: MdSystem,
     replicate: int,
     effective_cfg: ProjectConfig,
     restraint_forces: tuple[int, ...],
-    gro_key: str,
+    shared_equil_triplet: tuple[str, str, str],
+    equil_pending: bool,
     top_key: str,
     ndx_key: str,
     posre_pairs: tuple[tuple[str, str], ...],
@@ -531,34 +540,18 @@ def _plan_replicate_branch(
         return None
 
     specs: list[TaskSpec] = []
-    equil_entry: ManifestDynamicsEquilTask | None = None
     chunk_entries: list[ManifestDynamicsChunkTask] = []
 
     if last_done_idx == 0:
-        eq_spec, eq_ent, eq_triplet = _build_equil_spec(
-            equil_adapter=equil_adapter,
-            sys_obj=sys_obj,
-            replicate=replicate,
-            effective_cfg=effective_cfg,
-            restraint_forces=restraint_forces,
-            gro_key=gro_key,
-            top_key=top_key,
-            ndx_key=ndx_key,
-            posre_pairs=posre_pairs,
-            maxwarn=maxwarn,
-            urgent=urgent,
-        )
-        eq_cached = (not force) and all(store.exists(k) for k in eq_triplet)
-        if not eq_cached:
-            specs.append(eq_spec)
-            equil_entry = eq_ent
-        prev_triplet = eq_triplet
+        prev_triplet = shared_equil_triplet
+        depends_on_equil = equil_pending
     else:
         if last_triplet is None:
             raise OrchestrationError(
                 f"Internal error: missing artifact triplet for {sys_obj.name} rep {replicate} chunk {last_done_idx}"
             )
         prev_triplet = last_triplet
+        depends_on_equil = False
 
     for chunk_idx, start_ns, end_ns, duration_ns in windows[last_done_idx:]:
         c_spec, c_ent, next_triplet = _build_chunk_spec(
@@ -586,8 +579,8 @@ def _plan_replicate_branch(
         system_name=sys_obj.name,
         replicate=replicate,
         specs=tuple(specs),
-        equil_entry=equil_entry,
         chunk_entries=tuple(chunk_entries),
+        depends_on_equil=depends_on_equil,
     )
 
 
@@ -711,7 +704,7 @@ def _upload_spec_to_store(store: ArtifactStore, spec: TaskSpec) -> str:
     return spec_key
 
 
-def _plan_all_branches(
+def _plan_all_systems(
     session: DbSession,
     store: ArtifactStore,
     *,
@@ -724,12 +717,12 @@ def _plan_all_branches(
     maxwarn: str | None,
     force: bool,
     urgent: bool,
-) -> tuple[int, list[_PlannedBranch]]:
+) -> tuple[int, list[_PlannedSystem]]:
     ready_systems = _select_ready_systems(session, systems=systems, target=target)
     valid_names = {s.name for s in ready_systems}
     maxwarn_map = parse_maxwarn_spec(maxwarn, valid_names)
 
-    branches: list[_PlannedBranch] = []
+    planned_systems: list[_PlannedSystem] = []
     for sys_obj in ready_systems:
         effective_cfg, _ = resolve_effective_config(
             base_cfg,
@@ -744,17 +737,32 @@ def _plan_all_branches(
         restraint_forces = _load_restraint_forces(session, sys_obj)
         sys_maxwarn = maxwarn_map[sys_obj.name] if sys_obj.name in maxwarn_map else 0
 
+        eq_spec, eq_entry, eq_triplet = _build_equil_spec(
+            equil_adapter=equil_adapter,
+            sys_obj=sys_obj,
+            effective_cfg=effective_cfg,
+            restraint_forces=restraint_forces,
+            gro_key=gro_key,
+            top_key=top_key,
+            ndx_key=ndx_key,
+            posre_pairs=posre_pairs,
+            maxwarn=sys_maxwarn,
+            urgent=urgent,
+        )
+        eq_cached = (not force) and all(store.exists(k) for k in eq_triplet)
+
+        sys_branches: list[_PlannedBranch] = []
         for rep_idx in range(1, effective_cfg.md.replicates + 1):
             branch = _plan_replicate_branch(
                 session,
                 store,
-                equil_adapter=equil_adapter,
                 prod_adapter=prod_adapter,
                 sys_obj=sys_obj,
                 replicate=rep_idx,
                 effective_cfg=effective_cfg,
                 restraint_forces=restraint_forces,
-                gro_key=gro_key,
+                shared_equil_triplet=eq_triplet,
+                equil_pending=not eq_cached,
                 top_key=top_key,
                 ndx_key=ndx_key,
                 posre_pairs=posre_pairs,
@@ -763,8 +771,89 @@ def _plan_all_branches(
                 urgent=urgent,
             )
             if branch is not None:
-                branches.append(branch)
-    return len(ready_systems), branches
+                sys_branches.append(branch)
+        if not sys_branches:
+            continue
+        needs_equil = any(b.depends_on_equil for b in sys_branches)
+        planned_systems.append(
+            _PlannedSystem(
+                system_name=sys_obj.name,
+                equil_spec=eq_spec if needs_equil else None,
+                equil_entry=eq_entry if needs_equil else None,
+                branches=tuple(sys_branches),
+            )
+        )
+    return len(ready_systems), planned_systems
+
+
+def _execute_planned_systems_local(
+    planned_systems: Sequence[_PlannedSystem],
+    *,
+    store: ArtifactStore,
+    registry: EngineRegistry,
+    scratch_root: Path | None,
+) -> None:
+    for ps in planned_systems:
+        if ps.equil_spec is not None:
+            eq_res = execute_registered_task(
+                ps.equil_spec,
+                store=store,
+                registry=registry,
+                scratch_root=scratch_root,
+            )
+            if eq_res.status != "succeeded":
+                continue
+        for branch in ps.branches:
+            for spec in branch.specs:
+                res = execute_registered_task(
+                    spec,
+                    store=store,
+                    registry=registry,
+                    scratch_root=scratch_root,
+                )
+                if res.status != "succeeded":
+                    break
+
+
+def _submit_planned_systems_slurm(
+    planned_systems: Sequence[_PlannedSystem],
+    *,
+    slurm: SlurmEngine,
+    store: ArtifactStore,
+    log_dir: Path,
+    pipeline_config_path: Path | None,
+) -> tuple[list[SlurmJobSubmission], dict[str, str]]:
+    def _worker_argv(spec: TaskSpec) -> tuple[str, ...]:
+        spec_key = _upload_spec_to_store(store, spec)
+        argv: list[str] = [sys.executable, "-m", "sbdd.cli.main", "worker", f"store://{spec_key}"]
+        if pipeline_config_path is not None:
+            argv.extend(["--config", str(pipeline_config_path.expanduser().resolve())])
+        return tuple(argv)
+
+    all_submissions: list[SlurmJobSubmission] = []
+    job_id_by_task: dict[str, str] = {}
+    for ps in planned_systems:
+        equil_deps: tuple[str, ...] = ()
+        if ps.equil_spec is not None:
+            eq_sub = slurm.submit_task(
+                ps.equil_spec,
+                worker_argv=_worker_argv(ps.equil_spec),
+                log_dir=log_dir,
+            )
+            all_submissions.append(eq_sub)
+            job_id_by_task[eq_sub.task_id] = eq_sub.slurm_job_id
+            equil_deps = (eq_sub.slurm_job_id,)
+        for branch in ps.branches:
+            subs = slurm.submit_chain(
+                branch.specs,
+                worker_argv_factory=_worker_argv,
+                log_dir=log_dir,
+                initial_afterok_job_ids=equil_deps if branch.depends_on_equil else (),
+            )
+            all_submissions.extend(subs)
+            for sub in subs:
+                job_id_by_task[sub.task_id] = sub.slurm_job_id
+    return all_submissions, job_id_by_task
 
 
 def run_dynamics(
@@ -809,7 +898,7 @@ def run_dynamics(
     db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     try:
         with session_scope(factory) as session:
-            total_systems, branches = _plan_all_branches(
+            total_systems, planned_systems = _plan_all_systems(
                 session,
                 store,
                 base_cfg=base_cfg,
@@ -825,10 +914,11 @@ def run_dynamics(
     finally:
         db_engine.dispose()
 
-    equil_entries = [b.equil_entry for b in branches if b.equil_entry is not None]
+    branches = [b for ps in planned_systems for b in ps.branches]
+    equil_entries = [ps.equil_entry for ps in planned_systems if ps.equil_entry is not None]
     chunk_entries = [c for b in branches for c in b.chunk_entries]
 
-    if not branches:
+    if not planned_systems:
         return DynamicsRunResult(
             execution_mode="cache_hit",
             total_systems=total_systems,
@@ -853,16 +943,12 @@ def run_dynamics(
             chunk_tasks=tuple(chunk_entries),
         )
         manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
-        for branch in branches:
-            for spec in branch.specs:
-                res = execute_registered_task(
-                    spec,
-                    store=store,
-                    registry=eng_registry,
-                    scratch_root=scratch_root,
-                )
-                if res.status != "succeeded":
-                    break
+        _execute_planned_systems_local(
+            planned_systems,
+            store=store,
+            registry=eng_registry,
+            scratch_root=scratch_root,
+        )
         rec = reconcile_dynamics_manifest(proj_dir, store, manifest_path=manifest_path)
         return DynamicsRunResult(
             execution_mode="local",
@@ -881,25 +967,13 @@ def run_dynamics(
         else SlurmEngine(cluster_config=pipeline_cfg.slurm)
     )
     log_dir = resolve_slurm_log_dir(pipeline_cfg)
-
-    def _worker_argv(spec: TaskSpec) -> tuple[str, ...]:
-        spec_key = _upload_spec_to_store(store, spec)
-        argv: list[str] = [sys.executable, "-m", "sbdd.cli.main", "worker", f"store://{spec_key}"]
-        if pipeline_config_path is not None:
-            argv.extend(["--config", str(pipeline_config_path.expanduser().resolve())])
-        return tuple(argv)
-
-    all_submissions: list[SlurmJobSubmission] = []
-    job_id_by_task: dict[str, str] = {}
-    for branch in branches:
-        subs = slurm.submit_chain(
-            branch.specs,
-            worker_argv_factory=_worker_argv,
-            log_dir=log_dir,
-        )
-        all_submissions.extend(subs)
-        for sub in subs:
-            job_id_by_task[sub.task_id] = sub.slurm_job_id
+    all_submissions, job_id_by_task = _submit_planned_systems_slurm(
+        planned_systems,
+        slurm=slurm,
+        store=store,
+        log_dir=log_dir,
+        pipeline_config_path=pipeline_config_path,
+    )
 
     updated_equil = tuple(
         e.model_copy(update={"slurm_job_id": job_id_by_task.get(e.task_id)})

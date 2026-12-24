@@ -342,32 +342,31 @@ def test_run_dynamics_slurm_afterok_branch_isolation_and_dry_run(tmp_path: Path)
 
     dry = run_dynamics(proj_dir, store, pipeline_cfg, dry_run=True)
     expected_reps = 2
+    expected_equils = 1
     expected_chunks = 6
     assert dry.execution_mode == "dry_run"
     assert dry.total_replicates_dispatched == expected_reps
-    assert dry.total_equil_tasks == expected_reps
+    assert dry.total_equil_tasks == expected_equils
     assert dry.total_chunk_tasks == expected_chunks
 
     fake_runner = _FakeSbatchRunner()
     slurm = SlurmEngine(process_runner=fake_runner, cluster_config=pipeline_cfg.slurm)
     res = run_dynamics(proj_dir, store, pipeline_cfg, slurm_engine=slurm)
 
-    expected_jobs = 8
+    expected_jobs = 7
     assert res.execution_mode == "slurm"
     assert len(res.submitted_jobs) == expected_jobs
     assert res.manifest_path is not None and res.manifest_path.is_file()
     assert res.slurm_log_dir == pipeline_cfg.slurm.worker_log_dir
 
-    # Branch 1: jobs 0..3 (5001 -> 5002 -> 5003 -> 5004)
+    # Shared equilibration (5001), fanning out to rep 1 (5002->5003->5004) and rep 2 (5005->5006->5007)
     assert res.submitted_jobs[0].dependency_job_ids == ()
     assert res.submitted_jobs[1].dependency_job_ids == ("5001",)
     assert res.submitted_jobs[2].dependency_job_ids == ("5002",)
     assert res.submitted_jobs[3].dependency_job_ids == ("5003",)
-    # Branch 2: jobs 4..7 (5005 independent -> 5006 -> 5007 -> 5008)
-    assert res.submitted_jobs[4].dependency_job_ids == ()
+    assert res.submitted_jobs[4].dependency_job_ids == ("5001",)
     assert res.submitted_jobs[5].dependency_job_ids == ("5005",)
     assert res.submitted_jobs[6].dependency_job_ids == ("5006",)
-    assert res.submitted_jobs[7].dependency_job_ids == ("5007",)
 
     # Verify all 6 pending TrajectoryChunk rows recorded with slurm_job_id
     db_engine, factory = init_project_db(proj_dir / "sbdd_state.db", create_if_missing=False)
