@@ -8,7 +8,7 @@ import shlex
 import time
 from typing import Final
 
-from sbdd.config.pipeline import SlurmClusterConfig
+from sbdd.config.pipeline import PipelineConfig, SlurmClusterConfig
 from sbdd.domain.errors import OrchestrationError
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, TaskSpec
 from sbdd.orchestration.runner import ProcessRunner
@@ -82,6 +82,11 @@ def build_sbatch_script(worker_argv: Sequence[str]) -> str:
     return f"#!/usr/bin/env bash\nset -euo pipefail\nexec {escaped_cmd}\n"
 
 
+def resolve_slurm_log_dir(pipeline_cfg: PipelineConfig) -> Path:
+    """Returns the worker-local directory for Slurm bootstrap stdout/stderr logs (NFS-free)."""
+    return pipeline_cfg.slurm.worker_log_dir
+
+
 def _validate_slurm_hostlist(value: str, flag_name: str) -> str:
     cleaned = value.strip()
     if not cleaned or not SLURM_HOSTLIST_RE.match(cleaned):
@@ -117,6 +122,7 @@ def build_sbatch_argv(
         f"--cpus-per-task={res.cpus}",
         f"--mem={res.mem_gb}G",
         f"--time={format_slurm_walltime(res.walltime_minutes)}",
+        f"--chdir={resolved_logs}",
         f"--output={resolved_logs / f'{spec.task_id}_%j.out'}",
         f"--error={resolved_logs / f'{spec.task_id}_%j.err'}",
     ]

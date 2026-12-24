@@ -87,6 +87,7 @@ from sbdd.orchestration.slurm import (
     format_job_id_ranges,
     format_slurm_job_name,
     format_slurm_walltime,
+    resolve_slurm_log_dir,
 )
 from sbdd.orchestration.worker import execute_registered_task, run_worker_spec_file, run_worker_spec_key
 
@@ -167,6 +168,7 @@ __all__ = [
     "reconcile_receipts",
     "resolve_binary",
     "resolve_node_scratch_dir",
+    "resolve_slurm_log_dir",
     "run_worker_spec_file",
     "run_worker_spec_key",
 ]

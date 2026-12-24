@@ -47,8 +47,12 @@ class SubprocessExecutionError(OrchestrationError):
         argv: tuple[str, ...],
         returncode: int,
         stderr_tail: str = "",
+        stdout_text: str = "",
+        stderr_text: str = "",
     ) -> None:
         super().__init__(message)
         self.argv = argv
         self.returncode = returncode
         self.stderr_tail = stderr_tail
+        self.stdout_text = stdout_text
+        self.stderr_text = stderr_text

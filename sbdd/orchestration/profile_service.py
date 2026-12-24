@@ -48,7 +48,7 @@ from sbdd.engines.admet import (
 from sbdd.orchestration.contracts import TaskInputArtifact, TaskResult, TaskSpec
 from sbdd.orchestration.import_service import PROJECT_CONFIG_FILENAME
 from sbdd.orchestration.registry import EngineRegistry
-from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
+from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission, resolve_slurm_log_dir
 from sbdd.orchestration.worker import execute_registered_task
 from sbdd.storage import ArtifactStore
 
@@ -347,16 +347,12 @@ def _execute_admet_phase(
         rec = reconcile_profile_manifest(resolved_dir, store, manifest_path=manifest_path)
         return "local", rec.admet_ingested, admet_cached_count, (), manifest_path, None
 
-    if pipeline_cfg.storage.nfs_root is None:
-        raise OrchestrationError(
-            "Slurm log directory requires pipeline_cfg.storage.nfs_root to be configured."
-        )
     active_slurm = (
         slurm_engine
         if slurm_engine is not None
         else SlurmEngine(cluster_config=pipeline_cfg.slurm)
     )
-    log_dir = pipeline_cfg.storage.nfs_root / "_runs" / project_cfg.project_id / "profiling" / "logs"
+    log_dir = resolve_slurm_log_dir(pipeline_cfg)
     submissions: list[SlurmJobSubmission] = []
     for spec in specs:
         spec_key = f"_runs/{project_cfg.project_id}/profiling/{spec.task_id}_spec.json"

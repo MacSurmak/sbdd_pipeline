@@ -50,7 +50,7 @@ from sbdd.orchestration.import_service import (
 from sbdd.orchestration.param_service import ParamRunResult, run_param
 from sbdd.orchestration.reconcile import reconcile_receipts
 from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
-from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
+from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission, resolve_slurm_log_dir
 from sbdd.orchestration.worker import execute_registered_task
 from sbdd.storage import ArtifactStore
 
@@ -731,22 +731,12 @@ def run_md_setup(
             manifest_path=manifest_path,
         )
 
-    if pipeline_cfg.storage.nfs_root is None:
-        raise OrchestrationError(
-            "Slurm log directory requires pipeline_cfg.storage.nfs_root to be configured."
-        )
     active_slurm = (
         slurm_engine
         if slurm_engine is not None
         else SlurmEngine(cluster_config=pipeline_cfg.slurm)
     )
-    log_dir = (
-        pipeline_cfg.storage.nfs_root
-        / "_runs"
-        / base_cfg.project_id
-        / "md_setup"
-        / "logs"
-    )
+    log_dir = resolve_slurm_log_dir(pipeline_cfg)
     submissions: list[SlurmJobSubmission] = []
     for spec in specs:
         spec_key = f"_runs/{base_cfg.project_id}/md_setup/{spec.task_id}_spec.json"

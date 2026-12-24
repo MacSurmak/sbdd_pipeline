@@ -1,6 +1,7 @@
 """Combat-grade tests for SlurmEngine (stdin #! script), physical cache delta, worker bridge & invariants."""
 
 import hashlib
+from io import StringIO
 import stat
 import sys
 from pathlib import Path
@@ -8,9 +9,11 @@ from typing import Final
 
 import pytest
 from pydantic import BaseModel, ValidationError
+from rich.console import Console
 from sqlalchemy import select
 
-from sbdd.config import DockingConfig, MdConfig, SlurmClusterConfig, compute_param_hash
+from sbdd.cli.project_cmds import _print_slurm_failure_logs
+from sbdd.config import DockingConfig, MdConfig, PipelineConfig, SlurmClusterConfig, StorageConfig, compute_param_hash
 from sbdd.db import (
     Artifact,
     DockingPose,
@@ -24,13 +27,15 @@ from sbdd.db import (
     register_artifact,
     session_scope,
 )
-from sbdd.domain.errors import OrchestrationError
+from sbdd.domain.errors import OrchestrationError, SubprocessExecutionError
 from sbdd.orchestration import (
     CommandSpec,
     EngineAdapter,
     EngineRegistry,
+    NodeRunner,
     ResourceSpec,
     SlurmEngine,
+    SlurmJobSubmission,
     StageName,
     TaskInputArtifact,
     TaskResult,
@@ -41,6 +46,7 @@ from sbdd.orchestration import (
     compute_missing_md_chunks,
     format_slurm_walltime,
     reconcile_receipts,
+    resolve_slurm_log_dir,
     run_worker_spec_file,
 )
 from sbdd.storage import ArtifactRef, NfsArtifactStore
@@ -529,3 +535,91 @@ def test_slurm_nodelist_and_exclude_flags_and_fail_fast(tmp_path: Path) -> None:
 
     with pytest.raises(OrchestrationError, match="Invalid Slurm --nodelist"):
         build_sbatch_argv(spec, log_dir=tmp_path, nodelist="bigcomp; rm -rf /")
+
+
+def test_slurm_zero_nfs_s3_config_worker_log_dir_and_chdir(tmp_path: Path) -> None:
+    """Verifies S3-only PipelineConfig (nfs_root=None) resolves worker-local /tmp logs with --chdir."""
+    s3_cfg = PipelineConfig(
+        cluster_name="remote-s3-cluster",
+        storage=StorageConfig(
+            backend="s3",
+            s3_endpoint="https://rustfs.example.internal",
+            s3_bucket="sbdd-artifacts",
+        ),
+        slurm=SlurmClusterConfig(partition="main"),
+    )
+    assert s3_cfg.storage.nfs_root is None
+    log_dir = resolve_slurm_log_dir(s3_cfg)
+    assert log_dir == Path("/tmp")
+
+    spec = _make_task_spec("s3_task_01", resources=ResourceSpec(gpus=1))
+    argv = build_sbatch_argv(spec, log_dir=log_dir, cluster_config=s3_cfg.slurm)
+    assert "--chdir=/tmp" in argv
+    assert "--output=/tmp/s3_task_01_%j.out" in argv
+    assert "--error=/tmp/s3_task_01_%j.err" in argv
+
+    with pytest.raises(ValueError, match="worker_log_dir must be an absolute"):
+        SlurmClusterConfig(partition="main", worker_log_dir=Path("relative/logs"))
+
+
+def test_node_runner_publishes_stdout_stderr_to_store_and_cli_reads_without_local_logs(
+    tmp_path: Path,
+) -> None:
+    """Verifies NodeRunner publishes .out/.err into ArtifactStore and CLI prints them without NFS logs."""
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    store = NfsArtifactStore(root_dir=store_dir)
+    runner = NodeRunner(store, scratch_root=tmp_path / "scratch")
+
+    fail_spec = _make_task_spec(
+        "fail_task_01",
+        resources=ResourceSpec(cpus=1),
+    ).model_copy(
+        update={
+            "command": CommandSpec(
+                argv=(
+                    sys.executable,
+                    "-c",
+                    "import sys; print('STDOUT_DIAG_LINE'); print('STDERR_FATAL_LINE', file=sys.stderr); sys.exit(2)",
+                ),
+                timeout_seconds=30,
+            )
+        }
+    )
+
+    with pytest.raises(SubprocessExecutionError):
+        runner.execute_task(fail_spec, collect_outputs=lambda _w: ({}, {}))
+
+    receipt_key = f"{fail_spec.output_prefix}/{fail_spec.task_id}_result.json"
+    assert store.exists(receipt_key)
+    receipt = TaskResult.model_validate_json(store.read_bytes(receipt_key).decode("utf-8"))
+    assert receipt.status == "failed"
+    assert receipt.stdout_log_key == f"{fail_spec.output_prefix}/{fail_spec.task_id}.out"
+    assert receipt.stderr_log_key == f"{fail_spec.output_prefix}/{fail_spec.task_id}.err"
+    assert receipt.stdout_log_key is not None
+    assert receipt.stderr_log_key is not None
+    assert "STDOUT_DIAG_LINE" in store.read_bytes(receipt.stdout_log_key).decode("utf-8")
+    assert "STDERR_FATAL_LINE" in store.read_bytes(receipt.stderr_log_key).decode("utf-8")
+
+    # Master CLI has NO local Slurm log files, yet prints full diagnostics strictly from ArtifactStore
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=120)
+    empty_local_dir = tmp_path / "empty_worker_tmp"
+    empty_local_dir.mkdir()
+    _print_slurm_failure_logs(
+        [
+            SlurmJobSubmission(
+                task_id=fail_spec.task_id,
+                slurm_job_id="99999",
+                receipt_key=receipt_key,
+            )
+        ],
+        failed_or_pending_ids={fail_spec.task_id},
+        store=store,
+        log_dir=empty_local_dir,
+        console=console,
+    )
+    rendered = buf.getvalue()
+    assert "STDERR_FATAL_LINE" in rendered
+    assert "STDOUT_DIAG_LINE" in rendered
+    assert "store://" in rendered

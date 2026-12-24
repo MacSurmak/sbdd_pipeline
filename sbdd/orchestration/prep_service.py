@@ -89,7 +89,7 @@ from sbdd.orchestration.import_service import (
     PROJECT_CONFIG_FILENAME,
 )
 from sbdd.orchestration.registry import EngineRegistry
-from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
+from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission, resolve_slurm_log_dir
 from sbdd.orchestration.worker import execute_registered_task
 from sbdd.storage.protocol import ArtifactRef, ArtifactStore
 
@@ -1783,11 +1783,7 @@ def run_prep(
     manifest_path = resolved_dir / PREP_MANIFEST_FILENAME
     if manifest_path.is_file():
         reconcile_prep_manifest(resolved_dir, store, manifest_path=manifest_path)
-    if pipeline_cfg.storage.nfs_root is None:
-        raise OrchestrationError(
-            "Slurm log directory requires pipeline_cfg.storage.nfs_root to be configured."
-        )
-    log_dir = pipeline_cfg.storage.nfs_root / "_runs" / project_cfg.project_id / "prep" / "logs"
+    log_dir = resolve_slurm_log_dir(pipeline_cfg)
 
     with project_session(resolved_dir, create_if_missing=False) as session:
         raw_frames = _select_raw_frames(session, target=target, frames=frames)

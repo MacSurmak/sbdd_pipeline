@@ -451,7 +451,7 @@ def test_run_redock_local_insitu_rmsd_and_slurm_reconcile(
     assert len(res_slurm.submitted_jobs) == 1
     assert not (proj_dir / ".sbdd_specs").exists()
     assert not (proj_dir / ".sbdd_logs").exists()
-    assert res_slurm.slurm_log_dir == (tmp_path / "store" / "_runs" / "dock_e2e" / "docking" / "logs").resolve()
+    assert res_slurm.slurm_log_dir == pipeline_cfg.slurm.worker_log_dir
 
     task_id = res_slurm.submitted_jobs[0].task_id
     spec_key = f"_runs/dock_e2e/docking/{task_id}_spec.json"

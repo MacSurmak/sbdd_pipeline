@@ -221,6 +221,8 @@ class TaskResult(BaseModel):
     outputs: tuple[TaskOutputArtifact, ...] = ()
     metrics: dict[str, float | int | str | bool] = Field(default_factory=dict)
     error_message: str | None = None
+    stdout_log_key: str | None = None
+    stderr_log_key: str | None = None
 
     @field_validator("task_id")
     @classmethod
@@ -236,6 +238,11 @@ class TaskResult(BaseModel):
     @classmethod
     def _validate_param_hash(cls, value: str) -> str:
         return _check_sha256(value)
+
+    @field_validator("stdout_log_key", "stderr_log_key")
+    @classmethod
+    def _validate_log_key(cls, value: str | None) -> str | None:
+        return _check_artifact_key(value) if value is not None else None
 
     @model_validator(mode="after")
     def _validate_status_invariants(self) -> "TaskResult":

@@ -49,6 +49,7 @@ from sbdd.orchestration import (
     SlurmWaitSnapshot,
     format_job_id_ranges,
     SlurmJobSubmission,
+    TaskResult,
     get_project_tree_snapshot,
     clean_project_scratch,
     get_substance_lineage,
@@ -633,30 +634,71 @@ def _print_store_grompp_audits(
             print_grompp_audit_jsonl(local_audit, console)
 
 
+def _print_store_log_tail(
+    store: ArtifactStore,
+    *,
+    label: str,
+    log_key: str | None,
+    console: Console,
+) -> bool:
+    if log_key is None or not store.exists(log_key):
+        return False
+    text = store.read_bytes(log_key).decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    tail = "\n".join(lines[-30:]) if lines else "(empty)"
+    console.print(f"[yellow]{label} (store://{log_key}):[/yellow]\n{tail}")
+    return True
+
+
 def _print_slurm_failure_logs(
     submitted_jobs: Sequence[SlurmJobSubmission],
     *,
     failed_or_pending_ids: set[str],
+    store: ArtifactStore,
     log_dir: Path | None,
     console: Console,
 ) -> None:
-    if log_dir is None:
-        return
     for sub in submitted_jobs:
         if sub.task_id not in failed_or_pending_ids:
             continue
-        err_log = log_dir / f"{sub.task_id}_{sub.slurm_job_id}.err"
-        out_log = log_dir / f"{sub.task_id}_{sub.slurm_job_id}.out"
         console.print(
             f"[red]Task '{sub.task_id}' (Slurm job {sub.slurm_job_id}) failed/missing receipt.[/red]"
         )
+        if store.exists(sub.receipt_key):
+            receipt = TaskResult.model_validate_json(
+                store.read_bytes(sub.receipt_key).decode("utf-8", errors="replace")
+            )
+            printed_any = _print_store_log_tail(
+                store, label="stderr", log_key=receipt.stderr_log_key, console=console
+            )
+            printed_any = (
+                _print_store_log_tail(
+                    store, label="stdout", log_key=receipt.stdout_log_key, console=console
+                )
+                or printed_any
+            )
+            if not printed_any and receipt.error_message:
+                console.print(f"[yellow]error_message:[/yellow]\n{receipt.error_message}")
+            continue
+        if log_dir is None:
+            console.print(
+                f"[yellow]No receipt in ArtifactStore; inspect `sacct -X -j {sub.slurm_job_id}`.[/yellow]"
+            )
+            continue
+        err_log = log_dir / f"{sub.task_id}_{sub.slurm_job_id}.err"
+        out_log = log_dir / f"{sub.task_id}_{sub.slurm_job_id}.out"
+        found_local = False
         for label, log_path in (("stderr", err_log), ("stdout", out_log)):
             if log_path.is_file():
+                found_local = True
                 lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                tail = "\n".join(lines[-25:]) if lines else "(empty)"
+                tail = "\n".join(lines[-30:]) if lines else "(empty)"
                 console.print(f"[yellow]{label} ({log_path}):[/yellow]\n{tail}")
-            else:
-                console.print(f"[yellow]{label} log not found at {log_path}[/yellow]")
+        if not found_local:
+            console.print(
+                f"[yellow]No receipt in ArtifactStore (bootstrap failure before worker start); "
+                f"check `sacct -X -j {sub.slurm_job_id}` or worker-local {err_log}[/yellow]"
+            )
 
 
 def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
@@ -727,6 +769,7 @@ def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
                 _print_slurm_failure_logs(
                     res.submitted_jobs,
                     failed_or_pending_ids=bad_ids,
+                    store=store,
                     log_dir=res.slurm_log_dir,
                     console=console,
                 )
@@ -974,6 +1017,7 @@ def _handle_dock_or_redock(
             _print_slurm_failure_logs(
                 res.submitted_jobs,
                 failed_or_pending_ids=bad_ids,
+                store=store,
                 log_dir=res.slurm_log_dir,
                 console=console,
             )
@@ -1087,6 +1131,7 @@ def _handle_profile_command(args: argparse.Namespace, *, console: Console) -> in
         _print_slurm_failure_logs(
             res.submitted_jobs,
             failed_or_pending_ids=bad_ids,
+            store=store,
             log_dir=res.slurm_log_dir,
             console=console,
         )
@@ -1313,6 +1358,7 @@ def _handle_param_command(args: argparse.Namespace, *, console: Console) -> int:
             _print_slurm_failure_logs(
                 res.submitted_jobs,
                 failed_or_pending_ids=bad_ids,
+                store=store,
                 log_dir=res.slurm_log_dir,
                 console=console,
             )
@@ -1382,6 +1428,7 @@ def _handle_md_setup_command(args: argparse.Namespace, *, console: Console) -> i
             _print_slurm_failure_logs(
                 res.param_result.submitted_jobs,
                 failed_or_pending_ids=bad_p,
+                store=store,
                 log_dir=res.param_result.slurm_log_dir,
                 console=console,
             )
@@ -1437,6 +1484,7 @@ def _handle_md_setup_command(args: argparse.Namespace, *, console: Console) -> i
             _print_slurm_failure_logs(
                 res.submitted_jobs,
                 failed_or_pending_ids=bad_ids,
+                store=store,
                 log_dir=res.slurm_log_dir,
                 console=console,
             )
@@ -1527,6 +1575,7 @@ def _handle_dynamics_command(args: argparse.Namespace, *, console: Console) -> i
             _print_slurm_failure_logs(
                 res.submitted_jobs,
                 failed_or_pending_ids=bad_ids,
+                store=store,
                 log_dir=res.slurm_log_dir,
                 console=console,
             )

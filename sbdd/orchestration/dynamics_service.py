@@ -46,7 +46,7 @@ from sbdd.orchestration.import_service import (
 )
 from sbdd.orchestration.reconcile import reconcile_receipts
 from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
-from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission
+from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission, resolve_slurm_log_dir
 from sbdd.orchestration.worker import execute_registered_task
 from sbdd.storage import ArtifactStore
 
@@ -767,16 +767,6 @@ def _plan_all_branches(
     return len(ready_systems), branches
 
 
-def _resolve_dynamics_log_dir(pipeline_cfg: PipelineConfig, project_id: str) -> Path:
-    if pipeline_cfg.storage.nfs_root is None:
-        raise OrchestrationError(
-            "Slurm dynamics execution requires storage.nfs_root in pipeline.yaml."
-        )
-    log_dir = pipeline_cfg.storage.nfs_root / "_runs" / project_id / "dynamics" / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return log_dir
-
-
 def run_dynamics(
     project_dir: Path,
     store: ArtifactStore,
@@ -890,7 +880,7 @@ def run_dynamics(
         if slurm_engine is not None
         else SlurmEngine(cluster_config=pipeline_cfg.slurm)
     )
-    log_dir = _resolve_dynamics_log_dir(pipeline_cfg, base_cfg.project_id)
+    log_dir = resolve_slurm_log_dir(pipeline_cfg)
 
     def _worker_argv(spec: TaskSpec) -> tuple[str, ...]:
         spec_key = _upload_spec_to_store(store, spec)

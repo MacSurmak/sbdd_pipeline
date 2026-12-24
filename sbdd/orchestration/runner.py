@@ -144,16 +144,23 @@ class ProcessRunner:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
+            stdout_raw = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout if exc.stdout is not None else "")
+            )
             stderr_raw = (
                 exc.stderr.decode("utf-8", errors="replace")
                 if isinstance(exc.stderr, bytes)
-                else (exc.stderr or "")
+                else (exc.stderr if exc.stderr is not None else "")
             )
             raise SubprocessExecutionError(
                 f"Command timed out after {command.timeout_seconds}s: {' '.join(command.argv)}",
                 argv=command.argv,
                 returncode=EXECUTION_INFRA_ERROR_CODE,
                 stderr_tail=stderr_raw[-STDERR_TAIL_MAX_CHARS:],
+                stdout_text=stdout_raw,
+                stderr_text=stderr_raw,
             ) from exc
         except OSError as exc:
             raise SubprocessExecutionError(
@@ -179,6 +186,8 @@ class ProcessRunner:
                 argv=command.argv,
                 returncode=proc.returncode,
                 stderr_tail=tail,
+                stdout_text=stdout_text,
+                stderr_text=stderr_text,
             )
 
         return ProcessResult(
@@ -221,6 +230,23 @@ class NodeRunner:
         receipt_key = f"{spec.output_prefix}/{spec.task_id}_result.json"
         payload = (result.model_dump_json(indent=2) + "\n").encode("utf-8")
         self._store.put_bytes(receipt_key, payload, overwrite=True)
+
+    def _publish_process_logs(
+        self,
+        spec: TaskSpec,
+        *,
+        stdout_text: str,
+        stderr_text: str,
+    ) -> tuple[str | None, str | None]:
+        stdout_key: str | None = None
+        stderr_key: str | None = None
+        if stdout_text:
+            stdout_key = f"{spec.output_prefix}/{spec.task_id}.out"
+            self._store.put_bytes(stdout_key, stdout_text.encode("utf-8"), overwrite=True)
+        if stderr_text:
+            stderr_key = f"{spec.output_prefix}/{spec.task_id}.err"
+            self._store.put_bytes(stderr_key, stderr_text.encode("utf-8"), overwrite=True)
+        return stdout_key, stderr_key
 
     def _stage_in_all(self, spec: TaskSpec, in_dir: Path) -> None:
         for inp in spec.inputs:
@@ -301,9 +327,12 @@ class NodeRunner:
                 telemetry.emit_phase(
                     step=2, total=3, step_info=f"Running {spec.engine}"
                 )
-                self._runner.run(effective_cmd, cwd=work_dir)
+                proc_res = self._runner.run(effective_cmd, cwd=work_dir)
 
                 telemetry.emit_phase(step=3, total=3, step_info="Stage-Out")
+                stdout_key, stderr_key = self._publish_process_logs(
+                    spec, stdout_text=proc_res.stdout, stderr_text=proc_res.stderr
+                )
                 collected_files, metrics = collect_outputs(work_dir)
                 outputs = self._stage_out_all(spec, work_dir, collected_files)
                 result = TaskResult(
@@ -316,6 +345,8 @@ class NodeRunner:
                     duration_seconds=max(0.0, time.monotonic() - t0),
                     outputs=outputs,
                     metrics=metrics,
+                    stdout_log_key=stdout_key,
+                    stderr_log_key=stderr_key,
                 )
                 if publish_receipt:
                     self._publish_receipt(spec, result)
@@ -323,6 +354,9 @@ class NodeRunner:
             except SubprocessExecutionError as exc:
                 err_detail = str(exc)
                 if publish_receipt:
+                    stdout_key, stderr_key = self._publish_process_logs(
+                        spec, stdout_text=exc.stdout_text, stderr_text=exc.stderr_text
+                    )
                     self._publish_receipt(
                         spec,
                         TaskResult(
@@ -334,6 +368,8 @@ class NodeRunner:
                             exit_code=exc.returncode,
                             duration_seconds=max(0.0, time.monotonic() - t0),
                             error_message=err_detail,
+                            stdout_log_key=stdout_key,
+                            stderr_log_key=stderr_key,
                         ),
                     )
                 raise

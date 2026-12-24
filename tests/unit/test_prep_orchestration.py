@@ -598,8 +598,7 @@ def test_run_prep_slurm_membrane_dag_has_ppm_orient_and_apply_membrane_dependenc
     )
     assert res.phase == "phase2_prep"
     assert res.mode == "slurm"
-    assert pipeline_cfg.storage.nfs_root is not None
-    assert res.slurm_log_dir == pipeline_cfg.storage.nfs_root / "_runs" / "mem_dag" / "prep" / "logs"
+    assert res.slurm_log_dir == pipeline_cfg.slurm.worker_log_dir
     assert len(res.submitted_jobs) == _EXPECTED_MEMBRANE_DAG_JOBS
     assert [s.task_id for s in res.submitted_jobs] == [
         "ext_gat1_f1",

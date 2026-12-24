@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class StorageConfig(BaseModel):
@@ -42,6 +42,16 @@ class SlurmClusterConfig(BaseModel):
     gres_gpu: str = Field(default="gpu:1", min_length=1)
     max_concurrent_jobs: int = Field(default=8, ge=1)
     tmpdir_env_var: str = Field(default="SLURM_TMPDIR", min_length=1)
+    worker_log_dir: Path = Field(default=Path("/tmp"))
+
+    @field_validator("worker_log_dir")
+    @classmethod
+    def _validate_worker_log_dir(cls, value: Path) -> Path:
+        if not value.is_absolute():
+            raise ValueError(
+                f"slurm.worker_log_dir must be an absolute worker-local path, got: {value}"
+            )
+        return value
 
 
 class ToolRuntimeConfig(BaseModel):
