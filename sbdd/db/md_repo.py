@@ -8,6 +8,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import joinedload
 
 from sbdd.db.models import (
+    Artifact,
     DockingPose,
     MdSystem,
     ReceptorFrame,
@@ -133,6 +134,34 @@ def list_completed_trajectory_chunks(
             .order_by(TrajectoryChunk.chunk_index)
         ).all()
     )
+
+
+def find_latest_equil_artifact_triplet(
+    session: DbSession,
+    *,
+    system_name: str,
+) -> tuple[str, str, str] | None:
+    """Finds the latest completed `(eq_final.gro, eq_final.cpt, eq_final.tpr)` keys in 3NF `artifacts`."""
+    prefix = f"systems/{system_name}/md/equil/"
+    tpr_keys = list(
+        session.scalars(
+            select(Artifact.key)
+            .where(Artifact.key.like(f"{prefix}%/eq_final.tpr"))
+            .order_by(Artifact.id.desc())
+        ).all()
+    )
+    for tpr_key in tpr_keys:
+        parent = tpr_key.rsplit("/", 1)[0]
+        gro_key = f"{parent}/eq_final.gro"
+        cpt_key = f"{parent}/eq_final.cpt"
+        present = set(
+            session.scalars(
+                select(Artifact.key).where(Artifact.key.in_((gro_key, cpt_key, tpr_key)))
+            ).all()
+        )
+        if present == {gro_key, cpt_key, tpr_key}:
+            return (gro_key, cpt_key, tpr_key)
+    return None
 
 
 def has_completed_trajectory_chunks(

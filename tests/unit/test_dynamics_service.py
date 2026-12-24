@@ -884,3 +884,48 @@ def test_split_equilibration_guard_and_prior_manifest_reuse(tmp_path: Path) -> N
 
     with pytest.raises(OrchestrationError, match="Refusing to run a new equilibration"):
         run_dynamics(proj_guard, store_guard, pipe_guard, dry_run=True)
+
+
+def test_reuses_equilibration_from_3nf_artifacts_without_manifest(tmp_path: Path) -> None:
+    """Reuses a completed legacy equilibration recorded in 3NF `artifacts` even without a manifest."""
+    proj_dir, store, pipeline_cfg = _seed_ready_project(
+        tmp_path, replicates=2, total_time_ns=10.0, chunk_size_ns=10.0, membrane=False
+    )
+    old_prefix = "systems/ryr2_lig1/md/equil/legacyhash99"
+    dummy_sha = "1" * 64
+    for name in ("eq_final.gro", "eq_final.cpt", "eq_final.tpr"):
+        store.put_bytes(f"{old_prefix}/{name}", b"equil-from-db", overwrite=True)
+    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
+    try:
+        with session_scope(factory) as session:
+            for ext in ("gro", "cpt", "tpr"):
+                session.add(
+                    Artifact(
+                        key=f"{old_prefix}/eq_final.{ext}",
+                        sha256=dummy_sha,
+                        size_bytes=13,
+                        kind=ext,
+                    )
+                )
+            session.add(
+                TrajectoryChunk(
+                    md_system_id=1,
+                    replicate=1,
+                    chunk_index=1,
+                    start_ns=0.0,
+                    end_ns=10.0,
+                    status="completed",
+                    tpr_artifact_key=None,
+                    xtc_artifact_key=None,
+                    cpt_artifact_key=None,
+                )
+            )
+    finally:
+        db_engine.dispose()
+
+    fake_runner = _FakeSbatchRunner()
+    slurm = SlurmEngine(process_runner=fake_runner, cluster_config=pipeline_cfg.slurm)
+    res = run_dynamics(proj_dir, store, pipeline_cfg, slurm_engine=slurm)
+    assert res.total_equil_tasks == 0
+    expected_chunks = 2
+    assert res.total_chunk_tasks == expected_chunks

@@ -23,6 +23,7 @@ from sbdd.config.resolver import JsonNode
 from sbdd.db import (
     DbSession,
     MdSystem,
+    find_latest_equil_artifact_triplet,
     has_completed_trajectory_chunks,
     open_project_db,
     list_completed_trajectory_chunks,
@@ -380,6 +381,34 @@ def _promote_equil_triplet(
     for src_key, dst_key in zip(src_triplet, dst_triplet, strict=True):
         if src_key != dst_key and not store.exists(dst_key):
             store.put_bytes(dst_key, store.read_bytes(src_key), overwrite=False)
+
+
+def _resolve_cached_equil_triplet(
+    session: DbSession,
+    store: ArtifactStore,
+    *,
+    sys_obj: MdSystem,
+    canonical_triplet: tuple[str, str, str],
+    manifest_path: Path,
+    force: bool,
+    dry_run: bool,
+) -> tuple[bool, tuple[str, str, str]]:
+    """Resolves a verified completed equilibration triplet from canonical store, manifest, or 3NF DB."""
+    if force:
+        return False, canonical_triplet
+    if all(store.exists(k) for k in canonical_triplet):
+        return True, canonical_triplet
+    prior_triplet = _resolve_prior_manifest_equil_triplet(store, manifest_path, int(sys_obj.id))
+    if prior_triplet is None:
+        db_triplet = find_latest_equil_artifact_triplet(session, system_name=sys_obj.name)
+        if db_triplet is not None and all(store.exists(k) for k in db_triplet):
+            prior_triplet = db_triplet
+    if prior_triplet is not None:
+        if not dry_run:
+            _promote_equil_triplet(store, prior_triplet, canonical_triplet)
+            return True, canonical_triplet
+        return True, prior_triplet
+    return False, canonical_triplet
 
 
 def _resolve_prior_manifest_equil_triplet(
@@ -871,17 +900,15 @@ def _plan_all_systems(
             maxwarn=sys_maxwarn,
             urgent=urgent,
         )
-        eq_cached = (not force) and all(store.exists(k) for k in eq_triplet)
-        if not eq_cached and not force:
-            prior_triplet = _resolve_prior_manifest_equil_triplet(
-                store, manifest_path, int(sys_obj.id)
-            )
-            if prior_triplet is not None:
-                if not dry_run:
-                    _promote_equil_triplet(store, prior_triplet, eq_triplet)
-                else:
-                    eq_triplet = prior_triplet
-                eq_cached = True
+        eq_cached, eq_triplet = _resolve_cached_equil_triplet(
+            session,
+            store,
+            sys_obj=sys_obj,
+            canonical_triplet=eq_triplet,
+            manifest_path=manifest_path,
+            force=force,
+            dry_run=dry_run,
+        )
         if not eq_cached and not force and has_completed_trajectory_chunks(session, md_system_id=int(sys_obj.id)):
             raise OrchestrationError(
                 f"Refusing to run a new equilibration for '{sys_obj.name}' while completed "
