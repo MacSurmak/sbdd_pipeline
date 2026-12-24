@@ -139,6 +139,7 @@ def build_sbatch_argv(
             if not SLURM_JOB_ID_RE.match(dep_id):
                 raise OrchestrationError(f"Invalid Slurm dependency job ID: {dep_id!r}")
         args.append(f"--dependency=afterok:{':'.join(afterok_job_ids)}")
+        args.append("--kill-on-invalid-dep=yes")
 
     return tuple(args)
 

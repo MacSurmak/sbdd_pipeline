@@ -802,6 +802,10 @@ def run_dynamics(
     equil_adapter = eng_registry.get("md_run", GROMACS_EQUIL_ENGINE_NAME)
     prod_adapter = eng_registry.get("md_run", GROMACS_PROD_ENGINE_NAME)
 
+    existing_manifest = proj_dir / DYNAMICS_MANIFEST_FILENAME
+    if not force and not dry_run and existing_manifest.is_file():
+        reconcile_dynamics_manifest(proj_dir, store, manifest_path=existing_manifest)
+
     db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     try:
         with session_scope(factory) as session:

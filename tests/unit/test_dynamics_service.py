@@ -13,6 +13,12 @@ from sqlalchemy import select
 
 from sbdd.cli.main import build_parser
 from sbdd.config.pipeline import PipelineConfig, SlurmClusterConfig, StorageConfig, ToolRuntimeConfig
+from sbdd.engines.gromacs import equilibrate, prod_chunk
+from sbdd.engines.gromacs.adapters import (
+    GromacsEquilAdapter,
+    GromacsMdpParams,
+    GromacsProdChunkAdapter,
+)
 from sbdd.db import (
     Artifact,
     MdSystem,
@@ -478,21 +484,25 @@ def test_run_dynamics_branch_isolated_failure_and_maxwarn_validation(tmp_path: P
     assert len(rec.pending_tasks) == 1
 
 
-def test_cli_dynamics_and_reconcile_stage_parsing() -> None:
-    """Verifies `sbdd dynamics` and `sbdd reconcile --stage dynamics` CLI parser registration."""
+def test_cli_dynamics_has_no_wait_and_reconcile_subcommand_is_removed() -> None:
+    """Verifies `--wait` and manual `reconcile` are removed from CLI (always automatic)."""
     parser = build_parser()
     dyn_args = parser.parse_args(
-        ["dynamics", "--systems", "ryr2_lig1", "--maxwarn", "ryr2_lig1=1", "--wait", "--urgent"]
+        ["dynamics", "--systems", "ryr2_lig1", "--maxwarn", "ryr2_lig1=1", "--urgent"]
     )
     assert dyn_args.subcommand == "dynamics"
     assert dyn_args.systems == ["ryr2_lig1"]
     assert dyn_args.maxwarn == "ryr2_lig1=1"
-    assert dyn_args.wait is True
     assert dyn_args.urgent is True
 
-    rec_args = parser.parse_args(["reconcile", "--stage", "dynamics"])
-    assert rec_args.subcommand == "reconcile"
-    assert rec_args.stage == "dynamics"
+    for forbidden in (
+        ["dynamics", "--wait"],
+        ["md-setup", "--wait"],
+        ["param", "--wait"],
+        ["reconcile"],
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(forbidden)
 
 
 def test_md_config_custom_cpus_and_prod_restraints_propagate(tmp_path: Path) -> None:
@@ -526,3 +536,140 @@ def test_md_config_custom_cpus_and_prod_restraints_propagate(tmp_path: Path) -> 
         cmd_argv = spec_data["command"]["argv"]
         mdp_json = json.loads(cmd_argv[cmd_argv.index("--mdp_params_json") + 1])
         assert mdp_json["prod_restraints_fc"] == "50"
+
+
+def test_gromacs_adapters_pass_leading_dash_mdrun_flags_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies leading-dash mdrun flags survive argparse in equilibrate and prod_chunk."""
+    mdp_params = GromacsMdpParams(
+        is_membrane=False,
+        temperature=310.15,
+        chunk_ns=10.0,
+        dt_ps="0.004",
+        nstlist=100,
+        verlet_buffer_tol="0.005",
+        tau_t="1.0",
+        compressibility_val="4.5e-5",
+        tau_p="5.0",
+        disp_corr_val="EnerPres",
+        lincs_order=6,
+        lincs_iter=2,
+        restraint_forces=(1000, 500),
+        prod_restraints_fc="0",
+    )
+
+    eq_adapter = GromacsEquilAdapter(gromacs_bin="/opt/containers/bin/gmx")
+    eq_cfg = GromacsEquilTaskConfig(
+        sys_name="26IX_rep1",
+        water="opc",
+        cpus=8,
+        posre_count=1,
+        minim_flags="-ntmpi 1",
+        eq_flags="-nb gpu -pme gpu -bonded gpu",
+        maxwarn=2,
+        mdp_params=mdp_params,
+    )
+    eq_spec = eq_adapter.build_command(
+        {
+            "input_gro": tmp_path / "in.gro",
+            "topol": tmp_path / "topol.top",
+            "ndx": tmp_path / "index.ndx",
+            "posre_0": tmp_path / "posre_Protein_1000.itp",
+        },
+        tmp_path,
+        eq_cfg,
+    )
+    assert "--minim_flags=-ntmpi 1" in eq_spec.argv
+    assert "--eq_flags=-nb gpu -pme gpu -bonded gpu" in eq_spec.argv
+
+    captured_eq: list[equilibrate.EquilibrationRequest] = []
+    monkeypatch.setattr(
+        equilibrate,
+        "run_equilibration",
+        lambda req: captured_eq.append(req) or (tmp_path / "a", tmp_path / "b", tmp_path / "c"),
+    )
+    monkeypatch.setattr("sys.argv", ["equilibrate", *eq_spec.argv[3:]])
+    equilibrate.main()
+    assert len(captured_eq) == 1
+    assert captured_eq[0].minim_flags == "-ntmpi 1"
+    assert captured_eq[0].eq_flags == "-nb gpu -pme gpu -bonded gpu"
+
+    prod_adapter = GromacsProdChunkAdapter(gromacs_bin="/opt/containers/bin/gmx")
+    prod_cfg = GromacsProdChunkTaskConfig(
+        sys_name="26IX_rep1",
+        water="opc",
+        chunk_idx=1,
+        chunk_ns=10.0,
+        cpus=8,
+        posre_count=1,
+        prod_flags="-nb gpu -pme gpu -bonded gpu",
+        maxwarn=2,
+        mdp_params=mdp_params,
+    )
+    prod_spec = prod_adapter.build_command(
+        {
+            "prev_gro": tmp_path / "eq.gro",
+            "prev_cpt": tmp_path / "eq.cpt",
+            "prev_tpr": tmp_path / "eq.tpr",
+            "topol": tmp_path / "topol.top",
+            "ndx": tmp_path / "index.ndx",
+            "posre_0": tmp_path / "posre_Protein_1000.itp",
+        },
+        tmp_path,
+        prod_cfg,
+    )
+    assert "--prod_flags=-nb gpu -pme gpu -bonded gpu" in prod_spec.argv
+
+    captured_prod: list[prod_chunk.ProdChunkRequest] = []
+    monkeypatch.setattr(
+        prod_chunk,
+        "run_prod_chunk",
+        lambda req: captured_prod.append(req) or (tmp_path / "meta.json"),
+    )
+    monkeypatch.setattr("sys.argv", ["prod_chunk", *prod_spec.argv[3:]])
+    prod_chunk.main()
+    assert len(captured_prod) == 1
+    assert captured_prod[0].prod_flags == "-nb gpu -pme gpu -bonded gpu"
+
+
+def test_run_dynamics_auto_reconciles_interrupted_manifest_without_losing_chunks(
+    tmp_path: Path,
+) -> None:
+    """Verifies re-running dynamics after an interrupted run auto-recovers every completed chunk."""
+    proj_dir, store, pipeline_cfg = _seed_ready_project(
+        tmp_path, replicates=2, total_time_ns=20.0, chunk_size_ns=10.0, membrane=False
+    )
+    failing_registry = EngineRegistry()
+    failing_registry.register(_StubEquilAdapter())
+    failing_registry.register(_StubProdAdapter(fail_sys_name="ryr2_lig1_rep2"))
+
+    # Run 1: rep1 finishes equil + 2 chunks, rep2 finishes equil then crashes on chunk 1
+    with pytest.raises(SubprocessExecutionError):
+        run_dynamics(
+            proj_dir,
+            store,
+            pipeline_cfg,
+            local=True,
+            registry=failing_registry,
+            scratch_root=tmp_path / "scratch_1",
+        )
+
+    # Run 2 (NO manual reconcile!): must auto-ingest rep1 (equil+2 chunks) + rep2 (equil)
+    # and compute ONLY rep2's 2 missing chunks.
+    clean_registry = EngineRegistry()
+    clean_registry.register(_StubEquilAdapter())
+    clean_registry.register(_StubProdAdapter())
+    res = run_dynamics(
+        proj_dir,
+        store,
+        pipeline_cfg,
+        local=True,
+        registry=clean_registry,
+        scratch_root=tmp_path / "scratch_2",
+    )
+    assert res.total_replicates_dispatched == 1
+    assert res.total_equil_tasks == 0
+    expected_remaining_chunks = 2
+    assert res.total_chunk_tasks == expected_remaining_chunks
+    assert res.completed_chunks == expected_remaining_chunks

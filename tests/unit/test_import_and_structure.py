@@ -424,7 +424,6 @@ def test_init_project_fails_fast_on_missing_directory_or_file(tmp_path: Path) ->
         ["dock", "--project", "/tmp"],
         ["redock", "--project", "/tmp"],
         ["tables", "--project", "/tmp"],
-        ["reconcile", "--project", "/tmp"],
         ["add", "fasta", "x.fasta", "--project", "/tmp"],
     ],
 )

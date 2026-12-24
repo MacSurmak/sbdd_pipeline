@@ -379,6 +379,10 @@ def run_param(
     )
     target_ff, target_method = validate_param_combination(eff_ff, eff_method)
 
+    existing_manifest = resolved_dir / PARAM_MANIFEST_FILENAME
+    if not reparametrize and not dry_run and existing_manifest.is_file():
+        reconcile_param_manifest(resolved_dir, store, manifest_path=existing_manifest)
+
     engine, factory = open_project_db(resolved_dir, create_if_missing=False)
     try:
         with session_scope(factory) as session:

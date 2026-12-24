@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 import tempfile
 from typing import Final
@@ -44,7 +44,6 @@ from sbdd.config import (
 from sbdd.db import project_session
 from sbdd.engines.gromacs import print_grompp_audit_jsonl
 from sbdd.orchestration import (
-    PREP_MANIFEST_FILENAME,
     PROJECT_CONFIG_FILENAME,
     SlurmEngine,
     SlurmWaitSnapshot,
@@ -65,7 +64,6 @@ from sbdd.orchestration import (
     run_prep,
 )
 from sbdd.orchestration.docking_service import (
-    DOCKING_MANIFEST_FILENAME,
     DockingReconcileResult,
     export_docking_tables,
     reconcile_docking_manifest,
@@ -74,23 +72,19 @@ from sbdd.orchestration.docking_service import (
 )
 from sbdd.orchestration.profile_service import (
     DEFAULT_ADMET_BATCH_SIZE,
-    PROFILE_MANIFEST_FILENAME,
     reconcile_profile_manifest,
     run_profile,
 )
 from sbdd.orchestration.md_setup_service import (
-    MD_SETUP_MANIFEST_FILENAME,
     reconcile_md_setup_manifest,
     run_md_setup,
 )
 from sbdd.orchestration.dynamics_service import (
-    DYNAMICS_MANIFEST_FILENAME,
     reconcile_dynamics_manifest,
     run_dynamics,
 )
 from sbdd.orchestration.promote_service import run_promote
 from sbdd.orchestration.param_service import (
-    PARAM_MANIFEST_FILENAME,
     reconcile_param_manifest,
     run_param,
 )
@@ -113,7 +107,6 @@ PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
         "md-setup",
         "promote",
         "dynamics",
-        "reconcile",
         "rm",
         "clean",
     }
@@ -221,11 +214,6 @@ def _register_docking_subcommands(
         action="store_true",
         help="Report cache status and missing states without launching jobs",
     )
-    p_param.add_argument(
-        "--wait",
-        action="store_true",
-        help="Wait for Slurm jobs and reconcile automatically",
-    )
     p_param.add_argument("--nodelist", default=None, help="Slurm --nodelist constraint")
     p_param.add_argument("--exclude", default=None, help="Slurm --exclude constraint")
     p_param.add_argument("--config", type=Path, default=None, help="Path to pipeline.yaml")
@@ -321,11 +309,6 @@ def _register_md_setup_subcommand(
         action="store_true",
         help="Inspect pending systems and missing ligand states without launching jobs",
     )
-    p_md_setup.add_argument(
-        "--wait",
-        action="store_true",
-        help="Wait for Slurm jobs and reconcile automatically",
-    )
     p_md_setup.add_argument("--nodelist", default=None, help="Slurm --nodelist constraint")
     p_md_setup.add_argument("--exclude", default=None, help="Slurm --exclude constraint")
     p_md_setup.add_argument("--config", type=Path, default=None, help="Path to pipeline.yaml")
@@ -374,11 +357,6 @@ def _register_dynamics_subcommand(
         dest="dry_run",
         action="store_true",
         help="Inspect pending replicates and chunks without launching GPU jobs",
-    )
-    p_dyn.add_argument(
-        "--wait",
-        action="store_true",
-        help="Wait for chained Slurm jobs and reconcile automatically",
     )
     p_dyn.add_argument("--nodelist", default=None, help="Slurm --nodelist constraint")
     p_dyn.add_argument("--exclude", default=None, help="Slurm --exclude constraint")
@@ -544,18 +522,6 @@ def register_project_subcommands(
     _register_md_setup_subcommand(subparsers)
     _register_promote_subcommand(subparsers)
     _register_dynamics_subcommand(subparsers)
-
-    p_rec = subparsers.add_parser(
-        "reconcile", help="Commit completed Slurm prep or docking receipts into 3NF SQLite"
-    )
-    p_rec.add_argument(
-        "--stage",
-        default="auto",
-        choices=("auto", "prep", "docking", "profile", "param", "md_setup", "dynamics"),
-        help="Stage manifest to reconcile (default: auto-detect)",
-    )
-    p_rec.add_argument("--manifest", type=Path, default=None, help="Explicit manifest JSON path")
-    p_rec.add_argument("--config", type=Path, default=None, help="Explicit pipeline.yaml path")
 
     _register_config_subcommands(subparsers)
 
@@ -728,12 +694,18 @@ def _handle_prep_command(args: argparse.Namespace, *, console: Console) -> int:
                 f"(phase={res.phase}, jobs={format_job_id_ranges(job_ids)}, "
                 f"logs={res.slurm_log_dir})."
             )
+            prep_manifest = res.manifest_path
+
+            def _reconcile_prep_live(*, manifest: Path | None = prep_manifest) -> None:
+                reconcile_prep_manifest(proj_dir, store, manifest_path=manifest)
+
             _wait_for_slurm_jobs_live(
                 slurm_engine,
                 job_ids,
                 cwd=proj_dir,
                 label=res.phase,
                 console=console,
+                on_done_increment=_reconcile_prep_live,
             )
             rec = reconcile_prep_manifest(proj_dir, store, manifest_path=res.manifest_path)
             console.print(
@@ -820,6 +792,8 @@ def _wait_for_slurm_jobs_live(
     cwd: Path,
     label: str,
     console: Console,
+    on_done_increment: Callable[[], None] | None = None,
+    on_interrupt: Callable[[], None] | None = None,
 ) -> None:
     initial = SlurmWaitSnapshot(
         total=len(job_ids),
@@ -830,17 +804,31 @@ def _wait_for_slurm_jobs_live(
         active_jobs=(),
         nodes_summary=(),
     )
+    last_done = [0]
+
+    def _on_poll(snap: SlurmWaitSnapshot) -> None:
+        live.update(_render_slurm_wait_view(label, snap))
+        if on_done_increment is not None and snap.done > last_done[0]:
+            last_done[0] = snap.done
+            on_done_increment()
+
     with Live(
         _render_slurm_wait_view(label, initial),
         console=console,
         refresh_per_second=4,
         transient=True,
     ) as live:
-        slurm_engine.wait_for_jobs(
-            job_ids,
-            cwd=cwd,
-            on_poll=lambda snap: live.update(_render_slurm_wait_view(label, snap)),
-        )
+        try:
+            slurm_engine.wait_for_jobs(
+                job_ids,
+                cwd=cwd,
+                on_poll=_on_poll,
+            )
+        except KeyboardInterrupt:
+            cb = on_interrupt if on_interrupt is not None else on_done_increment
+            if cb is not None:
+                cb()
+            raise
 
 
 def _reconcile_docking_with_progress(
@@ -937,12 +925,16 @@ def _handle_dock_or_redock(
             f"(cached={res.cache_hits}, run='{res.run_name}', "
             f"jobs={format_job_id_ranges(job_ids)}, logs={res.slurm_log_dir})."
         )
+        def _reconcile_dock_on_interrupt() -> None:
+            reconcile_docking_manifest(proj_dir, store, manifest_path=res.manifest_path)
+
         _wait_for_slurm_jobs_live(
             slurm_engine,
             job_ids,
             cwd=proj_dir,
             label=f"dock:{res.run_name}",
             console=console,
+            on_interrupt=_reconcile_dock_on_interrupt,
         )
         d_rec = _reconcile_docking_with_progress(
             proj_dir, store, manifest_path=res.manifest_path, console=console
@@ -969,114 +961,6 @@ def _handle_dock_or_redock(
     )
     render_docking_table(res.rows, title=f"Docking Run: {res.run_name}", console=console)
     return 0
-
-
-def _resolve_reconcile_stage(args: argparse.Namespace, proj_dir: Path) -> str:
-    stage = str(args.stage)
-    if stage != "auto":
-        return stage
-    if args.manifest is not None:
-        m_low = args.manifest.name.lower()
-        for token, st_name in (
-            ("dynamics", "dynamics"),
-            ("md_setup", "md_setup"),
-            ("param", "param"),
-            ("profile", "profile"),
-            ("admet", "profile"),
-            ("dock", "docking"),
-        ):
-            if token in m_low:
-                return st_name
-        return "prep"
-    candidates: list[tuple[float, str]] = []
-    for fname, st_name in (
-        (PREP_MANIFEST_FILENAME, "prep"),
-        (DOCKING_MANIFEST_FILENAME, "docking"),
-        (PROFILE_MANIFEST_FILENAME, "profile"),
-        (PARAM_MANIFEST_FILENAME, "param"),
-        (MD_SETUP_MANIFEST_FILENAME, "md_setup"),
-        (DYNAMICS_MANIFEST_FILENAME, "dynamics"),
-    ):
-        p_file = proj_dir / fname
-        if p_file.is_file():
-            candidates.append((p_file.stat().st_mtime, st_name))
-    if not candidates:
-        raise FileNotFoundError(
-            f"FATAL: No manifest ({PREP_MANIFEST_FILENAME}, {DOCKING_MANIFEST_FILENAME}, "
-            f"{PROFILE_MANIFEST_FILENAME}, {PARAM_MANIFEST_FILENAME}, or "
-            f"{MD_SETUP_MANIFEST_FILENAME}) found in {proj_dir}."
-        )
-    return max(candidates, key=lambda item: item[0])[1]
-
-
-def _handle_reconcile_command(args: argparse.Namespace, *, console: Console) -> int:
-    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
-    store = open_store_from_pipeline(pipeline_cfg)
-    proj_dir = Path.cwd().resolve()
-
-    stage = _resolve_reconcile_stage(args, proj_dir)
-
-    if stage == "dynamics":
-        dyn_rec = reconcile_dynamics_manifest(proj_dir, store, manifest_path=args.manifest)
-        _print_store_grompp_audits(store, dyn_rec.grompp_audit_keys, console=console)
-        console.print(
-            f"[green]Reconciled MD dynamics[/green]: "
-            f"equilibrated={dyn_rec.equilibrated_replicates}, "
-            f"completed_chunks={dyn_rec.completed_chunks}, "
-            f"pending={len(dyn_rec.pending_tasks)}, failed={len(dyn_rec.failed_tasks)}"
-        )
-        return 1 if dyn_rec.failed_tasks else 0
-
-    if stage == "md_setup":
-        md_rec = reconcile_md_setup_manifest(proj_dir, store, manifest_path=args.manifest)
-        console.print(
-            f"[green]Reconciled MD system setup[/green]: "
-            f"ready={md_rec.ready_systems}, "
-            f"pending={len(md_rec.pending_tasks)}, failed={len(md_rec.failed_tasks)}"
-        )
-        return 1 if md_rec.failed_tasks else 0
-
-    if stage == "param":
-        pm_rec = reconcile_param_manifest(proj_dir, store, manifest_path=args.manifest)
-        console.print(
-            f"[green]Reconciled ligand parametrization[/green]: "
-            f"states={pm_rec.parametrized_states}, "
-            f"pending={len(pm_rec.pending_tasks)}, failed={len(pm_rec.failed_tasks)}"
-        )
-        return 1 if pm_rec.failed_tasks else 0
-
-    if stage == "profile":
-        p_rec = reconcile_profile_manifest(proj_dir, store, manifest_path=args.manifest)
-        console.print(
-            f"[green]Reconciled ADMET-AI profile[/green]: "
-            f"ingested={p_rec.admet_ingested}, "
-            f"pending={len(p_rec.pending_tasks)}, failed={len(p_rec.failed_tasks)}"
-        )
-        return 1 if p_rec.failed_tasks else 0
-
-    if stage == "docking":
-        d_rec = _reconcile_docking_with_progress(
-            proj_dir, store, manifest_path=args.manifest, console=console
-        )
-        console.print(
-            f"[green]Reconciled docking run '{d_rec.run_name}'[/green]: "
-            f"new={d_rec.reconciled_pairs}, cached={d_rec.cached_pairs}, "
-            f"pending={len(d_rec.pending_tasks)}, failed={len(d_rec.failed_tasks)}"
-        )
-        render_docking_table(d_rec.rows, title=f"Docking Run: {d_rec.run_name}", console=console)
-        return 1 if d_rec.failed_tasks else 0
-
-    rec = reconcile_prep_manifest(proj_dir, store, manifest_path=args.manifest)
-    console.print(
-        f"[green]Reconciled ({rec.phase})[/green]: "
-        f"epik={rec.reconciled_epik_substances}, "
-        f"branches={rec.reconciled_branches}, "
-        f"ligprep={rec.reconciled_ligprep_substances}, "
-        f"pending={len(rec.pending_tasks)}, "
-        f"failed={len(rec.failed_tasks)}"
-    )
-    render_prep_summary_table(rec.summary_rows, console=console)
-    return 1 if rec.failed_tasks else 0
 
 
 def _handle_tables_command(args: argparse.Namespace, *, console: Console) -> int:
@@ -1155,12 +1039,16 @@ def _handle_profile_command(args: argparse.Namespace, *, console: Console) -> in
         f"(cached={res.admet_cached}, jobs={format_job_id_ranges(job_ids)}, "
         f"logs={res.slurm_log_dir})."
     )
+    def _reconcile_profile_live() -> None:
+        reconcile_profile_manifest(proj_dir, store, manifest_path=res.manifest_path)
+
     _wait_for_slurm_jobs_live(
         slurm_engine,
         job_ids,
         cwd=proj_dir,
         label="admet:profile",
         console=console,
+        on_done_increment=_reconcile_profile_live,
     )
     p_rec = reconcile_profile_manifest(proj_dir, store, manifest_path=res.manifest_path)
     console.print(
@@ -1374,13 +1262,17 @@ def _handle_param_command(args: argparse.Namespace, *, console: Console) -> int:
         f"(cached={res.cached_states}, {res.forcefield}/{res.charge_method}, "
         f"jobs={format_job_id_ranges(job_ids)}, logs={res.slurm_log_dir})."
     )
-    if args.wait and job_ids:
+    if job_ids:
+        def _reconcile_param_live() -> None:
+            reconcile_param_manifest(proj_dir, store, manifest_path=res.manifest_path)
+
         _wait_for_slurm_jobs_live(
             slurm_engine,
             job_ids,
             cwd=proj_dir,
             label=f"param:{res.forcefield}/{res.charge_method}",
             console=console,
+            on_done_increment=_reconcile_param_live,
         )
         rec = reconcile_param_manifest(proj_dir, store, manifest_path=res.manifest_path)
         console.print(
@@ -1438,18 +1330,20 @@ def _handle_md_setup_command(args: argparse.Namespace, *, console: Console) -> i
             f"[cyan]Submitted {len(p_jobs)} lazy parametrization Slurm job(s)[/cyan] "
             f"(jobs={format_job_id_ranges(p_jobs)}, logs={res.param_result.slurm_log_dir})."
         )
-        if not args.wait or not p_jobs:
-            console.print(
-                "[dim]Re-run 'sbdd md-setup' after 'sbdd reconcile --stage param' completes.[/dim]"
+        if p_jobs:
+            param_manifest = res.param_result.manifest_path
+
+            def _reconcile_lazy_param_live() -> None:
+                reconcile_param_manifest(proj_dir, store, manifest_path=param_manifest)
+
+            _wait_for_slurm_jobs_live(
+                slurm_engine,
+                p_jobs,
+                cwd=proj_dir,
+                label=f"param:{res.param_result.forcefield}/{res.param_result.charge_method}",
+                console=console,
+                on_done_increment=_reconcile_lazy_param_live,
             )
-            return 0
-        _wait_for_slurm_jobs_live(
-            slurm_engine,
-            p_jobs,
-            cwd=proj_dir,
-            label=f"param:{res.param_result.forcefield}/{res.param_result.charge_method}",
-            console=console,
-        )
         p_rec = reconcile_param_manifest(
             proj_dir, store, manifest_path=res.param_result.manifest_path
         )
@@ -1488,13 +1382,17 @@ def _handle_md_setup_command(args: argparse.Namespace, *, console: Console) -> i
         f"(systems={res.total_systems}, jobs={format_job_id_ranges(job_ids)}, "
         f"logs={res.slurm_log_dir})."
     )
-    if args.wait and job_ids:
+    if job_ids:
+        def _reconcile_md_setup_live() -> None:
+            reconcile_md_setup_manifest(proj_dir, store, manifest_path=res.manifest_path)
+
         _wait_for_slurm_jobs_live(
             slurm_engine,
             job_ids,
             cwd=proj_dir,
             label="md-setup",
             console=console,
+            on_done_increment=_reconcile_md_setup_live,
         )
         rec = reconcile_md_setup_manifest(proj_dir, store, manifest_path=res.manifest_path)
         console.print(
@@ -1564,13 +1462,17 @@ def _handle_dynamics_command(args: argparse.Namespace, *, console: Console) -> i
         f"chunks={res.total_chunk_tasks}, jobs={format_job_id_ranges(job_ids)}, "
         f"logs={res.slurm_log_dir})."
     )
-    if args.wait and job_ids:
+    if job_ids:
+        def _reconcile_dynamics_live() -> None:
+            reconcile_dynamics_manifest(proj_dir, store, manifest_path=res.manifest_path)
+
         _wait_for_slurm_jobs_live(
             slurm_engine,
             job_ids,
             cwd=proj_dir,
             label="dynamics",
             console=console,
+            on_done_increment=_reconcile_dynamics_live,
         )
         rec = reconcile_dynamics_manifest(proj_dir, store, manifest_path=res.manifest_path)
         _print_store_grompp_audits(store, rec.grompp_audit_keys, console=console)
@@ -1672,7 +1574,6 @@ def handle_project_command(
         "init": _handle_init_command,
         "add": _handle_add_command,
         "prep": _handle_prep_command,
-        "reconcile": _handle_reconcile_command,
         "config": _handle_config_command,
         "tables": _handle_tables_command,
         "profile": _handle_profile_command,

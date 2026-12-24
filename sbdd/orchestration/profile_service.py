@@ -408,6 +408,9 @@ def run_profile(
         raise ValueError(f"FATAL: --batch-size must be a positive integer, got {batch_size}.")
 
     resolved_dir = project_dir.expanduser().resolve()
+    existing_manifest = resolved_dir / PROFILE_MANIFEST_FILENAME
+    if not force and not physchem_only and store is not None and existing_manifest.is_file():
+        reconcile_profile_manifest(resolved_dir, store, manifest_path=existing_manifest)
     param_hash = compute_physchem_param_hash()
     admet_hash = compute_admet_ai_param_hash()
 

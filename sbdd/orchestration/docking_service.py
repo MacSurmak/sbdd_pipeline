@@ -1597,6 +1597,9 @@ def run_dock(
     dock_cfg = project_cfg.docking
     if dock_cfg is None:
         raise ValueError("FATAL: project.yaml is missing 'docking' configuration.")
+    existing_manifest = resolved_dir / DOCKING_MANIFEST_FILENAME
+    if not force and existing_manifest.is_file():
+        reconcile_docking_manifest(resolved_dir, store, manifest_path=existing_manifest)
     parsed_box = parse_box_dims(box_dims) if box_dims and box_dims.strip() else None
     with project_session(resolved_dir, create_if_missing=False) as session:
         planned = _plan_screening_pairs(
@@ -1652,6 +1655,9 @@ def run_redock(
     dock_cfg = project_cfg.docking
     if dock_cfg is None:
         raise ValueError("FATAL: project.yaml is missing 'docking' configuration.")
+    existing_manifest = resolved_dir / DOCKING_MANIFEST_FILENAME
+    if not force and existing_manifest.is_file():
+        reconcile_docking_manifest(resolved_dir, store, manifest_path=existing_manifest)
     parsed_box = parse_box_dims(box_dims) if box_dims and box_dims.strip() else None
     with project_session(resolved_dir, create_if_missing=False) as session:
         planned = _plan_redock_pairs(

@@ -1781,6 +1781,8 @@ def run_prep(
         else SlurmEngine(cluster_config=pipeline_cfg.slurm)
     )
     manifest_path = resolved_dir / PREP_MANIFEST_FILENAME
+    if manifest_path.is_file():
+        reconcile_prep_manifest(resolved_dir, store, manifest_path=manifest_path)
     if pipeline_cfg.storage.nfs_root is None:
         raise OrchestrationError(
             "Slurm log directory requires pipeline_cfg.storage.nfs_root to be configured."

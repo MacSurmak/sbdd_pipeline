@@ -572,6 +572,14 @@ def reconcile_md_setup_manifest(
     )
 
 
+def _auto_reconcile_md_setup(
+    proj_dir: Path, store: ArtifactStore, *, force: bool, dry_run: bool
+) -> None:
+    existing_manifest = proj_dir / MD_SETUP_MANIFEST_FILENAME
+    if not force and not dry_run and existing_manifest.is_file():
+        reconcile_md_setup_manifest(proj_dir, store, manifest_path=existing_manifest)
+
+
 def run_md_setup(
     project_dir: Path,
     store: ArtifactStore,
@@ -601,6 +609,8 @@ def run_md_setup(
     raw_yaml: Mapping[str, JsonNode] | None = (
         raw_yaml_loaded if isinstance(raw_yaml_loaded, dict) else None
     )
+
+    _auto_reconcile_md_setup(proj_dir, store, force=force, dry_run=dry_run)
 
     db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     try:

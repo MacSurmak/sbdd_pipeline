@@ -176,6 +176,7 @@ def test_build_sbatch_argv_script_and_cluster_config(tmp_path: Path) -> None:
     assert "--gres=shard:4" in argv
     assert "--qos=high_prio" in argv
     assert "--dependency=afterok:1001:1002" in argv
+    assert "--kill-on-invalid-dep=yes" in argv
     assert "--" not in argv
 
     script = build_sbatch_script(("python3", "-m", "sbdd.worker", "task spec.json"))

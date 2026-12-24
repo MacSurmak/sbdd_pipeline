@@ -227,6 +227,18 @@ def upsert_reconciled_branch_pose(
         pose_obj.state = "ready"
         return pose_obj
 
+    existing_pose = session.scalar(
+        select(StructuralPose).where(StructuralPose.name == pose_name)
+    )
+    if existing_pose is not None:
+        existing_pose.substance_state_id = substance_state_id
+        existing_pose.receptor_frame_id = receptor_frame_id
+        existing_pose.artifact_key = sdf_key
+        existing_pose.mae_artifact_key = mae_key
+        existing_pose.state = "ready"
+        session.flush()
+        return existing_pose
+
     pose_obj = StructuralPose(
         substance_state_id=substance_state_id,
         receptor_frame_id=receptor_frame_id,
@@ -280,6 +292,16 @@ def upsert_reconciled_branch_frame(
         frame_obj.state = "ready"
         return frame_obj, None
 
+    existing = session.scalar(
+        select(ReceptorFrame).where(ReceptorFrame.name == branch_frame_name)
+    )
+    if existing is not None:
+        existing.artifact_key = pdb_key
+        existing.mae_artifact_key = mae_key
+        existing.state = "ready"
+        session.flush()
+        return existing, orig_frame_id
+
     frame_obj = ReceptorFrame(
         target_id=target_id,
         name=branch_frame_name,
@@ -326,15 +348,24 @@ def upsert_reconciled_branch_system(
         )
         return sys_entity
 
-    sys_entity = MdSystem(
-        target_id=target_id,
-        receptor_frame_id=receptor_frame_id,
-        ligand_state_id=ligand_state_id,
-        name=branch_system_name,
-        state="raw",
-        membrane=membrane,
+    existing_sys = session.scalar(
+        select(MdSystem).where(MdSystem.name == branch_system_name)
     )
-    session.add(sys_entity)
+    if existing_sys is not None:
+        existing_sys.receptor_frame_id = receptor_frame_id
+        existing_sys.ligand_state_id = ligand_state_id
+        existing_sys.membrane = membrane
+        sys_entity = existing_sys
+    else:
+        sys_entity = MdSystem(
+            target_id=target_id,
+            receptor_frame_id=receptor_frame_id,
+            ligand_state_id=ligand_state_id,
+            name=branch_system_name,
+            state="raw",
+            membrane=membrane,
+        )
+        session.add(sys_entity)
     session.flush()
     replace_md_system_cofactors(
         session,
