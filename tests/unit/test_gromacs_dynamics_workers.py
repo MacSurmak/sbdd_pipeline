@@ -615,3 +615,53 @@ def test_run_grompp_audited_executes_in_explicit_cwd(tmp_path: Path) -> None:
     assert res.returncode == 0
     assert Path(res.stdout.strip()).resolve() == custom_dir.resolve()
     assert audit_file.is_file()
+
+
+def test_prod_chunk_collect_outputs_grompp_audit_contract(tmp_path: Path) -> None:
+    """Chunk 1 requires non-empty grompp_audit.jsonl; extended chunks (chunk_idx > 1) do not."""
+    adapter = GromacsProdChunkAdapter(gromacs_bin="/opt/containers/bin/gmx")
+
+    # Extended chunk (chunk_idx == 2): convert-tpr runs without grompp, so grompp_audit.jsonl is empty.
+    work_c2 = tmp_path / "chunk2"
+    work_c2.mkdir()
+    for name in ("out.gro", "out.cpt", "out.tpr", "sys_ref.tpr", "md_2.xtc"):
+        (work_c2 / name).write_text("payload\n", encoding="utf-8")
+    (work_c2 / "grompp_audit.jsonl").write_text("", encoding="utf-8")
+    (work_c2 / "prod_chunk_meta.json").write_text(
+        json.dumps(
+            {
+                "sys_name": "ryr2_c1",
+                "chunk_idx": 2,
+                "chunk_ns": 10.0,
+                "xtc_filename": "md_2.xtc",
+                "ns_per_day": 150.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    outputs_c2, metrics_c2 = adapter.collect_outputs(work_c2, "ryr2_c1")
+    assert "grompp_audit" not in outputs_c2
+    assert set(outputs_c2) == {"out_gro", "out_cpt", "out_tpr", "sys_ref_tpr", "xtc", "meta"}
+    expected_c2 = 2
+    assert metrics_c2["chunk_idx"] == expected_c2
+
+    # Initial chunk (chunk_idx == 1): grompp ran, so empty grompp_audit.jsonl must fail fast.
+    work_c1 = tmp_path / "chunk1"
+    work_c1.mkdir()
+    for name in ("out.gro", "out.cpt", "out.tpr", "sys_ref.tpr", "md_1.xtc"):
+        (work_c1 / name).write_text("payload\n", encoding="utf-8")
+    (work_c1 / "grompp_audit.jsonl").write_text("", encoding="utf-8")
+    (work_c1 / "prod_chunk_meta.json").write_text(
+        json.dumps(
+            {
+                "sys_name": "ryr2_c1",
+                "chunk_idx": 1,
+                "chunk_ns": 10.0,
+                "xtc_filename": "md_1.xtc",
+                "ns_per_day": 150.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(OrchestrationError, match="grompp_audit.jsonl"):
+        adapter.collect_outputs(work_c1, "ryr2_c1")

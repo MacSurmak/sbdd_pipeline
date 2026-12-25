@@ -351,19 +351,24 @@ class GromacsProdChunkAdapter(EngineAdapter):
         if not isinstance(raw_meta, dict):
             raise OrchestrationError(f"Invalid prod_chunk_meta.json in {meta_path}")
         xtc_name = str(raw_meta.get("xtc_filename", ""))
+        chunk_idx = int(raw_meta.get("chunk_idx", 0))
         outputs = {
             "out_gro": _require_output_file(work_dir, "out.gro", self.engine_name),
             "out_cpt": _require_output_file(work_dir, "out.cpt", self.engine_name),
             "out_tpr": _require_output_file(work_dir, "out.tpr", self.engine_name),
             "sys_ref_tpr": _require_output_file(work_dir, "sys_ref.tpr", self.engine_name),
             "xtc": _require_output_file(work_dir, xtc_name, self.engine_name),
-            "grompp_audit": _require_output_file(
-                work_dir, "grompp_audit.jsonl", self.engine_name
-            ),
             "meta": meta_path,
         }
+        audit_path = work_dir / "grompp_audit.jsonl"
+        if chunk_idx == 1:
+            outputs["grompp_audit"] = _require_output_file(
+                work_dir, "grompp_audit.jsonl", self.engine_name
+            )
+        elif audit_path.is_file() and audit_path.stat().st_size > 0:
+            outputs["grompp_audit"] = audit_path
         metrics: dict[str, float | int | str | bool] = {
-            "chunk_idx": int(raw_meta.get("chunk_idx", 0)),
+            "chunk_idx": chunk_idx,
             "chunk_ns": float(raw_meta.get("chunk_ns", 0.0)),
         }
         ns_val = raw_meta.get("ns_per_day")
