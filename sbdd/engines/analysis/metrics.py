@@ -351,13 +351,15 @@ def build_metrics_summary(
         if col.startswith("Lig_") or col.startswith("Cofactor_"):
             if col.startswith("Lig_") and first_lig is None:
                 first_lig = col
-            series = df_rmsd[col].dropna()
-            if not series.empty:
-                std_val = float(series.std()) if len(series) > 1 else 0.0
+            vals = np.asarray(
+                df_rmsd[col].dropna().to_numpy(dtype=np.float64), dtype=np.float64
+            ).ravel()
+            if vals.size > 0:
+                std_val = float(np.std(vals, ddof=1)) if vals.size > 1 else 0.0
                 mol_stats[col] = MoleculeRmsdStats(
-                    Mean_A=round(float(series.mean()), 3),
+                    Mean_A=round(float(np.mean(vals)), 3),
                     Std_A=round(std_val, 3),
-                    Last_A=round(float(series.iloc[-1]), 3),
+                    Last_A=round(float(vals[-1]), 3),
                 )
 
     top_contacts: list[ContactSummaryRow] = []
@@ -365,12 +367,16 @@ def build_metrics_summary(
         for row in df_contacts.head(_TOP_CONTACTS_LIMIT).to_dict(orient="records"):
             top_contacts.append(ContactSummaryRow.model_validate(row))
 
-    bb_series = df_rmsd["Prot_BB_RMSD_A"]
-    bb_std = float(bb_series.std()) if len(bb_series) > 1 else 0.0
+    bb_vals = np.asarray(
+        df_rmsd["Prot_BB_RMSD_A"].dropna().to_numpy(dtype=np.float64), dtype=np.float64
+    ).ravel()
+    if bb_vals.size == 0:
+        raise ValueError("FATAL: 'Prot_BB_RMSD_A' column contains no values.")
+    bb_std = float(np.std(bb_vals, ddof=1)) if bb_vals.size > 1 else 0.0
     return MdMetricsSummaryPayload(
-        Prot_BB_RMSD_Mean_A=round(float(bb_series.mean()), 3),
+        Prot_BB_RMSD_Mean_A=round(float(np.mean(bb_vals)), 3),
         Prot_BB_RMSD_Std_A=round(bb_std, 3),
-        Prot_BB_RMSD_Last_A=round(float(bb_series.iloc[-1]), 3),
+        Prot_BB_RMSD_Last_A=round(float(bb_vals[-1]), 3),
         Molecules=mol_stats,
         Lig_Heavy_RMSD_Mean_A=(
             mol_stats[first_lig].Mean_A if first_lig is not None else None
