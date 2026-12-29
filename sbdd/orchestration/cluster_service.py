@@ -89,6 +89,8 @@ class ManifestClusterTask(BaseModel):
     system_name: str = Field(min_length=1)
     run_name: str = Field(min_length=1)
     receipt_key: str = Field(min_length=1)
+    start_ns: float | None = None
+    sample_interval_ps: float | None = None
     slurm_job_id: str | None = None
 
 
@@ -500,6 +502,8 @@ def _plan_cluster_tasks(
                 system_name=sys_obj.name,
                 run_name=run_name,
                 receipt_key=receipt_key,
+                start_ns=eff_cfg.analysis.start_ns,
+                sample_interval_ps=eff_cfg.analysis.sample_interval_ps,
             )
         )
 
@@ -576,6 +580,8 @@ def reconcile_cluster_manifest(
                         labels_artifact_key=out_by_name["cluster_labels"],
                         time_map_artifact_key=out_by_name["frame_time_map"],
                         basins=basin_inputs,
+                        start_ns=entry.start_ns,
+                        sample_interval_ps=entry.sample_interval_ps,
                         overwrite=overwrite,
                     )
                 except ValueError as exc:

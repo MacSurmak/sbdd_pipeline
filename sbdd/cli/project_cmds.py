@@ -87,6 +87,12 @@ from sbdd.orchestration.analysis_service import (
     run_clean_traj,
     run_md_metrics,
 )
+from sbdd.orchestration.free_energy_service import (
+    MmpbsaReplicatePreview,
+    SystemStratifyResult,
+    run_mmpbsa,
+    run_stratify,
+)
 from sbdd.orchestration.cluster_service import (
     ClusterSystemPreview,
     run_cluster,
@@ -125,6 +131,8 @@ PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
         "metrics",
         "cluster",
         "extract-medoids",
+        "mmpbsa",
+        "stratify",
         "rm",
         "clean",
     }
@@ -541,6 +549,36 @@ def _register_analysis_subcommands(
     p_med.add_argument("--local", action="store_true")
     p_med.add_argument("--dry-run", action="store_true")
     p_med.add_argument("--config", type=Path, default=None)
+
+    _register_free_energy_subcommands(subparsers)
+
+
+def _register_free_energy_subcommands(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    p_mm = subparsers.add_parser(
+        "mmpbsa",
+        help="Run continuum MM-PBSA/MM-GBSA binding free-energy evaluation on cleaned MD trajectories.",
+    )
+    p_mm.add_argument("--systems", nargs="+", default=None)
+    p_mm.add_argument("--target", default=None)
+    p_mm.add_argument("--traj", nargs="+", default=None)
+    p_mm.add_argument("--membrane-thickness", type=float, default=None)
+    p_mm.add_argument("--cpus", type=int, default=None)
+    p_mm.add_argument("--urgent", action="store_true")
+    p_mm.add_argument("--local", action="store_true")
+    p_mm.add_argument("--dry-run", action="store_true")
+    p_mm.add_argument("--config", type=Path, default=None)
+
+    p_st = subparsers.add_parser(
+        "stratify",
+        help="Project per-replicate MM-PBSA dG(t) onto conformational macro-basins with plateau gating.",
+    )
+    p_st.add_argument("--system", default=None)
+    p_st.add_argument("--all", dest="all_systems", action="store_true")
+    p_st.add_argument("--clustering", default=None)
+    p_st.add_argument("--no-plateau", action="store_true")
+    p_st.add_argument("--config", type=Path, default=None)
 
 
 def register_project_subcommands(
@@ -2006,6 +2044,127 @@ def _handle_extract_medoids_command(args: argparse.Namespace, *, console: Consol
     return 0
 
 
+
+
+def _render_mmpbsa_preview_table(
+    previews: Sequence[MmpbsaReplicatePreview], *, console: Console
+) -> None:
+    if not previews:
+        return
+    tbl = Table(title="MM-PBSA / MM-GBSA Binding Free Energies")
+    tbl.add_column("System", style="cyan")
+    tbl.add_column("Rep", justify="right")
+    tbl.add_column("Method")
+    tbl.add_column("Frames", justify="right")
+    tbl.add_column("dG Mean (kcal/mol)", justify="right", style="green")
+    tbl.add_column("dG SEM", justify="right")
+    tbl.add_column("Decomp")
+    for p in previews:
+        tbl.add_row(
+            p.system_name,
+            f"rep_{p.replicate}",
+            p.method.upper(),
+            str(p.n_frames),
+            f"{p.delta_g_mean:.2f}",
+            f"{p.delta_g_sem:.2f}",
+            "yes" if p.has_decomp else "no",
+        )
+    console.print(tbl)
+
+
+def _render_stratify_table(res: SystemStratifyResult, *, console: Console) -> None:
+    tbl = Table(
+        title=(
+            f"Stratified MM-PBSA: {res.system_name} [{res.clustering_name}] "
+            f"(Eq dG = {res.equilibrium_mean_delta_g:.2f} +- {res.equilibrium_sem_delta_g:.2f} kcal/mol, "
+            f"{res.equilibrium_samples}/{res.total_samples} pts)"
+        )
+    )
+    tbl.add_column("Basin", justify="right", style="cyan")
+    tbl.add_column("State")
+    tbl.add_column("Pop %", justify="right")
+    tbl.add_column("Eq/Total", justify="right")
+    tbl.add_column("dG Mean (kcal/mol)", justify="right", style="green")
+    tbl.add_column("dG SEM", justify="right")
+    tbl.add_column("dG Std", justify="right")
+    for c in res.clusters:
+        dg_m = f"{c.delta_g_mean:.2f}" if c.delta_g_mean is not None else "transient"
+        dg_se = f"{c.delta_g_sem:.2f}" if c.delta_g_sem is not None else "-"
+        dg_sd = f"{c.delta_g_std:.2f}" if c.delta_g_std is not None else "-"
+        tbl.add_row(
+            f"#{c.cluster_id}",
+            c.equilibrium_state,
+            f"{c.population_fraction * 100.0:.1f}%",
+            f"{c.plateau_samples}/{c.total_samples}",
+            dg_m,
+            dg_se,
+            dg_sd,
+        )
+    console.print(tbl)
+
+
+def _handle_mmpbsa_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    res = run_mmpbsa(
+        proj_dir,
+        store,
+        pipeline_cfg,
+        systems=args.systems,
+        target=args.target,
+        traj_names=args.traj,
+        membrane_thickness=args.membrane_thickness,
+        cpus=args.cpus,
+        urgent=args.urgent,
+        local=args.local,
+        dry_run=args.dry_run,
+    )
+    if res.execution_mode == "empty":
+        console.print("[yellow]No cleaned trajectories found for MM-PBSA. Run 'sbdd clean-traj' first.[/yellow]")
+        return 0
+    if res.execution_mode == "dry_run":
+        console.print(
+            f"[yellow]Dry-run:[/yellow] {res.dispatched_tasks}/{res.total_replicates} "
+            "MM-PBSA replicate task(s) would be dispatched."
+        )
+        return 0
+    if res.execution_mode == "local":
+        console.print(
+            f"[green]Completed MM-PBSA locally:[/green] saved {res.replicates_saved} replicate(s)."
+        )
+        _render_mmpbsa_preview_table(res.previews, console=console)
+        return 0
+    job_ids = [s.slurm_job_id for s in res.submitted_jobs]
+    console.print(
+        f"[cyan]Submitted {len(job_ids)} MM-PBSA Slurm job(s)[/cyan] "
+        f"(jobs={job_ids[0]}..{job_ids[-1]}, logs={res.slurm_log_dir})."
+    )
+    if res.previews:
+        _render_mmpbsa_preview_table(res.previews, console=console)
+    return 0
+
+
+def _handle_stratify_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    results = run_stratify(
+        proj_dir,
+        store,
+        system=args.system,
+        all_systems=args.all_systems,
+        clustering=args.clustering,
+        plateau_enabled=(not args.no_plateau),
+    )
+    if not results:
+        console.print("[yellow]No systems stratified.[/yellow]")
+        return 0
+    for item in results:
+        _render_stratify_table(item, console=console)
+    return 0
+
+
 def handle_project_command(
     args: argparse.Namespace, *, console: Console
 ) -> int:
@@ -2030,6 +2189,8 @@ def handle_project_command(
         "metrics": _handle_metrics_command,
         "cluster": _handle_cluster_command,
         "extract-medoids": _handle_extract_medoids_command,
+        "mmpbsa": _handle_mmpbsa_command,
+        "stratify": _handle_stratify_command,
         "tree": _handle_tree_command,
         "rm": _handle_rm_command,
         "clean": _handle_clean_command,

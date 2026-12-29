@@ -18,6 +18,7 @@ from sbdd.db.models import (
     Artifact,
     DockingPose,
     MdSystem,
+    MmpbsaReplicate,
     ReceptorFrame,
     StructuralPose,
     SubstanceState,
@@ -498,6 +499,8 @@ def save_clustering_run(
     labels_artifact_key: str,
     time_map_artifact_key: str,
     basins: Sequence[ClusterBasinInput],
+    start_ns: float | None = None,
+    sample_interval_ps: float | None = None,
     overwrite: bool = False,
 ) -> ClusteringRun:
     """Atomically inserts (or replaces with `overwrite=True`) a ClusteringRun and its basins."""
@@ -525,6 +528,8 @@ def save_clustering_run(
         dim_reduction=dim_reduction,
         labels_artifact_key=labels_artifact_key,
         time_map_artifact_key=time_map_artifact_key,
+        start_ns=start_ns,
+        sample_interval_ps=sample_interval_ps,
     )
     session.add(run)
     session.flush()
@@ -613,6 +618,115 @@ def upsert_medoid_receptor_frame(
     session.add(frame)
     session.flush()
     return frame, True
+
+
+
+
+@dataclass(frozen=True)
+class BasinStratifyUpdate:
+    """Per-basin equilibrium delta_g statistics to commit onto TrajectoryCluster."""
+
+    cluster_index: int
+    delta_g_mean: float | None
+    delta_g_sem: float | None
+    delta_g_std: float | None
+
+
+def upsert_mmpbsa_replicate(
+    session: DbSession,
+    *,
+    md_system_id: int,
+    replicate: int,
+    config_snapshot_id: int,
+    delta_g_mean: float,
+    delta_g_sem: float,
+    csv_artifact_key: str,
+    start_ns: float | None = None,
+    sample_interval_ps: float | None = None,
+    decomp_csv_artifact_key: str | None = None,
+) -> tuple[MmpbsaReplicate, bool]:
+    """Creates or updates a per-replicate MM-PBSA/GBSA thermodynamic record."""
+    existing = session.scalar(
+        select(MmpbsaReplicate).where(
+            MmpbsaReplicate.md_system_id == md_system_id,
+            MmpbsaReplicate.replicate == replicate,
+            MmpbsaReplicate.config_snapshot_id == config_snapshot_id,
+        )
+    )
+    if existing is not None:
+        existing.delta_g_mean = delta_g_mean
+        existing.delta_g_sem = delta_g_sem
+        existing.csv_artifact_key = csv_artifact_key
+        existing.start_ns = start_ns
+        existing.sample_interval_ps = sample_interval_ps
+        existing.decomp_csv_artifact_key = decomp_csv_artifact_key
+        session.flush()
+        return existing, False
+
+    row = MmpbsaReplicate(
+        md_system_id=md_system_id,
+        replicate=replicate,
+        config_snapshot_id=config_snapshot_id,
+        delta_g_mean=delta_g_mean,
+        delta_g_sem=delta_g_sem,
+        csv_artifact_key=csv_artifact_key,
+        start_ns=start_ns,
+        sample_interval_ps=sample_interval_ps,
+        decomp_csv_artifact_key=decomp_csv_artifact_key,
+    )
+    session.add(row)
+    session.flush()
+    return row, True
+
+
+def list_mmpbsa_replicates(
+    session: DbSession,
+    *,
+    md_system_id: int | None = None,
+) -> list[MmpbsaReplicate]:
+    """Lists MmpbsaReplicate rows filtered by optional MdSystem ID, newest first per replicate."""
+    stmt = select(MmpbsaReplicate)
+    if md_system_id is not None:
+        stmt = stmt.where(MmpbsaReplicate.md_system_id == md_system_id)
+    stmt = stmt.order_by(
+        MmpbsaReplicate.md_system_id.asc(),
+        MmpbsaReplicate.replicate.asc(),
+        MmpbsaReplicate.id.desc(),
+    )
+    return list(session.scalars(stmt).all())
+
+
+def save_stratification_results(
+    session: DbSession,
+    *,
+    clustering_run_id: int,
+    equilibrium_delta_g_mean: float,
+    equilibrium_delta_g_sem: float,
+    stratify_summary_artifact_key: str,
+    stratify_plot_artifact_key: str,
+    stratify_ts_artifact_key: str,
+    basin_updates: Sequence[BasinStratifyUpdate],
+) -> ClusteringRun:
+    """Commits equilibrium MM-PBSA stratification metrics and per-basin dG onto 3NF rows."""
+    c_run = session.get(ClusteringRun, clustering_run_id)
+    if c_run is None:
+        raise ValueError(f"ClusteringRun id={clustering_run_id} not found.")
+    c_run.equilibrium_delta_g_mean = equilibrium_delta_g_mean
+    c_run.equilibrium_delta_g_sem = equilibrium_delta_g_sem
+    c_run.stratify_summary_artifact_key = stratify_summary_artifact_key
+    c_run.stratify_plot_artifact_key = stratify_plot_artifact_key
+    c_run.stratify_ts_artifact_key = stratify_ts_artifact_key
+
+    by_idx = {u.cluster_index: u for u in basin_updates}
+    clusters = list_clusters_for_run(session, clustering_run_id=clustering_run_id)
+    for tc in clusters:
+        upd = by_idx.get(tc.cluster_index)
+        if upd is not None:
+            tc.delta_g_mean = upd.delta_g_mean
+            tc.delta_g_sem = upd.delta_g_sem
+            tc.delta_g_std = upd.delta_g_std
+    session.flush()
+    return c_run
 
 
 __all__ = [

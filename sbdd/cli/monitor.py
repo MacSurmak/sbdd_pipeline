@@ -85,6 +85,7 @@ _TOOL_SHORT_TAGS: Final[tuple[tuple[str, str], ...]] = (
     ("md_metrics", "MT"),
     ("md_cluster", "CL"),
     ("md_medoids", "ME"),
+    ("gmx_mmpbsa", "MM"),
 )
 
 

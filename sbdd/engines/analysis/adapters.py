@@ -13,6 +13,7 @@ from sbdd.engines.analysis.basins import ClusteringAlgorithm
 from sbdd.engines.analysis.medoids_extractor import MedoidExtractionReceipt
 from sbdd.engines.analysis.metrics import MdMetricsSummaryPayload
 from sbdd.engines.analysis.reports import ClustersManifestPayload
+from sbdd.engines.gromacs.mmpbsa import MmpbsaMethod, MmpbsaSummaryPayload
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, StageName
 from sbdd.orchestration.registry import (
     EngineAdapter,
@@ -25,11 +26,13 @@ GROMACS_TRJCONV_ENGINE_NAME: Final[str] = "gromacs_trjconv"
 MD_METRICS_ENGINE_NAME: Final[str] = "md_metrics"
 MD_CLUSTER_ENGINE_NAME: Final[str] = "md_cluster"
 MD_MEDOIDS_ENGINE_NAME: Final[str] = "md_medoids"
+GMX_MMPBSA_ENGINE_NAME: Final[str] = "gmx_mmpbsa"
 
 _TRJCONV_WORKER_MODULE: Final[str] = "sbdd.engines.gromacs.trjconv"
 _METRICS_WORKER_MODULE: Final[str] = "sbdd.engines.analysis.metrics"
 _CLUSTER_WORKER_MODULE: Final[str] = "sbdd.engines.analysis.cluster_worker"
 _MEDOIDS_WORKER_MODULE: Final[str] = "sbdd.engines.analysis.medoids_extractor"
+_MMPBSA_WORKER_MODULE: Final[str] = "sbdd.engines.gromacs.mmpbsa"
 
 _ANALYSIS_CPUS: Final[int] = 4
 _ANALYSIS_MEM_GB: Final[int] = 16
@@ -40,6 +43,10 @@ _METRICS_WALLTIME_MIN: Final[int] = 120
 _CLUSTER_WALLTIME_MIN: Final[int] = 180
 _MEDOIDS_WALLTIME_MIN: Final[int] = 120
 _ANALYSIS_TIMEOUT_S: Final[int] = 7200
+_MMPBSA_CPUS: Final[int] = 8
+_MMPBSA_MEM_GB: Final[int] = 16
+_MMPBSA_WALLTIME_MIN: Final[int] = 720
+_MMPBSA_TIMEOUT_S: Final[int] = 86400
 
 
 class TrjconvTaskConfig(BaseModel):
@@ -553,11 +560,186 @@ class MedoidExtractAdapter(EngineAdapter):
         }
 
 
+
+
+class MmpbsaTaskConfig(BaseModel):
+    """Validated scientific parameters for per-replicate `gmx_MMPBSA` calculation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    system_name: str = Field(min_length=1, max_length=128)
+    replicate: int = Field(ge=1)
+    ligand_resname: str = Field(min_length=1, max_length=16)
+    start_ns: float = Field(ge=0.0)
+    sample_interval_ps: float = Field(gt=0.0)
+    temp_k: float = Field(gt=0.0)
+    salt_conc: float = Field(ge=0.0)
+    cpus: int = Field(default=_MMPBSA_CPUS, ge=1)
+    method: MmpbsaMethod = "auto"
+    gb_model: int = Field(default=2, ge=1)
+    emem: float = Field(default=7.0, gt=0.0)
+    indi: float = Field(default=4.0, gt=0.0)
+    fillratio: float = Field(default=1.25, gt=0.0)
+    membrane: bool = False
+    membrane_thickness: float | None = None
+    decomp: bool = False
+
+
+class GmxMmpbsaAdapter(EngineAdapter):
+    """CPU EngineAdapter running `sbdd.engines.gromacs.mmpbsa` in node-local scratch."""
+
+    def __init__(
+        self,
+        *,
+        gmx_mmpbsa_bin: str = "gmx_MMPBSA",
+        mpirun_bin: str = "mpirun",
+        python_bin: str | None = None,
+    ) -> None:
+        self._gmx_mmpbsa_bin = gmx_mmpbsa_bin
+        self._mpirun_bin = mpirun_bin
+        self._python_bin = python_bin if python_bin is not None else sys.executable
+
+    @property
+    def stage(self) -> StageName:
+        return "analysis"
+
+    @property
+    def engine_name(self) -> str:
+        return GMX_MMPBSA_ENGINE_NAME
+
+    def config_schema(self) -> type[BaseModel]:
+        return MmpbsaTaskConfig
+
+    def default_resources(self) -> ResourceSpec:
+        return ResourceSpec(
+            cpus=_MMPBSA_CPUS,
+            mem_gb=_MMPBSA_MEM_GB,
+            gpus=0,
+            walltime_minutes=_MMPBSA_WALLTIME_MIN,
+            requeue=True,
+        )
+
+    def build_command(
+        self,
+        staged_inputs: dict[str, Path],
+        work_dir: Path,
+        config: BaseModel,
+    ) -> CommandSpec:
+        del work_dir
+        cfg = MmpbsaTaskConfig.model_validate(config)
+        clean_xtc = require_input_path(staged_inputs, "clean_xtc", self.engine_name)
+        ref_pdb = require_input_path(staged_inputs, "ref_pdb", self.engine_name)
+        topol = require_input_path(staged_inputs, "topol", self.engine_name)
+        ndx = require_input_path(staged_inputs, "ndx", self.engine_name)
+
+        argv: list[str] = [
+            self._python_bin,
+            "-m",
+            _MMPBSA_WORKER_MODULE,
+            "--clean_xtc",
+            str(clean_xtc),
+            "--ref_pdb",
+            str(ref_pdb),
+            "--topol",
+            str(topol),
+            "--ndx",
+            str(ndx),
+            "--ligand",
+            cfg.ligand_resname,
+            "--start_ns",
+            str(cfg.start_ns),
+            "--sample_interval_ps",
+            str(cfg.sample_interval_ps),
+            "--temp",
+            str(cfg.temp_k),
+            "--salt_conc",
+            str(cfg.salt_conc),
+            "--cpus",
+            str(cfg.cpus),
+            "--method",
+            cfg.method,
+            "--gb_model",
+            str(cfg.gb_model),
+            "--emem",
+            str(cfg.emem),
+            "--indi",
+            str(cfg.indi),
+            "--fillratio",
+            str(cfg.fillratio),
+            "--gmx_mmpbsa_bin",
+            self._gmx_mmpbsa_bin,
+            "--mpirun_bin",
+            self._mpirun_bin,
+        ]
+        if cfg.membrane:
+            if cfg.membrane_thickness is None or cfg.membrane_thickness <= 0.0:
+                raise OrchestrationError(
+                    f"System '{cfg.system_name}' has membrane=True but missing positive membrane_thickness."
+                )
+            argv.extend(
+                ["--membrane", "--membrane_thickness", str(cfg.membrane_thickness)]
+            )
+        if cfg.decomp:
+            argv.append("--decomp")
+
+        res = self.default_resources().model_copy(update={"cpus": cfg.cpus})
+        return CommandSpec(
+            argv=tuple(argv),
+            timeout_seconds=_MMPBSA_TIMEOUT_S,
+            resources=res,
+        )
+
+    def collect_outputs(
+        self,
+        work_dir: Path,
+        output_prefix: str,
+    ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
+        del output_prefix
+        summary_path = require_output_file(
+            work_dir, "mmpbsa_summary.json", self.engine_name
+        )
+        try:
+            summary = MmpbsaSummaryPayload.model_validate_json(
+                summary_path.read_text(encoding="utf-8")
+            )
+        except ValidationError as exc:
+            raise OrchestrationError(
+                f"Invalid mmpbsa_summary.json in {summary_path}: {exc}"
+            ) from exc
+
+        outputs: dict[str, Path] = {
+            "mmpbsa_csv": require_output_file(
+                work_dir, "thermodynamics_mmpbsa_pb.csv", self.engine_name
+            ),
+            "mmpbsa_dat": require_output_file(
+                work_dir, "thermodynamics_mmpbsa_pb.dat", self.engine_name
+            ),
+            "mmpbsa_summary": summary_path,
+        }
+        if summary.has_decomp:
+            outputs["decomp_csv"] = require_output_file(
+                work_dir, "decomposition_mmpbsa_gb.csv", self.engine_name
+            )
+            outputs["decomp_dat"] = require_output_file(
+                work_dir, "thermodynamics_mmpbsa_gb.dat", self.engine_name
+            )
+
+        return outputs, {
+            "method": summary.method,
+            "n_frames": summary.n_frames,
+            "delta_g_mean": summary.delta_g_mean,
+            "delta_g_sem": summary.delta_g_sem,
+            "has_decomp": summary.has_decomp,
+        }
+
+
 def register_analysis_adapters(
     registry: EngineRegistry,
     *,
     gromacs_bin: str = "gmx",
     schrodinger_bin: str = "schrodinger",
+    gmx_mmpbsa_bin: str = "gmx_MMPBSA",
+    mpirun_bin: str = "mpirun",
     python_bin: str | None = None,
 ) -> None:
     """Registers all post-MD analysis EngineAdapters into `registry`."""
@@ -568,4 +750,11 @@ def register_analysis_adapters(
     registry.register(MdClusterAdapter(python_bin=python_bin))
     registry.register(
         MedoidExtractAdapter(schrodinger_bin=schrodinger_bin, python_bin=python_bin)
+    )
+    registry.register(
+        GmxMmpbsaAdapter(
+            gmx_mmpbsa_bin=gmx_mmpbsa_bin,
+            mpirun_bin=mpirun_bin,
+            python_bin=python_bin,
+        )
     )

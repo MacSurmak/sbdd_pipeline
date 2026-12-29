@@ -855,6 +855,19 @@ class ClusteringRun(Base):
     time_map_artifact_key: Mapped[str] = mapped_column(
         String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
     )
+    start_ns: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sample_interval_ps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stratify_summary_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    stratify_plot_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    stratify_ts_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    equilibrium_delta_g_mean: Mapped[float | None] = mapped_column(Float, nullable=True)
+    equilibrium_delta_g_sem: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
@@ -885,6 +898,9 @@ class TrajectoryCluster(Base):
     medoid_frame: Mapped[int] = mapped_column(Integer, nullable=False)
     medoid_time_ns: Mapped[float] = mapped_column(Float, nullable=False)
     compactness_spread: Mapped[float] = mapped_column(Float, nullable=False)
+    delta_g_mean: Mapped[float | None] = mapped_column(Float, nullable=True)
+    delta_g_sem: Mapped[float | None] = mapped_column(Float, nullable=True)
+    delta_g_std: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
     )
@@ -915,8 +931,13 @@ class MmpbsaReplicate(Base):
     )
     delta_g_mean: Mapped[float] = mapped_column(Float, nullable=False)
     delta_g_sem: Mapped[float] = mapped_column(Float, nullable=False)
+    start_ns: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sample_interval_ps: Mapped[float | None] = mapped_column(Float, nullable=True)
     csv_artifact_key: Mapped[str] = mapped_column(
         String(512), ForeignKey("artifacts.key", ondelete="RESTRICT"), nullable=False
+    )
+    decomp_csv_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utc_now, nullable=False
@@ -962,7 +983,11 @@ for _artifact_col in (
     TrajectoryChunk.cpt_artifact_key,
     ClusteringRun.labels_artifact_key,
     ClusteringRun.time_map_artifact_key,
+    ClusteringRun.stratify_summary_artifact_key,
+    ClusteringRun.stratify_plot_artifact_key,
+    ClusteringRun.stratify_ts_artifact_key,
     MmpbsaReplicate.csv_artifact_key,
+    MmpbsaReplicate.decomp_csv_artifact_key,
     SubstanceAdmet.artifact_key,
 ):
     event.listen(_artifact_col, "set", _validate_non_scratch_key)

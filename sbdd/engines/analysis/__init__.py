@@ -1,10 +1,12 @@
 """Post-MD trajectory analysis engines and adapters (trjconv, metrics, clustering, medoids)."""
 
 from sbdd.engines.analysis.adapters import (
+    GMX_MMPBSA_ENGINE_NAME,
     GROMACS_TRJCONV_ENGINE_NAME,
     MD_CLUSTER_ENGINE_NAME,
     MD_MEDOIDS_ENGINE_NAME,
     MD_METRICS_ENGINE_NAME,
+    GmxMmpbsaAdapter,
     GromacsTrjconvAdapter,
     MdClusterAdapter,
     MdClusterTaskConfig,
@@ -12,6 +14,7 @@ from sbdd.engines.analysis.adapters import (
     MdMetricsTaskConfig,
     MedoidExtractAdapter,
     MedoidExtractTaskConfig,
+    MmpbsaTaskConfig,
     TrjconvTaskConfig,
     register_analysis_adapters,
 )
@@ -44,6 +47,13 @@ from sbdd.engines.analysis.metrics import (
     MoleculeRmsdStats,
     build_metrics_summary,
 )
+from sbdd.engines.analysis.stratify import (
+    StratifyClusterStatPayload,
+    StratifyReplicateInput,
+    StratifySummaryPayload,
+    detect_plateaus_exclusion,
+    stratify_system_mmpbsa,
+)
 from sbdd.engines.analysis.reports import (
     ClustersManifestPayload,
     compute_fes_2d,
@@ -51,6 +61,7 @@ from sbdd.engines.analysis.reports import (
 )
 
 __all__ = [
+    "GMX_MMPBSA_ENGINE_NAME",
     "GROMACS_TRJCONV_ENGINE_NAME",
     "MD_CLUSTER_ENGINE_NAME",
     "MD_MEDOIDS_ENGINE_NAME",
@@ -64,6 +75,7 @@ __all__ = [
     "ExtractedSystemRecord",
     "FeatureMetaPayload",
     "FrameTimeEntry",
+    "GmxMmpbsaAdapter",
     "GromacsTrjconvAdapter",
     "MdClusterAdapter",
     "MdClusterTaskConfig",
@@ -75,6 +87,10 @@ __all__ = [
     "MedoidExtractTaskConfig",
     "MedoidExtractionReceipt",
     "MedoidExtractionSpec",
+    "MmpbsaTaskConfig",
+    "StratifyClusterStatPayload",
+    "StratifyReplicateInput",
+    "StratifySummaryPayload",
     "MedoidMoleculeSpec",
     "MoleculeRmsdStats",
     "TrjconvTaskConfig",
@@ -87,5 +103,7 @@ __all__ = [
     "parse_ndx_zero_based",
     "reassign_noise_to_nearest_medoid",
     "register_analysis_adapters",
+    "detect_plateaus_exclusion",
     "render_cluster_reports",
+    "stratify_system_mmpbsa",
 ]

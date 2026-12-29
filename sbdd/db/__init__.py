@@ -62,7 +62,11 @@ from sbdd.db.manage_repo import (
     purge_all_libraries_and_unprotected,
 )
 from sbdd.db.md_repo import (
+    BasinStratifyUpdate,
     ClusterBasinInput,
+    list_mmpbsa_replicates,
+    save_stratification_results,
+    upsert_mmpbsa_replicate,
     TrajectoryReplicateStatus,
     list_clustering_runs,
     list_clusters_for_run,
@@ -231,7 +235,11 @@ __all__ = [
     "Artifact",
     "Base",
     "BulkLibraryUpsertStats",
+    "BasinStratifyUpdate",
     "ClusterBasinInput",
+    "list_mmpbsa_replicates",
+    "save_stratification_results",
+    "upsert_mmpbsa_replicate",
     "ClusterBasinSummary",
     "ClusteringRun",
     "ClusteringRunSummary",

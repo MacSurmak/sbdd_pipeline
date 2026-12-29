@@ -120,6 +120,8 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
             registry,
             gromacs_bin=pipeline_cfg.tools.gromacs_bin,
             schrodinger_bin=pipeline_cfg.tools.schrodinger_bin,
+            gmx_mmpbsa_bin=pipeline_cfg.tools.gmx_mmpbsa_bin,
+            mpirun_bin=pipeline_cfg.tools.mpirun_bin,
         )
         if args.spec_ref.startswith("store://"):
             result = run_worker_spec_key(

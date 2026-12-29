@@ -65,6 +65,8 @@ class ToolRuntimeConfig(BaseModel):
     schrodinger_bind_paths: tuple[Path, ...] = ()
     immers_bin: str = Field(default="/opt/containers/bin/immers", min_length=1)
     gromacs_bin: str = Field(default="gmx", min_length=1)
+    gmx_mmpbsa_bin: str = Field(default="gmx_MMPBSA", min_length=1)
+    mpirun_bin: str = Field(default="mpirun", min_length=1)
     unidock_bin: str = Field(default="unidock", min_length=1)
     orca_bin: str = Field(default="/opt/containers/bin/orca", min_length=1)
     amber_home: Path | None = None
