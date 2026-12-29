@@ -53,6 +53,7 @@ from sbdd.orchestration import (
     init_project,
 )
 from sbdd.orchestration.docking_service import (
+    compute_docking_snapshot_hash,
     _stream_split_batch_sdf,
     query_docking_table_rows,
     compute_docking_pair_param_hash,
@@ -1034,3 +1035,12 @@ def test_reconcile_docking_manifest_reports_progress_and_supports_workers(
     assert ticks[-1][1] == len(res.submitted_jobs)
     assert rec.reconciled_pairs == _EXPECTED_BATCH_PAIRS
     assert len(rec.rows) == _EXPECTED_BATCH_PAIRS
+
+
+def test_docking_snapshot_hash_ignores_hardware_fields() -> None:
+    """Changing batch_size/cpus/mem_gb/gpus must not alter ConfigSnapshot param_hash."""
+    cfg_a = DockingConfig(batch_size=500, cpus=4, mem_gb=8, gpus=1)
+    cfg_b = DockingConfig(batch_size=1000, cpus=8, mem_gb=16, gpus=2)
+    cfg_c = DockingConfig(search_mode="fast")
+    assert compute_docking_snapshot_hash(cfg_a) == compute_docking_snapshot_hash(cfg_b)
+    assert compute_docking_snapshot_hash(cfg_a) != compute_docking_snapshot_hash(cfg_c)

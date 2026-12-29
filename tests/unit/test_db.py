@@ -412,7 +412,7 @@ def test_dynamic_md_chunks_restraints_mmpbsa_and_cascade_delete(tmp_path: Path) 
                         chunk_index=chunk_i,
                         start_ns=(chunk_i - 1) * 20.0,
                         end_ns=chunk_i * 20.0,
-                        status="done",
+                        status="completed",
                         xtc_artifact_key=xtc_key,
                     )
                 )

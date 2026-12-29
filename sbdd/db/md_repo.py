@@ -17,6 +17,7 @@ from sbdd.db.models import (
     SystemRestraint,
     Target,
     TrajectoryChunk,
+    TrajectoryChunkStatus,
     md_system_cofactors,
 )
 from sbdd.db.session import DbSession
@@ -29,12 +30,12 @@ def get_max_done_chunk_end_ns(
     md_system_id: int,
     replicate: int,
 ) -> float | None:
-    """Returns the maximum `end_ns` among `status == 'done'` trajectory chunks."""
+    """Returns the maximum `end_ns` among `status == 'completed'` trajectory chunks."""
     done_end_ns = session.scalar(
         select(func.max(TrajectoryChunk.end_ns)).where(
             TrajectoryChunk.md_system_id == md_system_id,
             TrajectoryChunk.replicate == replicate,
-            TrajectoryChunk.status == "done",
+            TrajectoryChunk.status == "completed",
         )
     )
     return float(done_end_ns) if done_end_ns is not None else None
@@ -189,7 +190,7 @@ def upsert_trajectory_chunk(
     chunk_index: int,
     start_ns: float,
     end_ns: float,
-    status: str,
+    status: TrajectoryChunkStatus,
     slurm_job_id: str | None = None,
     tpr_key: str | None = None,
     xtc_key: str | None = None,

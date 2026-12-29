@@ -406,7 +406,7 @@ def test_physical_docking_delta_multi_protomer_and_dynamic_md_chunks(
                         chunk_index=idx,
                         start_ns=(idx - 1) * 20.0,
                         end_ns=idx * 20.0,
-                        status="done",
+                        status="completed",
                         xtc_artifact_key=f"md/c{idx}.xtc",
                     )
                 )

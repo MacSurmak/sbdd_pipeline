@@ -23,6 +23,7 @@ from sbdd.config.resolver import JsonNode
 from sbdd.db import (
     DbSession,
     MdSystem,
+    TrajectoryChunkStatus,
     find_latest_equil_artifact_triplet,
     has_completed_trajectory_chunks,
     open_project_db,
@@ -734,7 +735,7 @@ def _upsert_chunk_row(
     session: DbSession,
     entry: ManifestDynamicsChunkTask,
     *,
-    status: str,
+    status: TrajectoryChunkStatus,
     slurm_job_id: str | None = None,
     tpr_key: str | None = None,
     xtc_key: str | None = None,

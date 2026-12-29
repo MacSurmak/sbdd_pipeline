@@ -47,6 +47,7 @@ from sbdd.orchestration.runner import resolve_binary
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, StageName
 from sbdd.orchestration.import_service import init_project
 from sbdd.orchestration.param_service import (
+    compute_param_scientific_hash,
     COFACTOR_ATOM_TYPE_PREFIXES,
     PRIMARY_LIGAND_PREFIX,
     assign_atom_type_prefix,
@@ -713,3 +714,22 @@ def test_worker_sets_isolated_xdg_cache_for_openff_and_orca_prefers_container(
             "XDG_CACHE_HOME": str((work_dir / ".cache").resolve()),
         }
     ]
+
+
+def test_param_scientific_hash_ignores_hardware_fields() -> None:
+    """Changing ORCA nprocs/maxcore must not alter param_hash; changing forcefield must."""
+    cfg_a = LigandParamTaskConfig(
+        state_hash="a" * 64,
+        mol_id="LIG1",
+        res_name="LIG",
+        formal_charge=0,
+        forcefield="openff-2.3.0",
+        charge_method="resp",
+        atom_type_prefix="1",
+        orca_nprocs=8,
+        orca_maxcore_mb=2000,
+    )
+    cfg_b = cfg_a.model_copy(update={"orca_nprocs": 16, "orca_maxcore_mb": 4000})
+    cfg_c = cfg_a.model_copy(update={"forcefield": "gaff2"})
+    assert compute_param_scientific_hash(cfg_a) == compute_param_scientific_hash(cfg_b)
+    assert compute_param_scientific_hash(cfg_a) != compute_param_scientific_hash(cfg_c)

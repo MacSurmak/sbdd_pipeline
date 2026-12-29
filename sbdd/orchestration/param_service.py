@@ -97,6 +97,39 @@ class ParamRunResult:
     slurm_log_dir: Path | None = None
 
 
+class _ParamScientificHashPayload(BaseModel):
+    """Hardware-independent scientific identity for ligand/cofactor parametrization caching."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    state_hash: str
+    mol_id: str
+    res_name: str
+    formal_charge: int
+    forcefield: str
+    charge_method: str
+    atom_type_prefix: str
+    bcc_scfconv: str
+    bcc_grms_tol: float
+
+
+def compute_param_scientific_hash(task_cfg: LigandParamTaskConfig) -> str:
+    """Computes a hardware-independent scientific cache hash excluding ORCA CPU/RAM settings."""
+    return compute_param_hash(
+        _ParamScientificHashPayload(
+            state_hash=task_cfg.state_hash,
+            mol_id=task_cfg.mol_id,
+            res_name=task_cfg.res_name,
+            formal_charge=task_cfg.formal_charge,
+            forcefield=task_cfg.forcefield,
+            charge_method=task_cfg.charge_method,
+            atom_type_prefix=task_cfg.atom_type_prefix,
+            bcc_scfconv=task_cfg.bcc_scfconv,
+            bcc_grms_tol=task_cfg.bcc_grms_tol,
+        )
+    )
+
+
 def _split_csv_tokens(raw: str | None) -> list[str]:
     if raw is None:
         return []
@@ -322,7 +355,7 @@ def _build_param_specs_and_entries(
                 task_id=task_id,
                 stage="param",
                 engine=LIGAND_PARAM_ENGINE_NAME,
-                param_hash=compute_param_hash(task_cfg),
+                param_hash=compute_param_scientific_hash(task_cfg),
                 command=cmd,
                 inputs=(
                     TaskInputArtifact(

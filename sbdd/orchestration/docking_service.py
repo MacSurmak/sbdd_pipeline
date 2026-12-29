@@ -236,6 +236,41 @@ def _require_store_sha256(store: ArtifactStore, key: str, label: str) -> str:
     return store.stat(key).sha256
 
 
+class _DockingScientificSnapshotPayload(BaseModel):
+    """Hardware-independent scientific docking snapshot excluding batch_size/cpus/mem_gb/gpus."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    engine: str
+    search_mode: str
+    scoring: str
+    refine_step: int | None
+    num_modes: int
+    energy_range: float
+    epik_penalties: bool
+    autobox_add: float
+    seed: int
+    box_dims_angstrom: tuple[float, float, float] | None
+
+
+def compute_docking_snapshot_hash(dock_cfg: DockingConfig) -> str:
+    """Computes a hardware-independent scientific hash for ConfigSnapshot docking records."""
+    return compute_param_hash(
+        _DockingScientificSnapshotPayload(
+            engine=dock_cfg.engine,
+            search_mode=dock_cfg.search_mode,
+            scoring=dock_cfg.scoring,
+            refine_step=dock_cfg.refine_step,
+            num_modes=dock_cfg.num_modes,
+            energy_range=dock_cfg.energy_range,
+            epik_penalties=dock_cfg.epik_penalties,
+            autobox_add=dock_cfg.autobox_add,
+            seed=dock_cfg.seed,
+            box_dims_angstrom=dock_cfg.box_dims_angstrom,
+        )
+    )
+
+
 def compute_docking_pair_param_hash(
     dock_cfg: DockingConfig,
     *,
@@ -1460,7 +1495,7 @@ def _execute_docking_plan(
             session,
             stage="docking",
             engine=_DOCKING_ENGINE,
-            param_hash=compute_param_hash(dock_cfg),
+            param_hash=compute_docking_snapshot_hash(dock_cfg),
             canonical_json=dock_cfg.model_dump_json(),
         )
         cached_pairs, delta_pairs = _partition_cached_and_delta_pairs(

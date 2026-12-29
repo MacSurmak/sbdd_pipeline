@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Final
+from typing import Final, Literal, TypeAlias
 
 from sqlalchemy import (
     Boolean,
@@ -25,6 +25,8 @@ from sqlalchemy.orm.attributes import Event
 
 from sbdd.db.admet_schema import AdmetAiColumnsMixin
 from sbdd.domain.errors import DatabaseError
+
+TrajectoryChunkStatus: TypeAlias = Literal["pending", "completed", "failed"]
 
 FORBIDDEN_SCRATCH_TOKENS: Final[tuple[str, ...]] = (
     "/tmp/",
@@ -728,6 +730,10 @@ class TrajectoryChunk(Base):
             "replicate",
             "chunk_index",
             name="uq_md_system_rep_chunk",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'completed', 'failed')",
+            name="ck_trajectory_chunk_status",
         ),
         Index("ix_traj_chunk_sys_rep", "md_system_id", "replicate", "chunk_index"),
     )
