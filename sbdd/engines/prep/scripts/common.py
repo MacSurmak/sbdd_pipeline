@@ -59,7 +59,7 @@ def reorder_structure_for_update_groups(
     return build.reorder_atoms(st, new_order)
 
 
-def configure_schrodinger_Threading() -> None:
+def configure_schrodinger_threading() -> None:
     """
     Prevents Intel MKL `libiomp5.so` vs GNU `libgomp.so` collision (`OMP: Error #15 SIGABRT`)
     inside Schrödinger internal Python `numpy.linalg.svd`.
@@ -75,7 +75,7 @@ def resolve_schrodinger_jobdb_env() -> dict[str, str]:
     Per-process $CONTAINER_HOME isolation in $SLURM_TMPDIR is managed natively by
     the /opt/containers/bin/schrodinger container wrapper.
     """
-    configure_schrodinger_Threading()
+    configure_schrodinger_threading()
     return os.environ.copy()
 
 

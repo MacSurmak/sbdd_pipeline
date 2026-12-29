@@ -17,7 +17,12 @@ from sbdd.domain.chem.descriptors import (
 )
 from sbdd.domain.errors import OrchestrationError
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, StageName
-from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
+from sbdd.orchestration.registry import (
+    EngineAdapter,
+    EngineRegistry,
+    require_input_path,
+    require_output_file,
+)
 
 _ADMET_WORKER_MODULE: Final[str] = "sbdd.engines.admet.worker"
 _DEFAULT_ADMET_TIMEOUT_S: Final[int] = 14400
@@ -39,21 +44,8 @@ class AdmetAiTaskConfig(BaseModel):
     out_meta: str = "admet_meta.json"
 
 
-def _require_input(staged_inputs: dict[str, Path], key: str, engine: str) -> Path:
-    if key not in staged_inputs:
-        raise OrchestrationError(
-            f"Engine {engine!r} requires staged input {key!r}; got {sorted(staged_inputs)}"
-        )
-    return staged_inputs[key]
 
 
-def _require_output_file(work_dir: Path, rel_name: str, engine: str) -> Path:
-    candidate = (work_dir / rel_name).resolve()
-    if not candidate.is_file() or candidate.stat().st_size == 0:
-        raise OrchestrationError(
-            f"Engine {engine!r} failed to produce non-empty output {rel_name!r} in {work_dir}."
-        )
-    return candidate
 
 
 def parse_admet_predictions_csv(csv_path: Path) -> list[tuple[int, str, dict[str, float]]]:
@@ -144,7 +136,7 @@ class AdmetAiAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = AdmetAiTaskConfig.model_validate(config.model_dump())
-        input_csv = _require_input(staged_inputs, "input_csv", self.engine_name)
+        input_csv = require_input_path(staged_inputs, "input_csv", self.engine_name)
         argv = (
             self._python_bin,
             "-m",
@@ -178,8 +170,8 @@ class AdmetAiAdapter(EngineAdapter):
         output_prefix: str,
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         del output_prefix
-        out_csv = _require_output_file(work_dir, "admet_predictions.csv", self.engine_name)
-        out_meta = _require_output_file(work_dir, "admet_meta.json", self.engine_name)
+        out_csv = require_output_file(work_dir, "admet_predictions.csv", self.engine_name)
+        out_meta = require_output_file(work_dir, "admet_meta.json", self.engine_name)
         parsed = parse_admet_predictions_csv(out_csv)
         meta_obj = json.loads(out_meta.read_text(encoding="utf-8"))
         model_ver = str(meta_obj["model_version"]) if "model_version" in meta_obj else "unknown"

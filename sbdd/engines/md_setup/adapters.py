@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import sys
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from sbdd.config.project import EQUIL_RESTRAINT_LADDER_KJ
 from sbdd.domain.errors import OrchestrationError
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, StageName
-from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
+from sbdd.orchestration.registry import (
+    EngineAdapter,
+    EngineRegistry,
+    require_input_path,
+    require_output_file,
+)
 
 MD_SETUP_ENGINE_NAME: Final[str] = "amber_gromacs"
 _MD_SETUP_WORKER_MODULE: Final[str] = "sbdd.engines.md_setup.worker"
@@ -105,23 +109,25 @@ class MdSetupTaskConfig(BaseModel):
         return self
 
 
-def _require_input(staged_inputs: dict[str, Path], key: str) -> Path:
-    if key not in staged_inputs:
-        raise OrchestrationError(
-            f"Engine {MD_SETUP_ENGINE_NAME!r} requires staged input {key!r}; "
-            f"got {sorted(staged_inputs)}"
-        )
-    return staged_inputs[key]
 
 
-def _require_output_file(work_dir: Path, rel_name: str) -> Path:
-    candidate = (work_dir / rel_name).resolve()
-    if not candidate.is_file() or candidate.stat().st_size == 0:
-        raise OrchestrationError(
-            f"Engine {MD_SETUP_ENGINE_NAME!r} failed to produce non-empty "
-            f"output {rel_name!r} in {work_dir}."
-        )
-    return candidate
+
+
+class MdSetupMetaPayload(BaseModel):
+    """Strict schema for `md_setup_meta.json` emitted by the MD setup worker."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    system_id: str = Field(min_length=1)
+    membrane: bool
+    hmr_enabled: bool
+    gro_filename: str = Field(min_length=1)
+    top_filename: str = Field(min_length=1)
+    ndx_filename: str = Field(min_length=1)
+    dry_prmtop_filename: str = Field(min_length=1)
+    dry_top_filename: str = Field(min_length=1)
+    hmr_report_filename: str = Field(min_length=1)
+    posre_filenames: tuple[str, ...] = Field(default_factory=tuple)
 
 
 def resources_for_md_setup_config(cfg: MdSetupTaskConfig) -> ResourceSpec:
@@ -147,20 +153,20 @@ def _append_component_argv(
     cfg: MdSetupTaskConfig,
 ) -> None:
     if cfg.has_ligand:
-        argv.extend(["--lig_sdf", str(_require_input(staged_inputs, "ligand_sdf"))])
+        argv.extend(["--lig_sdf", str(require_input_path(staged_inputs, "ligand_sdf", MD_SETUP_ENGINE_NAME))])
         if cfg.lig_resname:
             argv.extend(["--lig_resname", cfg.lig_resname])
     if cfg.has_ligand_template:
         argv.extend(
             [
                 "--lig_template_sdf",
-                str(_require_input(staged_inputs, "ligand_template_sdf")),
+                str(require_input_path(staged_inputs, "ligand_template_sdf", MD_SETUP_ENGINE_NAME)),
             ]
         )
     if cfg.ion_resnames:
         argv.append("--ion_sdfs")
         argv.extend(
-            str(_require_input(staged_inputs, f"ion_sdf_{i}"))
+            str(require_input_path(staged_inputs, f"ion_sdf_{i}", MD_SETUP_ENGINE_NAME))
             for i in range(len(cfg.ion_resnames))
         )
         argv.append("--ion_resnames")
@@ -168,12 +174,12 @@ def _append_component_argv(
     if cfg.cofactor_resnames:
         argv.append("--cofactor_sdfs")
         argv.extend(
-            str(_require_input(staged_inputs, f"cofactor_sdf_{i}"))
+            str(require_input_path(staged_inputs, f"cofactor_sdf_{i}", MD_SETUP_ENGINE_NAME))
             for i in range(len(cfg.cofactor_resnames))
         )
         argv.append("--cofactor_template_sdfs")
         argv.extend(
-            str(_require_input(staged_inputs, f"cofactor_template_sdf_{i}"))
+            str(require_input_path(staged_inputs, f"cofactor_template_sdf_{i}", MD_SETUP_ENGINE_NAME))
             for i in range(len(cfg.cofactor_resnames))
         )
         argv.append("--cofactor_resnames")
@@ -181,12 +187,12 @@ def _append_component_argv(
     if cfg.mol2_count > 0:
         argv.append("--mol2s")
         argv.extend(
-            str(_require_input(staged_inputs, f"mol2_{i}"))
+            str(require_input_path(staged_inputs, f"mol2_{i}", MD_SETUP_ENGINE_NAME))
             for i in range(cfg.mol2_count)
         )
         argv.append("--frcmods")
         argv.extend(
-            str(_require_input(staged_inputs, f"frcmod_{i}"))
+            str(require_input_path(staged_inputs, f"frcmod_{i}", MD_SETUP_ENGINE_NAME))
             for i in range(cfg.frcmod_count)
         )
 
@@ -236,7 +242,7 @@ class MdSetupAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = MdSetupTaskConfig.model_validate(config.model_dump())
-        rec_pdb = _require_input(staged_inputs, "receptor_pdb")
+        rec_pdb = require_input_path(staged_inputs, "receptor_pdb", MD_SETUP_ENGINE_NAME)
         restraints_str = " ".join(
             str(int(fc)) if float(fc).is_integer() else str(fc)
             for fc in cfg.restraints_fc
@@ -354,41 +360,40 @@ class MdSetupAdapter(EngineAdapter):
         output_prefix: str,
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         del output_prefix
-        meta_path = _require_output_file(work_dir, "md_setup_meta.json")
-        raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if not isinstance(raw_meta, dict):
-            raise OrchestrationError(f"Invalid md_setup_meta.json payload in {meta_path}")
-
-        gro_name = str(raw_meta.get("gro_filename", ""))
-        top_name = str(raw_meta.get("top_filename", ""))
-        ndx_name = str(raw_meta.get("ndx_filename", ""))
-        dry_prmtop_name = str(raw_meta.get("dry_prmtop_filename", ""))
-        dry_top_name = str(raw_meta.get("dry_top_filename", ""))
-        hmr_name = str(raw_meta.get("hmr_report_filename", ""))
-        posre_raw = raw_meta.get("posre_filenames", [])
+        meta_path = require_output_file(work_dir, "md_setup_meta.json", MD_SETUP_ENGINE_NAME)
+        try:
+            meta = MdSetupMetaPayload.model_validate_json(
+                meta_path.read_text(encoding="utf-8")
+            )
+        except ValidationError as exc:
+            raise OrchestrationError(
+                f"Invalid md_setup_meta.json payload in {meta_path}: {exc}"
+            ) from exc
 
         outputs: dict[str, Path] = {
-            "gro": _require_output_file(work_dir, gro_name),
-            "top": _require_output_file(work_dir, top_name),
-            "ndx": _require_output_file(work_dir, ndx_name),
-            "dry_prmtop": _require_output_file(work_dir, dry_prmtop_name),
-            "dry_top": _require_output_file(work_dir, dry_top_name),
-            "hmr_report": _require_output_file(work_dir, hmr_name),
+            "gro": require_output_file(work_dir, meta.gro_filename, MD_SETUP_ENGINE_NAME),
+            "top": require_output_file(work_dir, meta.top_filename, MD_SETUP_ENGINE_NAME),
+            "ndx": require_output_file(work_dir, meta.ndx_filename, MD_SETUP_ENGINE_NAME),
+            "dry_prmtop": require_output_file(
+                work_dir, meta.dry_prmtop_filename, MD_SETUP_ENGINE_NAME
+            ),
+            "dry_top": require_output_file(
+                work_dir, meta.dry_top_filename, MD_SETUP_ENGINE_NAME
+            ),
+            "hmr_report": require_output_file(
+                work_dir, meta.hmr_report_filename, MD_SETUP_ENGINE_NAME
+            ),
             "meta": meta_path,
         }
-        posre_count = 0
-        if isinstance(posre_raw, list):
-            for fname in posre_raw:
-                p_name = str(fname)
-                p_path = _require_output_file(work_dir, p_name)
-                outputs[f"posre__{p_path.stem}"] = p_path
-                posre_count += 1
+        for fname in meta.posre_filenames:
+            p_path = require_output_file(work_dir, fname, MD_SETUP_ENGINE_NAME)
+            outputs[f"posre__{p_path.stem}"] = p_path
 
         metrics: dict[str, float | int | str | bool] = {
-            "system_id": str(raw_meta.get("system_id", "")),
-            "membrane": bool(raw_meta.get("membrane", False)),
-            "hmr_enabled": bool(raw_meta.get("hmr_enabled", False)),
-            "posre_count": posre_count,
+            "system_id": meta.system_id,
+            "membrane": meta.membrane,
+            "hmr_enabled": meta.hmr_enabled,
+            "posre_count": len(meta.posre_filenames),
         }
         return outputs, metrics
 

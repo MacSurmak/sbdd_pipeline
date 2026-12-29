@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import sys
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from sbdd.domain.errors import OrchestrationError
+from sbdd.engines.gromacs.runtime import GromacsMdpParams
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, StageName
-from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
+from sbdd.orchestration.registry import (
+    EngineAdapter,
+    EngineRegistry,
+    require_input_path,
+    require_output_file,
+)
 
 GROMACS_EQUIL_ENGINE_NAME: Final[str] = "gromacs_equil"
 GROMACS_PROD_ENGINE_NAME: Final[str] = "gromacs_prod"
@@ -34,26 +39,15 @@ def _assert_safe_water_gpu_flags(water: Literal["opc", "opc3"], flags: str, labe
         )
 
 
-class GromacsMdpParams(BaseModel):
-    """Serializable physics parameters for generating system `.mdp` files on the compute node."""
+class ProdChunkMetaPayload(BaseModel):
+    """Strict schema for `prod_chunk_meta.json` emitted by the GROMACS production worker."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="ignore")
 
-    is_membrane: bool
-    temperature: float = Field(gt=0.0, le=600.0)
+    xtc_filename: str = Field(min_length=1)
+    chunk_idx: int = Field(ge=1)
     chunk_ns: float = Field(gt=0.0)
-    dt_ps: str = Field(min_length=1)
-    nstlist: int = Field(ge=1)
-    verlet_buffer_tol: str = Field(min_length=1)
-    tau_t: str = Field(min_length=1)
-    compressibility_val: str = Field(min_length=1)
-    tau_p: str = Field(min_length=1)
-    disp_corr_val: Literal["no", "EnerPres"]
-    lincs_order: int = Field(ge=4, le=12)
-    lincs_iter: int = Field(ge=1, le=8)
-    restraint_forces: tuple[int, ...] = Field(min_length=1)
-    prod_restraints_fc: str = "0"
-    pressure_bar: float = Field(default=1.0, gt=0.0, le=1000.0)
+    ns_per_day: float | None = Field(default=None, ge=0.0)
 
 
 class GromacsEquilTaskConfig(BaseModel):
@@ -108,21 +102,8 @@ def _resolve_gpu_allocation(gpu_shards: int) -> tuple[int, int]:
     return 0, gpu_shards
 
 
-def _require_input(staged_inputs: dict[str, Path], key: str, engine: str) -> Path:
-    if key not in staged_inputs:
-        raise OrchestrationError(
-            f"Engine {engine!r} requires staged input {key!r}; got {sorted(staged_inputs)}"
-        )
-    return staged_inputs[key]
 
 
-def _require_output_file(work_dir: Path, rel_name: str, engine: str) -> Path:
-    candidate = (work_dir / rel_name).resolve()
-    if not candidate.is_file() or candidate.stat().st_size == 0:
-        raise OrchestrationError(
-            f"Engine {engine!r} failed to produce non-empty output {rel_name!r} in {work_dir}."
-        )
-    return candidate
 
 
 class GromacsEquilAdapter(EngineAdapter):
@@ -173,11 +154,11 @@ class GromacsEquilAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = GromacsEquilTaskConfig.model_validate(config.model_dump())
-        in_gro = _require_input(staged_inputs, "input_gro", self.engine_name)
-        topol = _require_input(staged_inputs, "topol", self.engine_name)
-        ndx = _require_input(staged_inputs, "ndx", self.engine_name)
+        in_gro = require_input_path(staged_inputs, "input_gro", self.engine_name)
+        topol = require_input_path(staged_inputs, "topol", self.engine_name)
+        ndx = require_input_path(staged_inputs, "ndx", self.engine_name)
         posre_paths = [
-            str(_require_input(staged_inputs, f"posre_{i}", self.engine_name))
+            str(require_input_path(staged_inputs, f"posre_{i}", self.engine_name))
             for i in range(cfg.posre_count)
         ]
         argv = (
@@ -226,10 +207,10 @@ class GromacsEquilAdapter(EngineAdapter):
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         del output_prefix
         outputs = {
-            "eq_final_gro": _require_output_file(work_dir, "eq_final.gro", self.engine_name),
-            "eq_final_cpt": _require_output_file(work_dir, "eq_final.cpt", self.engine_name),
-            "eq_final_tpr": _require_output_file(work_dir, "eq_final.tpr", self.engine_name),
-            "grompp_audit": _require_output_file(
+            "eq_final_gro": require_output_file(work_dir, "eq_final.gro", self.engine_name),
+            "eq_final_cpt": require_output_file(work_dir, "eq_final.cpt", self.engine_name),
+            "eq_final_tpr": require_output_file(work_dir, "eq_final.tpr", self.engine_name),
+            "grompp_audit": require_output_file(
                 work_dir, "grompp_audit.jsonl", self.engine_name
             ),
         }
@@ -284,13 +265,13 @@ class GromacsProdChunkAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = GromacsProdChunkTaskConfig.model_validate(config.model_dump())
-        prev_gro = _require_input(staged_inputs, "prev_gro", self.engine_name)
-        prev_cpt = _require_input(staged_inputs, "prev_cpt", self.engine_name)
-        prev_tpr = _require_input(staged_inputs, "prev_tpr", self.engine_name)
-        topol = _require_input(staged_inputs, "topol", self.engine_name)
-        ndx = _require_input(staged_inputs, "ndx", self.engine_name)
+        prev_gro = require_input_path(staged_inputs, "prev_gro", self.engine_name)
+        prev_cpt = require_input_path(staged_inputs, "prev_cpt", self.engine_name)
+        prev_tpr = require_input_path(staged_inputs, "prev_tpr", self.engine_name)
+        topol = require_input_path(staged_inputs, "topol", self.engine_name)
+        ndx = require_input_path(staged_inputs, "ndx", self.engine_name)
         posre_paths = [
-            str(_require_input(staged_inputs, f"posre_{i}", self.engine_name))
+            str(require_input_path(staged_inputs, f"posre_{i}", self.engine_name))
             for i in range(cfg.posre_count)
         ]
         argv = (
@@ -347,34 +328,36 @@ class GromacsProdChunkAdapter(EngineAdapter):
         output_prefix: str,
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         del output_prefix
-        meta_path = _require_output_file(work_dir, "prod_chunk_meta.json", self.engine_name)
-        raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if not isinstance(raw_meta, dict):
-            raise OrchestrationError(f"Invalid prod_chunk_meta.json in {meta_path}")
-        xtc_name = str(raw_meta.get("xtc_filename", ""))
-        chunk_idx = int(raw_meta.get("chunk_idx", 0))
+        meta_path = require_output_file(work_dir, "prod_chunk_meta.json", self.engine_name)
+        try:
+            meta = ProdChunkMetaPayload.model_validate_json(
+                meta_path.read_text(encoding="utf-8")
+            )
+        except ValidationError as exc:
+            raise OrchestrationError(
+                f"Invalid prod_chunk_meta.json in {meta_path}: {exc}"
+            ) from exc
         outputs = {
-            "out_gro": _require_output_file(work_dir, "out.gro", self.engine_name),
-            "out_cpt": _require_output_file(work_dir, "out.cpt", self.engine_name),
-            "out_tpr": _require_output_file(work_dir, "out.tpr", self.engine_name),
-            "sys_ref_tpr": _require_output_file(work_dir, "sys_ref.tpr", self.engine_name),
-            "xtc": _require_output_file(work_dir, xtc_name, self.engine_name),
+            "out_gro": require_output_file(work_dir, "out.gro", self.engine_name),
+            "out_cpt": require_output_file(work_dir, "out.cpt", self.engine_name),
+            "out_tpr": require_output_file(work_dir, "out.tpr", self.engine_name),
+            "sys_ref_tpr": require_output_file(work_dir, "sys_ref.tpr", self.engine_name),
+            "xtc": require_output_file(work_dir, meta.xtc_filename, self.engine_name),
             "meta": meta_path,
         }
         audit_path = work_dir / "grompp_audit.jsonl"
-        if chunk_idx == 1:
-            outputs["grompp_audit"] = _require_output_file(
+        if meta.chunk_idx == 1:
+            outputs["grompp_audit"] = require_output_file(
                 work_dir, "grompp_audit.jsonl", self.engine_name
             )
         elif audit_path.is_file() and audit_path.stat().st_size > 0:
             outputs["grompp_audit"] = audit_path
         metrics: dict[str, float | int | str | bool] = {
-            "chunk_idx": chunk_idx,
-            "chunk_ns": float(raw_meta.get("chunk_ns", 0.0)),
+            "chunk_idx": meta.chunk_idx,
+            "chunk_ns": meta.chunk_ns,
         }
-        ns_val = raw_meta.get("ns_per_day")
-        if isinstance(ns_val, (int, float)):
-            metrics["ns_per_day"] = float(ns_val)
+        if meta.ns_per_day is not None:
+            metrics["ns_per_day"] = meta.ns_per_day
         return outputs, metrics
 
 

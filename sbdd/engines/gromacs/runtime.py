@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Final
+from typing import Final, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.gromacs.mdp import generate_mdp_protocol
@@ -29,6 +30,28 @@ def dereference_posre_symlinks(posre_files: Sequence[Path]) -> None:
             shutil.copy2(real, pp)
 
 
+class GromacsMdpParams(BaseModel):
+    """Serializable physics parameters for generating system `.mdp` files on the compute node."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    is_membrane: bool
+    temperature: float = Field(gt=0.0, le=600.0)
+    chunk_ns: float = Field(gt=0.0)
+    dt_ps: str = Field(min_length=1)
+    nstlist: int = Field(ge=1)
+    verlet_buffer_tol: str = Field(min_length=1)
+    tau_t: str = Field(min_length=1)
+    compressibility_val: str = Field(min_length=1)
+    tau_p: str = Field(min_length=1)
+    disp_corr_val: Literal["no", "EnerPres"]
+    lincs_order: int = Field(ge=4, le=12)
+    lincs_iter: int = Field(ge=1, le=8)
+    restraint_forces: tuple[int, ...] = Field(min_length=1)
+    prod_restraints_fc: str = "0"
+    pressure_bar: float = Field(default=1.0, gt=0.0, le=1000.0)
+
+
 def materialize_mdp_protocol_if_requested(
     work_dir: Path,
     mdp_params_json: str | None,
@@ -37,29 +60,25 @@ def materialize_mdp_protocol_if_requested(
     """Materializes GROMACS `.mdp` protocol files into `work_dir` when JSON params are provided."""
     if not mdp_params_json:
         return
-    raw = json.loads(mdp_params_json)
-    if not isinstance(raw, dict):
-        raise ValueError("FATAL: mdp_params_json must deserialize to a JSON object.")
-    raw_forces = raw.get("restraint_forces", [])
-    forces = [int(x) for x in raw_forces] if isinstance(raw_forces, list) else []
+    params = GromacsMdpParams.model_validate_json(mdp_params_json)
     generate_mdp_protocol(
         templates_dir=templates_dir,
         outdir=work_dir,
-        is_membrane=bool(raw["is_membrane"]),
-        temperature=float(raw["temperature"]),
-        chunk_ns=float(raw["chunk_ns"]),
-        dt_ps=str(raw["dt_ps"]),
-        nstlist=int(raw["nstlist"]),
-        verlet_buffer_tol=str(raw["verlet_buffer_tol"]),
-        tau_t=str(raw["tau_t"]),
-        compressibility_val=str(raw["compressibility_val"]),
-        tau_p=str(raw["tau_p"]),
-        disp_corr_val=str(raw["disp_corr_val"]),
-        lincs_order=int(raw["lincs_order"]),
-        lincs_iter=int(raw["lincs_iter"]),
-        restraint_forces=forces,
-        prod_restraints_fc=str(raw.get("prod_restraints_fc", "0")),
-        pressure_bar=float(raw["pressure_bar"]) if "pressure_bar" in raw else 1.0,
+        is_membrane=params.is_membrane,
+        temperature=params.temperature,
+        chunk_ns=params.chunk_ns,
+        dt_ps=params.dt_ps,
+        nstlist=params.nstlist,
+        verlet_buffer_tol=params.verlet_buffer_tol,
+        tau_t=params.tau_t,
+        compressibility_val=params.compressibility_val,
+        tau_p=params.tau_p,
+        disp_corr_val=params.disp_corr_val,
+        lincs_order=params.lincs_order,
+        lincs_iter=params.lincs_iter,
+        restraint_forces=list(params.restraint_forces),
+        prod_restraints_fc=params.prod_restraints_fc,
+        pressure_bar=params.pressure_bar,
     )
 
 

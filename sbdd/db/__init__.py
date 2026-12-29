@@ -54,7 +54,6 @@ from sbdd.db.docking_repo import (
     query_substance_smiles_bulk,
     query_substance_states_by_hash,
     query_substance_states_map_bulk,
-    upsert_artifact_record,
     upsert_docking_pose_row,
     upsert_promoted_structural_pose,
 )
@@ -375,7 +374,6 @@ __all__ = [
     "session_scope",
     "structural_pose_name_exists",
     "update_target_sequence",
-    "upsert_artifact_record",
     "upsert_config_override",
     "upsert_config_snapshot",
     "upsert_docking_pose_row",

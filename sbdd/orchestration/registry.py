@@ -95,3 +95,23 @@ class EngineRegistry:
         ]
         pairs.sort()
         return pairs
+
+
+def require_input_path(staged_inputs: dict[str, Path], key: str, engine: str) -> Path:
+    """Fetches a required staged input path or raises OrchestrationError."""
+    if key not in staged_inputs:
+        raise OrchestrationError(
+            f"Engine {engine!r} missing required staged input {key!r}; "
+            f"available: {sorted(staged_inputs)}"
+        )
+    return staged_inputs[key]
+
+
+def require_output_file(work_dir: Path, rel_name: str, engine: str) -> Path:
+    """Verifies a required non-empty output file inside `work_dir` or raises OrchestrationError."""
+    candidate = (work_dir / rel_name).resolve()
+    if not candidate.is_file() or candidate.stat().st_size == 0:
+        raise OrchestrationError(
+            f"Engine {engine!r} failed to produce required non-empty output {rel_name!r} in {work_dir}."
+        )
+    return candidate

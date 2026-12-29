@@ -28,6 +28,8 @@ from sbdd.db import (
     session_scope,
 )
 from sbdd.domain.errors import OrchestrationError, SubprocessExecutionError
+from sbdd.orchestration.contracts import split_csv_tokens
+from sbdd.orchestration.registry import require_input_path, require_output_file
 from sbdd.orchestration.runner import resolve_node_scratch_dir
 from sbdd.orchestration import (
     CommandSpec,
@@ -654,3 +656,23 @@ def test_slurm_gres_gpu_and_custom_tmpdir_env_var(
     custom_dir.mkdir()
     monkeypatch.setenv("CUSTOM_SCRATCH_DIR", str(custom_dir))
     assert resolve_node_scratch_dir(tmpdir_env_var="CUSTOM_SCRATCH_DIR") == custom_dir.resolve()
+
+
+def test_canonical_split_csv_tokens_and_adapter_io_helpers(tmp_path: Path) -> None:
+    """Verifies unified CSV token splitting and adapter input/output fail-fast helpers."""
+    assert split_csv_tokens(None) == []
+    assert split_csv_tokens("a, b ,a, ,c") == ["a", "b", "c"]
+    assert split_csv_tokens(["x,y", "y, z"]) == ["x", "y", "z"]
+
+    good = tmp_path / "ok.txt"
+    good.write_text("data", encoding="utf-8")
+    assert require_input_path({"in": good}, "in", "demo") == good
+    assert require_output_file(tmp_path, "ok.txt", "demo") == good.resolve()
+
+    with pytest.raises(OrchestrationError, match="missing required staged input"):
+        require_input_path({}, "missing", "demo")
+
+    empty = tmp_path / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    with pytest.raises(OrchestrationError, match="failed to produce required non-empty output"):
+        require_output_file(tmp_path, "empty.txt", "demo")

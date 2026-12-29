@@ -87,7 +87,7 @@ def validate_covalent_bond_lengths(
             )
 
 
-def _build_untyped_heavy_graph(mol: Chem.Mol) -> Chem.Mol:
+def build_untyped_heavy_graph(mol: Chem.Mol) -> Chem.Mol:
     """Builds a bond-order and charge-agnostic heavy-atom graph for symmetry perception."""
     m_heavy = Chem.RemoveHs(mol, sanitize=False)
     q_mol = Chem.Mol(m_heavy)
@@ -214,8 +214,8 @@ def _select_best_heavy_match(
     src_heavy: Chem.Mol,
     chiral_centers: list[tuple[int, list[int], float]],
 ) -> tuple[int, ...]:
-    q_tmpl = _build_untyped_heavy_graph(tmpl_heavy)
-    q_src = _build_untyped_heavy_graph(src_heavy)
+    q_tmpl = build_untyped_heavy_graph(tmpl_heavy)
+    q_src = build_untyped_heavy_graph(src_heavy)
     matches = q_src.GetSubstructMatches(q_tmpl, uniquify=False)
     if not matches:
         raise ValueError(
@@ -409,8 +409,8 @@ def compute_symmetry_rmsd(template_mol: Chem.Mol, target_mol: Chem.Mol) -> float
     Computes exact in-situ heavy-atom RMSD (without translational/rotational superposition)
     across all symmetry automorphisms of the molecular graph.
     """
-    q_tmpl = _build_untyped_heavy_graph(template_mol)
-    q_target = _build_untyped_heavy_graph(target_mol)
+    q_tmpl = build_untyped_heavy_graph(template_mol)
+    q_target = build_untyped_heavy_graph(target_mol)
 
     n_atoms = q_tmpl.GetNumAtoms()
     if n_atoms != q_target.GetNumAtoms():
@@ -455,8 +455,8 @@ def compute_pairwise_symmetry_rmsd_matrix(
     if not mols_a or not mols_b:
         return ([float("inf")] * len(mols_a), [float("inf")] * len(mols_b))
 
-    q_a_ref = _build_untyped_heavy_graph(mols_a[0])
-    q_b_ref = _build_untyped_heavy_graph(mols_b[0])
+    q_a_ref = build_untyped_heavy_graph(mols_a[0])
+    q_b_ref = build_untyped_heavy_graph(mols_b[0])
     n_heavy = q_a_ref.GetNumAtoms()
     if n_heavy == 0:
         return ([0.0] * len(mols_a), [0.0] * len(mols_b))
@@ -486,7 +486,7 @@ def compute_pairwise_symmetry_rmsd_matrix(
         }
         coords_arr = np.empty((len(mol_list), n_heavy, 3), dtype=np.float64)
         for m_i, m in enumerate(mol_list):
-            q_cur = _build_untyped_heavy_graph(m)
+            q_cur = build_untyped_heavy_graph(m)
             if q_cur.GetNumAtoms() != n_heavy or q_cur.GetNumBonds() != q_ref.GetNumBonds():
                 raise ValueError(
                     f"FATAL: Pose #{m_i + 1} has ({q_cur.GetNumAtoms()} atoms, {q_cur.GetNumBonds()} bonds), "

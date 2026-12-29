@@ -19,6 +19,7 @@ from typing import Final
 import numpy as np
 from rdkit import Chem
 
+from sbdd.domain.chem.isomorphism import build_untyped_heavy_graph
 from sbdd.domain.chem.sdf import extract_mol_title, parse_mol_float_property
 
 _MAX_AUTOMORPHISM_MATCHES: Final[int] = 100_000
@@ -81,21 +82,6 @@ class SubstanceClusterSummary:
     pose_rmsd: float | None
 
 
-def _build_untyped_heavy_graph(mol: Chem.Mol) -> Chem.Mol:
-    """Builds a bond-order and charge-agnostic heavy-atom graph for symmetry perception."""
-    m_heavy = Chem.RemoveHs(mol, sanitize=False)
-    q_mol = Chem.Mol(m_heavy)
-    for b in q_mol.GetBonds():
-        b.SetBondType(Chem.BondType.SINGLE)
-        b.SetIsAromatic(False)
-    for a in q_mol.GetAtoms():
-        a.SetFormalCharge(0)
-        a.SetIsotope(0)
-        a.SetNumExplicitHs(0)
-        a.SetNoImplicit(False)
-        a.SetNumRadicalElectrons(0)
-    q_mol.UpdatePropertyCache(strict=False)
-    return q_mol
 
 
 def _extract_heavy_coords(mol: Chem.Mol) -> np.ndarray:
@@ -236,7 +222,7 @@ def _align_pose_coords(
     title: str,
     ref_graphs: dict[str, tuple[Chem.Mol, list[tuple[int, ...]]]],
 ) -> np.ndarray | None:
-    q_cur = _build_untyped_heavy_graph(mol)
+    q_cur = build_untyped_heavy_graph(mol)
     coords = _extract_heavy_coords(mol)
 
     if title not in ref_graphs:

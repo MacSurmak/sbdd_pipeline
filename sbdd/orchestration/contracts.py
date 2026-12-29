@@ -1,6 +1,7 @@
 """Canonical stage contracts, task specs, and JSON receipt DTOs for SBDD v2 orchestration."""
 
 import math
+from collections.abc import Sequence
 import re
 from typing import Final, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -353,3 +354,19 @@ class DockingPoseSet(BaseModel):
                 f"(strongest physical binding energy first), got {affinities}"
             )
         return self
+
+
+def split_csv_tokens(values: Sequence[str] | str | None) -> list[str]:
+    """Splits comma-separated CLI/service tokens into deduplicated non-empty strings."""
+    if values is None:
+        return []
+    raw_items = [values] if isinstance(values, str) else list(values)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for part in item.split(","):
+            tok = part.strip()
+            if tok and tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+    return out

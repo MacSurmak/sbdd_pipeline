@@ -215,7 +215,7 @@ def test_gromacs_adapters_registration_and_command_specs(tmp_path: Path) -> None
     assert str(tmp_path / "posre_lig.itp") in eq_spec.argv
 
     # Missing staged input must fail fast
-    with pytest.raises(OrchestrationError, match="requires staged input 'topol'"):
+    with pytest.raises(OrchestrationError, match="missing required staged input 'topol'"):
         equil_adapter.build_command({"input_gro": tmp_path / "sys.gro"}, tmp_path, eq_cfg)
 
     # collect_outputs for equilibration
@@ -717,3 +717,16 @@ def test_mdp_protocol_wires_custom_pressure_bar(tmp_path: Path) -> None:
     )
     assert "ref-p                    = 1.0 1.0" in (out_mem / "prod.mdp").read_text(encoding="utf-8")
     assert "ref-p                    = 1.0 1.0" in (out_mem / "npt_equil.mdp").read_text(encoding="utf-8")
+
+
+def test_prod_chunk_collect_outputs_rejects_missing_meta_fields(tmp_path: Path) -> None:
+    """Corrupted or incomplete `prod_chunk_meta.json` must fail fast with OrchestrationError."""
+    adapter = GromacsProdChunkAdapter(gromacs_bin="/opt/containers/bin/gmx")
+    work = tmp_path / "bad_meta"
+    work.mkdir()
+    (work / "prod_chunk_meta.json").write_text(
+        json.dumps({"sys_name": "ryr2_c1", "chunk_idx": 0}),
+        encoding="utf-8",
+    )
+    with pytest.raises(OrchestrationError, match="Invalid prod_chunk_meta.json"):
+        adapter.collect_outputs(work, "ryr2_c1")

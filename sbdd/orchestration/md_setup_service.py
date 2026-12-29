@@ -31,11 +31,10 @@ from sbdd.db import (
     get_receptor_frame_by_id,
     get_structural_pose_by_id,
     get_substance_state_with_substance,
-    open_project_db,
+    project_session,
     list_md_system_cofactor_poses,
     query_md_systems,
     replace_system_restraints,
-    session_scope,
 )
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.md_setup import (
@@ -531,41 +530,37 @@ def reconcile_md_setup_manifest(
     expected = {entry.task_id: entry.receipt_key for entry in manifest.tasks}
     entry_by_id = {entry.task_id: entry for entry in manifest.tasks}
 
-    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     ready_count = 0
 
-    try:
-        with session_scope(factory) as session:
-            summary = reconcile_receipts(session, store, expected_receipts=expected)
-            for res in summary.succeeded_results:
-                entry = entry_by_id[res.task_id]
-                sys_obj = get_md_system_by_id(session, entry.md_system_id)
-                if sys_obj is None:
-                    raise OrchestrationError(
-                        f"MdSystem id={entry.md_system_id} ('{entry.system_name}') missing during reconcile."
-                    )
-                out_by_name = {o.logical_name: o.artifact_key for o in res.outputs}
-                for req_key in ("gro", "top", "ndx", "dry_prmtop"):
-                    if req_key not in out_by_name:
-                        raise OrchestrationError(
-                            f"MD setup receipt for '{entry.system_name}' missing required output {req_key!r}."
-                        )
-                sys_obj.gro_artifact_key = out_by_name["gro"]
-                sys_obj.top_artifact_key = out_by_name["top"]
-                sys_obj.ndx_artifact_key = out_by_name["ndx"]
-                sys_obj.prmtop_artifact_key = out_by_name["dry_prmtop"]
-                sys_obj.state = "ready"
-
-                replace_system_restraints(
-                    session,
-                    md_system_id=sys_obj.id,
-                    force_constants_kj=entry.restraints_fc,
-                    selection_group=DEFAULT_RESTRAINT_GROUP,
-                    duration_ps=DEFAULT_RESTRAINT_DURATION_PS,
+    with project_session(proj_dir, create_if_missing=False) as session:
+        summary = reconcile_receipts(session, store, expected_receipts=expected)
+        for res in summary.succeeded_results:
+            entry = entry_by_id[res.task_id]
+            sys_obj = get_md_system_by_id(session, entry.md_system_id)
+            if sys_obj is None:
+                raise OrchestrationError(
+                    f"MdSystem id={entry.md_system_id} ('{entry.system_name}') missing during reconcile."
                 )
-                ready_count += 1
-    finally:
-        db_engine.dispose()
+            out_by_name = {o.logical_name: o.artifact_key for o in res.outputs}
+            for req_key in ("gro", "top", "ndx", "dry_prmtop"):
+                if req_key not in out_by_name:
+                    raise OrchestrationError(
+                        f"MD setup receipt for '{entry.system_name}' missing required output {req_key!r}."
+                    )
+            sys_obj.gro_artifact_key = out_by_name["gro"]
+            sys_obj.top_artifact_key = out_by_name["top"]
+            sys_obj.ndx_artifact_key = out_by_name["ndx"]
+            sys_obj.prmtop_artifact_key = out_by_name["dry_prmtop"]
+            sys_obj.state = "ready"
+
+            replace_system_restraints(
+                session,
+                md_system_id=sys_obj.id,
+                force_constants_kj=entry.restraints_fc,
+                selection_group=DEFAULT_RESTRAINT_GROUP,
+                duration_ps=DEFAULT_RESTRAINT_DURATION_PS,
+            )
+            ready_count += 1
 
     return MdSetupReconcileResult(
         ready_systems=ready_count,
@@ -614,15 +609,11 @@ def run_md_setup(
 
     _auto_reconcile_md_setup(proj_dir, store, force=force, dry_run=dry_run)
 
-    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
-    try:
-        with session_scope(factory) as session:
-            candidates = _select_candidate_systems(
-                session, systems=systems, target=target, force=force
-            )
-            candidate_names = [s.name for s in candidates]
-    finally:
-        db_engine.dispose()
+    with project_session(proj_dir, create_if_missing=False) as session:
+        candidates = _select_candidate_systems(
+            session, systems=systems, target=target, force=force
+        )
+        candidate_names = [s.name for s in candidates]
 
     if not candidate_names:
         return MdSetupRunResult(
@@ -687,27 +678,23 @@ def run_md_setup(
 
     specs: list[TaskSpec] = []
     entries: list[ManifestMdSetupTask] = []
-    db_engine2, factory2 = open_project_db(proj_dir, create_if_missing=False)
-    try:
-        with session_scope(factory2) as session:
-            fresh_candidates = _select_candidate_systems(
-                session, systems=candidate_names, target=None, force=True
+    with project_session(proj_dir, create_if_missing=False) as session:
+        fresh_candidates = _select_candidate_systems(
+            session, systems=candidate_names, target=None, force=True
+        )
+        for sys_obj in fresh_candidates:
+            spec, entry = _build_md_setup_task_for_system(
+                session,
+                store,
+                adapter=adapter,
+                proj_dir=proj_dir,
+                base_cfg=base_cfg,
+                raw_yaml=raw_yaml,
+                sys_obj=sys_obj,
+                urgent=urgent,
             )
-            for sys_obj in fresh_candidates:
-                spec, entry = _build_md_setup_task_for_system(
-                    session,
-                    store,
-                    adapter=adapter,
-                    proj_dir=proj_dir,
-                    base_cfg=base_cfg,
-                    raw_yaml=raw_yaml,
-                    sys_obj=sys_obj,
-                    urgent=urgent,
-                )
-                specs.append(spec)
-                entries.append(entry)
-    finally:
-        db_engine2.dispose()
+            specs.append(spec)
+            entries.append(entry)
 
     manifest = MdSetupManifest(tasks=tuple(entries))
     manifest_path = proj_dir / MD_SETUP_MANIFEST_FILENAME

@@ -11,7 +11,6 @@ from sqlalchemy.orm import joinedload, selectinload
 
 from sbdd.db.bulk import SQLITE_IN_BATCH_SIZE
 from sbdd.db.models import (
-    Artifact,
     DockingPose,
     DockingRun,
     DockingRunPose,
@@ -454,30 +453,6 @@ def query_matching_docking_poses(
     return list(session.scalars(stmt.order_by(DockingPose.created_at.desc())).all())
 
 
-def upsert_artifact_record(
-    session: DbSession,
-    *,
-    key: str,
-    sha256: str,
-    size_bytes: int,
-    kind: str,
-) -> None:
-    """Idempotently inserts or updates an Artifact metadata row."""
-    existing = session.scalar(select(Artifact).where(Artifact.key == key))
-    if existing is None:
-        session.add(
-            Artifact(
-                key=key,
-                sha256=sha256,
-                size_bytes=size_bytes,
-                kind=kind,
-            )
-        )
-    else:
-        existing.sha256 = sha256
-        existing.size_bytes = size_bytes
-        existing.kind = kind
-    session.flush()
 
 
 def find_substance_state_by_hash(
@@ -633,7 +608,6 @@ __all__ = [
     "query_substance_smiles_bulk",
     "query_substance_states_by_hash",
     "query_substance_states_map_bulk",
-    "upsert_artifact_record",
     "upsert_docking_pose_row",
     "upsert_promoted_structural_pose",
 ]

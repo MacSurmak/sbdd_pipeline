@@ -20,7 +20,12 @@ from sbdd.orchestration.contracts import (
     ResourceSpec,
     StageName,
 )
-from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
+from sbdd.orchestration.registry import (
+    EngineAdapter,
+    EngineRegistry,
+    require_input_path,
+    require_output_file,
+)
 
 _UNIDOCK_MODULE: Final[str] = "sbdd.engines.docking.unidock"
 _DEFAULT_DOCKING_TIMEOUT_S: Final[int] = 14400
@@ -44,22 +49,8 @@ class UniDockTaskConfig(BaseModel):
     out_log: str = "unidock.log"
 
 
-def _require_input(staged_inputs: dict[str, Path], key: str, engine: str) -> Path:
-    if key not in staged_inputs:
-        raise OrchestrationError(
-            f"Engine {engine!r} missing required staged input {key!r}; "
-            f"available: {sorted(staged_inputs)}"
-        )
-    return staged_inputs[key]
 
 
-def _require_output_file(work_dir: Path, rel_name: str, engine: str) -> Path:
-    candidate = (work_dir / rel_name).resolve()
-    if not candidate.is_file() or candidate.stat().st_size == 0:
-        raise OrchestrationError(
-            f"Engine {engine!r} failed to produce required non-empty output {rel_name!r} in {work_dir}."
-        )
-    return candidate
 
 
 def _extract_pose_vina_affinity(mol_props: dict[str, str], pose_idx: int) -> float:
@@ -198,9 +189,9 @@ class UniDockAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = UniDockTaskConfig.model_validate(config.model_dump())
-        receptor = _require_input(staged_inputs, "receptor", self.engine_name)
-        ligand = _require_input(staged_inputs, "ligand", self.engine_name)
-        ref_ligand = _require_input(staged_inputs, "ref_ligand", self.engine_name)
+        receptor = require_input_path(staged_inputs, "receptor", self.engine_name)
+        ligand = require_input_path(staged_inputs, "ligand", self.engine_name)
+        ref_ligand = require_input_path(staged_inputs, "ref_ligand", self.engine_name)
 
         argv = (
             self._python_bin,
@@ -255,8 +246,8 @@ class UniDockAdapter(EngineAdapter):
         output_prefix: str,
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         del output_prefix
-        out_sdf = _require_output_file(work_dir, "docked_poses.sdf", self.engine_name)
-        out_log = _require_output_file(work_dir, "unidock.log", self.engine_name)
+        out_sdf = require_output_file(work_dir, "docked_poses.sdf", self.engine_name)
+        out_log = require_output_file(work_dir, "unidock.log", self.engine_name)
 
         pose_mols = read_all_sdf_mols(out_sdf, sanitize=False)
         affinities = [

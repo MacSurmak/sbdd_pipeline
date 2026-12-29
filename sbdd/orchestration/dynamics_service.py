@@ -10,7 +10,7 @@ import sys
 import tempfile
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from sbdd.config import (
     ConfigRepository,
@@ -26,11 +26,10 @@ from sbdd.db import (
     TrajectoryChunkStatus,
     find_latest_equil_artifact_triplet,
     has_completed_trajectory_chunks,
-    open_project_db,
+    project_session,
     list_completed_trajectory_chunks,
     list_system_restraints,
     query_md_systems,
-    session_scope,
     upsert_trajectory_chunk,
 )
 from sbdd.domain.errors import OrchestrationError
@@ -192,6 +191,14 @@ def _posix_parent(artifact_key: str) -> str:
     return artifact_key[:idx] if idx > 0 else ""
 
 
+class _PosreMetaPayload(BaseModel):
+    """Strict minimal schema for reading `posre_filenames` from `md_setup_meta.json`."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    posre_filenames: tuple[str, ...] = Field(min_length=1)
+
+
 def _resolve_system_posre_keys(
     store: ArtifactStore,
     sys_obj: MdSystem,
@@ -204,20 +211,18 @@ def _resolve_system_posre_keys(
     with tempfile.TemporaryDirectory(prefix="sbdd_dyn_meta_") as tmp_dir:
         local_meta = Path(tmp_dir) / "md_setup_meta.json"
         store.get_file(meta_key, local_meta)
-        raw = json.loads(local_meta.read_text(encoding="utf-8"))
+        raw_text = local_meta.read_text(encoding="utf-8")
 
-    if not isinstance(raw, dict):
+    try:
+        posre_meta = _PosreMetaPayload.model_validate_json(raw_text)
+    except ValidationError as exc:
         raise OrchestrationError(
-            f"Corrupted md_setup_meta.json for MdSystem '{sys_obj.name}': {meta_key}"
-        )
-    raw_posre = raw.get("posre_filenames", [])
-    if not isinstance(raw_posre, list) or not raw_posre:
-        raise OrchestrationError(
-            f"No position restraint files recorded in {meta_key} for MdSystem '{sys_obj.name}'."
-        )
+            f"Invalid md_setup_meta.json for MdSystem '{sys_obj.name}' ({meta_key}): {exc}"
+        ) from exc
+
     pairs: list[tuple[str, str]] = []
-    for item in raw_posre:
-        fname = str(item).strip()
+    for item in posre_meta.posre_filenames:
+        fname = item.strip()
         if not fname:
             continue
         p_key = f"{top_prefix}/{fname}" if top_prefix else fname
@@ -793,43 +798,39 @@ def reconcile_dynamics_manifest(
     for c in manifest.chunk_tasks:
         expected[c.task_id] = c.receipt_key
 
-    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     eq_done = 0
     chunks_done = 0
-    try:
-        with session_scope(factory) as session:
-            summary = reconcile_receipts(session, store, expected_receipts=expected)
-            for res in summary.succeeded_results:
-                if res.task_id in equil_by_id:
-                    eq_done += 1
-                elif res.task_id in chunk_by_id:
-                    entry = chunk_by_id[res.task_id]
-                    out_by_name = {o.logical_name: o.artifact_key for o in res.outputs}
-                    for req_k in ("out_tpr", "xtc", "out_cpt"):
-                        if req_k not in out_by_name:
-                            raise OrchestrationError(
-                                f"Chunk receipt for '{entry.task_id}' missing output {req_k!r}."
-                            )
-                    _upsert_chunk_row(
-                        session,
-                        entry,
-                        status="completed",
-                        slurm_job_id=entry.slurm_job_id,
-                        tpr_key=out_by_name["out_tpr"],
-                        xtc_key=out_by_name["xtc"],
-                        cpt_key=out_by_name["out_cpt"],
-                    )
-                    chunks_done += 1
-            for failed in summary.failed_results:
-                if failed.task_id in chunk_by_id:
-                    _upsert_chunk_row(
-                        session,
-                        chunk_by_id[failed.task_id],
-                        status="failed",
-                        slurm_job_id=chunk_by_id[failed.task_id].slurm_job_id,
-                    )
-    finally:
-        db_engine.dispose()
+    with project_session(proj_dir, create_if_missing=False) as session:
+        summary = reconcile_receipts(session, store, expected_receipts=expected)
+        for res in summary.succeeded_results:
+            if res.task_id in equil_by_id:
+                eq_done += 1
+            elif res.task_id in chunk_by_id:
+                entry = chunk_by_id[res.task_id]
+                out_by_name = {o.logical_name: o.artifact_key for o in res.outputs}
+                for req_k in ("out_tpr", "xtc", "out_cpt"):
+                    if req_k not in out_by_name:
+                        raise OrchestrationError(
+                            f"Chunk receipt for '{entry.task_id}' missing output {req_k!r}."
+                        )
+                _upsert_chunk_row(
+                    session,
+                    entry,
+                    status="completed",
+                    slurm_job_id=entry.slurm_job_id,
+                    tpr_key=out_by_name["out_tpr"],
+                    xtc_key=out_by_name["xtc"],
+                    cpt_key=out_by_name["out_cpt"],
+                )
+                chunks_done += 1
+        for failed in summary.failed_results:
+            if failed.task_id in chunk_by_id:
+                _upsert_chunk_row(
+                    session,
+                    chunk_by_id[failed.task_id],
+                    status="failed",
+                    slurm_job_id=chunk_by_id[failed.task_id].slurm_job_id,
+                )
 
     audit_keys = _collect_grompp_audit_keys(
         (*summary.succeeded_results, *summary.failed_results)
@@ -1063,27 +1064,23 @@ def run_dynamics(
     if not force and not dry_run and existing_manifest.is_file():
         reconcile_dynamics_manifest(proj_dir, store, manifest_path=existing_manifest)
 
-    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
-    try:
-        with session_scope(factory) as session:
-            total_systems, planned_systems = _plan_all_systems(
-                session,
-                store,
-                base_cfg=base_cfg,
-                raw_yaml=raw_yaml,
-                equil_adapter=equil_adapter,
-                prod_adapter=prod_adapter,
-                systems=systems,
-                target=target,
-                total_gpu_shards=pipeline_cfg.slurm.gpu_shards,
-                manifest_path=existing_manifest,
-                maxwarn=maxwarn,
-                force=force,
-                urgent=urgent,
-                dry_run=dry_run,
-            )
-    finally:
-        db_engine.dispose()
+    with project_session(proj_dir, create_if_missing=False) as session:
+        total_systems, planned_systems = _plan_all_systems(
+            session,
+            store,
+            base_cfg=base_cfg,
+            raw_yaml=raw_yaml,
+            equil_adapter=equil_adapter,
+            prod_adapter=prod_adapter,
+            systems=systems,
+            target=target,
+            total_gpu_shards=pipeline_cfg.slurm.gpu_shards,
+            manifest_path=existing_manifest,
+            maxwarn=maxwarn,
+            force=force,
+            urgent=urgent,
+            dry_run=dry_run,
+        )
 
     branches = [b for ps in planned_systems for b in ps.branches]
     equil_entries = [ps.equil_entry for ps in planned_systems if ps.equil_entry is not None]
@@ -1157,18 +1154,14 @@ def run_dynamics(
     manifest = DynamicsManifest(equil_tasks=updated_equil, chunk_tasks=updated_chunks)
     manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
 
-    db_engine2, factory2 = open_project_db(proj_dir, create_if_missing=False)
-    try:
-        with session_scope(factory2) as session:
-            for c_entry in updated_chunks:
-                _upsert_chunk_row(
-                    session,
-                    c_entry,
-                    status="pending",
-                    slurm_job_id=c_entry.slurm_job_id,
-                )
-    finally:
-        db_engine2.dispose()
+    with project_session(proj_dir, create_if_missing=False) as session:
+        for c_entry in updated_chunks:
+            _upsert_chunk_row(
+                session,
+                c_entry,
+                status="pending",
+                slurm_job_id=c_entry.slurm_job_id,
+            )
 
     return DynamicsRunResult(
         execution_mode="slurm",

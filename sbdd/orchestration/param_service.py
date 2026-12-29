@@ -16,13 +16,12 @@ from sbdd.config import ConfigRepository, PipelineConfig, compute_param_hash
 from sbdd.db import (
     DbSession,
     ParamStateRow,
-    open_project_db,
+    project_session,
     mark_substance_state_parametrized,
     query_cofactor_state_order,
     query_param_state_rows,
     query_param_target_state_ids,
     register_artifact,
-    session_scope,
 )
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.param import (
@@ -31,7 +30,7 @@ from sbdd.engines.param import (
     register_param_adapters,
     validate_param_combination,
 )
-from sbdd.orchestration.contracts import TaskInputArtifact, TaskResult, TaskSpec
+from sbdd.orchestration.contracts import split_csv_tokens, TaskInputArtifact, TaskResult, TaskSpec
 from sbdd.orchestration.import_service import (
     PROJECT_CONFIG_FILENAME,
 )
@@ -130,10 +129,6 @@ def compute_param_scientific_hash(task_cfg: LigandParamTaskConfig) -> str:
     )
 
 
-def _split_csv_tokens(raw: str | None) -> list[str]:
-    if raw is None:
-        return []
-    return [tok.strip() for tok in raw.split(",") if tok.strip()]
 
 
 def resolve_cofactor_state_order(session: DbSession) -> tuple[int, ...]:
@@ -203,55 +198,50 @@ def reconcile_param_manifest(
         raise OrchestrationError(f"Param manifest not found: {m_path}")
 
     manifest = ParamManifest.model_validate_json(m_path.read_text(encoding="utf-8"))
-    engine, factory = open_project_db(resolved_dir, create_if_missing=False)
-
     parametrized = 0
     pending: list[str] = []
     failed: list[str] = []
 
-    try:
-        with session_scope(factory) as session:
-            for entry in manifest.tasks:
-                if not store.exists(entry.receipt_key):
-                    pending.append(entry.task_id)
-                    continue
-                result = TaskResult.model_validate_json(
-                    store.read_bytes(entry.receipt_key).decode("utf-8")
+    with project_session(resolved_dir, create_if_missing=False) as session:
+        for entry in manifest.tasks:
+            if not store.exists(entry.receipt_key):
+                pending.append(entry.task_id)
+                continue
+            result = TaskResult.model_validate_json(
+                store.read_bytes(entry.receipt_key).decode("utf-8")
+            )
+            if result.status != "succeeded":
+                failed.append(entry.task_id)
+                continue
+            out_by_name = {o.logical_name: o for o in result.outputs}
+            if "mol2" not in out_by_name or "frcmod" not in out_by_name:
+                raise OrchestrationError(
+                    f"Param receipt {entry.receipt_key} missing 'mol2' or 'frcmod' output."
                 )
-                if result.status != "succeeded":
-                    failed.append(entry.task_id)
-                    continue
-                out_by_name = {o.logical_name: o for o in result.outputs}
-                if "mol2" not in out_by_name or "frcmod" not in out_by_name:
-                    raise OrchestrationError(
-                        f"Param receipt {entry.receipt_key} missing 'mol2' or 'frcmod' output."
-                    )
-                mol2_ref = store.stat(out_by_name["mol2"].artifact_key)
-                frcmod_ref = store.stat(out_by_name["frcmod"].artifact_key)
-                register_artifact(
-                    session,
-                    mol2_ref,
-                    kind="mol2",
-                    overwrite=manifest.reparametrize,
-                )
-                register_artifact(
-                    session,
-                    frcmod_ref,
-                    kind="frcmod",
-                    overwrite=manifest.reparametrize,
-                )
-                mark_substance_state_parametrized(
-                    session,
-                    state_id=entry.state_id,
-                    state_hash=entry.state_hash,
-                    mol2_artifact_key=mol2_ref.key,
-                    frcmod_artifact_key=frcmod_ref.key,
-                    forcefield=entry.forcefield,
-                    charge_method=entry.charge_method,
-                )
-                parametrized += 1
-    finally:
-        engine.dispose()
+            mol2_ref = store.stat(out_by_name["mol2"].artifact_key)
+            frcmod_ref = store.stat(out_by_name["frcmod"].artifact_key)
+            register_artifact(
+                session,
+                mol2_ref,
+                kind="mol2",
+                overwrite=manifest.reparametrize,
+            )
+            register_artifact(
+                session,
+                frcmod_ref,
+                kind="frcmod",
+                overwrite=manifest.reparametrize,
+            )
+            mark_substance_state_parametrized(
+                session,
+                state_id=entry.state_id,
+                state_hash=entry.state_hash,
+                mol2_artifact_key=mol2_ref.key,
+                frcmod_artifact_key=frcmod_ref.key,
+                forcefield=entry.forcefield,
+                charge_method=entry.charge_method,
+            )
+            parametrized += 1
 
     return ParamReconcileResult(
         parametrized_states=parametrized,
@@ -416,18 +406,14 @@ def run_param(
     if not reparametrize and not dry_run and existing_manifest.is_file():
         reconcile_param_manifest(resolved_dir, store, manifest_path=existing_manifest)
 
-    engine, factory = open_project_db(resolved_dir, create_if_missing=False)
-    try:
-        with session_scope(factory) as session:
-            target_ids = query_param_target_state_ids(
-                session,
-                system_names=_split_csv_tokens(system),
-                state_hashes=_split_csv_tokens(state),
-            )
-            infos = query_param_state_rows(session, target_ids)
-            cofactor_order = resolve_cofactor_state_order(session)
-    finally:
-        engine.dispose()
+    with project_session(resolved_dir, create_if_missing=False) as session:
+        target_ids = query_param_target_state_ids(
+            session,
+            system_names=split_csv_tokens(system),
+            state_hashes=split_csv_tokens(state),
+        )
+        infos = query_param_state_rows(session, target_ids)
+        cofactor_order = resolve_cofactor_state_order(session)
 
     missing_infos: list[ParamStateRow] = []
     cached_count = 0

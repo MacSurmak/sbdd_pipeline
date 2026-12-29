@@ -129,7 +129,7 @@ def cmd_filter_pv(args: argparse.Namespace) -> None:
     receptor = _load_assembled_receptor(
         frame_name=frame_name,
         rec_mae_path=Path(str(spec_data["receptor_mae"])).resolve(),
-        is_membrane=bool(spec_data.get("membrane", False)),
+        is_membrane=bool(spec_data["membrane"]),
         cofactor_maes=[str(c) for c in spec_data["cofactor_maes"]],
     )
 

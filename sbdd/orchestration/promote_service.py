@@ -21,11 +21,10 @@ from sbdd.db import (
     find_substance_by_name_or_inchikey,
     find_substance_state_by_hash,
     get_receptor_frame_by_name,
-    open_project_db,
+    project_session,
     list_frame_cofactor_poses,
     query_matching_docking_poses,
-    session_scope,
-    upsert_artifact_record,
+    register_artifact,
     upsert_promoted_structural_pose,
 )
 from sbdd.domain.chem.identity import get_microstate_identity
@@ -196,13 +195,7 @@ def _store_mol_sdf(
         write_v2000_sdf(out_sdf, [mol])
         ref = store.put_file(artifact_key, out_sdf)
 
-    upsert_artifact_record(
-        session,
-        key=ref.key,
-        sha256=ref.sha256,
-        size_bytes=ref.size_bytes,
-        kind=kind,
-    )
+    register_artifact(session, ref, kind=kind, overwrite=True)
     return ref.key
 
 
@@ -371,21 +364,17 @@ def run_promote(
         ]
 
     proj_dir = project_dir.expanduser().resolve()
-    db_engine, factory = open_project_db(proj_dir, create_if_missing=False)
     promoted: list[PromotedSystemRecord] = []
-    try:
-        with session_scope(factory) as session:
-            for spec in specs:
-                promoted.append(
-                    _promote_single_spec(
-                        session,
-                        store,
-                        spec,
-                        run_name=run_name,
-                        force=force,
-                    )
+    with project_session(proj_dir, create_if_missing=False) as session:
+        for spec in specs:
+            promoted.append(
+                _promote_single_spec(
+                    session,
+                    store,
+                    spec,
+                    run_name=run_name,
+                    force=force,
                 )
-    finally:
-        db_engine.dispose()
+            )
 
     return PromoteResult(promoted=tuple(promoted))

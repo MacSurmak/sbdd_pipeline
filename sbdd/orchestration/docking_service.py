@@ -28,7 +28,6 @@ from sbdd.config import (
 from sbdd.db import (
     DbSession,
     DockedPoseBulkRow,
-    DockingRun,
     ReceptorFrame,
     Substance,
     bulk_fetch_cached_docking_artifacts,
@@ -69,6 +68,7 @@ from sbdd.engines.docking import (
     register_docking_adapters,
 )
 from sbdd.orchestration.contracts import (
+    split_csv_tokens,
     CommandSpec,
     TaskInputArtifact,
     TaskResult,
@@ -314,19 +314,6 @@ def _cofactor_fingerprints_for_frame(
     return sorted(fps)
 
 
-def _split_csv_tokens(values: Sequence[str] | str | None) -> list[str]:
-    if values is None:
-        return []
-    raw_items = [values] if isinstance(values, str) else list(values)
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in raw_items:
-        for part in item.split(","):
-            tok = part.strip()
-            if tok and tok not in seen:
-                seen.add(tok)
-                out.append(tok)
-    return out
 
 
 def _select_ready_frames(
@@ -335,7 +322,7 @@ def _select_ready_frames(
     target: str | None,
     frames: Sequence[str] | None,
 ) -> list[ReceptorFrame]:
-    frame_tokens = _split_csv_tokens(frames)
+    frame_tokens = split_csv_tokens(frames)
     return query_ready_frames_with_poses(
         session,
         target=target,
@@ -349,9 +336,9 @@ def _select_ready_ligands(
     library: str | None,
     ligands: Sequence[str] | None,
 ) -> list[Substance]:
-    lib_names = _split_csv_tokens(library)
+    lib_names = split_csv_tokens(library)
     candidates = query_docking_candidate_ligands(session, library_names=lib_names)
-    lig_tokens = _split_csv_tokens(ligands)
+    lig_tokens = split_csv_tokens(ligands)
     if lig_tokens:
         wanted = set(lig_tokens)
         candidates = [s for s in candidates if s.name in wanted or s.inchikey in wanted]
@@ -701,19 +688,6 @@ def _link_run_poses(session: DbSession, run_id: int, pose_ids: Sequence[int]) ->
     bulk_link_docking_run_poses(session, docking_run_id=run_id, pose_ids=pose_ids)
 
 
-def _get_or_create_docking_run(
-    session: DbSession,
-    *,
-    run_name: str,
-    mode: Literal["screening", "redocking"],
-    config_snapshot_id: int | None,
-) -> DockingRun:
-    return get_or_create_docking_run(
-        session,
-        run_name=run_name,
-        mode=mode,
-        config_snapshot_id=config_snapshot_id,
-    )
 
 
 def _upsert_pose_set_for_substance(
@@ -1208,7 +1182,7 @@ def reconcile_docking_manifest(
     reconciled_pairs = 0
 
     with project_session(resolved_dir, create_if_missing=False) as session:
-        run = _get_or_create_docking_run(
+        run = get_or_create_docking_run(
             session,
             run_name=manifest.run_name,
             mode=manifest.mode,

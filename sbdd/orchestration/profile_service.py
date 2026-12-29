@@ -45,7 +45,7 @@ from sbdd.engines.admet import (
     parse_admet_predictions_csv,
     register_admet_adapters,
 )
-from sbdd.orchestration.contracts import TaskInputArtifact, TaskResult, TaskSpec
+from sbdd.orchestration.contracts import split_csv_tokens, TaskInputArtifact, TaskResult, TaskSpec
 from sbdd.orchestration.import_service import PROJECT_CONFIG_FILENAME
 from sbdd.orchestration.registry import EngineRegistry
 from sbdd.orchestration.slurm import SlurmEngine, SlurmJobSubmission, resolve_slurm_log_dir
@@ -107,8 +107,6 @@ class ProfileRunResult:
     slurm_log_dir: Path | None = None
 
 
-def _split_csv_tokens(raw: str) -> list[str]:
-    return [tok.strip() for tok in raw.split(",") if tok.strip()]
 
 
 def _select_target_substances(
@@ -128,7 +126,7 @@ def _select_target_substances(
         return query_substances_by_docking_run(session, run_name, top_k=top_k)
 
     if library is not None:
-        return query_substances_by_libraries(session, _split_csv_tokens(library))
+        return query_substances_by_libraries(session, split_csv_tokens(library))
 
     if ligands:
         tokens = [t.strip() for t in ligands if t.strip()]

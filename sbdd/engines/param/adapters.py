@@ -13,7 +13,12 @@ from sbdd.domain.chem.constants import SAFE_PREFIXES
 from sbdd.domain.errors import OrchestrationError
 from sbdd.engines.param.worker import validate_param_combination
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, StageName
-from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
+from sbdd.orchestration.registry import (
+    EngineAdapter,
+    EngineRegistry,
+    require_input_path,
+    require_output_file,
+)
 
 LIGAND_PARAM_ENGINE_NAME: Final[str] = "ligand_param"
 _PARAM_WORKER_MODULE: Final[str] = "sbdd.engines.param.worker"
@@ -57,23 +62,8 @@ class LigandParamTaskConfig(BaseModel):
         return self
 
 
-def _require_input(staged_inputs: dict[str, Path], key: str) -> Path:
-    if key not in staged_inputs:
-        raise OrchestrationError(
-            f"Engine {LIGAND_PARAM_ENGINE_NAME!r} requires staged input {key!r}; "
-            f"got {sorted(staged_inputs)}"
-        )
-    return staged_inputs[key]
 
 
-def _require_output_file(work_dir: Path, rel_name: str) -> Path:
-    candidate = (work_dir / rel_name).resolve()
-    if not candidate.is_file() or candidate.stat().st_size == 0:
-        raise OrchestrationError(
-            f"Engine {LIGAND_PARAM_ENGINE_NAME!r} failed to produce non-empty "
-            f"output {rel_name!r} in {work_dir}."
-        )
-    return candidate
 
 
 def resources_for_param_config(cfg: LigandParamTaskConfig) -> ResourceSpec:
@@ -143,7 +133,7 @@ class LigandParamAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = LigandParamTaskConfig.model_validate(config.model_dump())
-        in_sdf = _require_input(staged_inputs, "ligand_sdf")
+        in_sdf = require_input_path(staged_inputs, "ligand_sdf", LIGAND_PARAM_ENGINE_NAME)
         timeout_s = _RESP_TIMEOUT_S if cfg.charge_method == "resp" else _FAST_TIMEOUT_S
         return CommandSpec(
             argv=(
@@ -193,9 +183,9 @@ class LigandParamAdapter(EngineAdapter):
         output_prefix: str,
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         del output_prefix
-        mol2_path = _require_output_file(work_dir, "ligand.mol2")
-        frcmod_path = _require_output_file(work_dir, "ligand.frcmod")
-        meta_path = _require_output_file(work_dir, "param_meta.json")
+        mol2_path = require_output_file(work_dir, "ligand.mol2", LIGAND_PARAM_ENGINE_NAME)
+        frcmod_path = require_output_file(work_dir, "ligand.frcmod", LIGAND_PARAM_ENGINE_NAME)
+        meta_path = require_output_file(work_dir, "param_meta.json", LIGAND_PARAM_ENGINE_NAME)
 
         raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
         metrics: dict[str, float | int | str | bool] = {

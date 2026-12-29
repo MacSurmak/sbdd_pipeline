@@ -12,7 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from sbdd.config.pipeline import ToolRuntimeConfig
 from sbdd.domain.errors import OrchestrationError
 from sbdd.orchestration.contracts import CommandSpec, ResourceSpec, StageName
-from sbdd.orchestration.registry import EngineAdapter, EngineRegistry
+from sbdd.orchestration.registry import (
+    EngineAdapter,
+    EngineRegistry,
+    require_input_path,
+    require_output_file,
+)
 
 _DEFAULT_TOOLS: Final[ToolRuntimeConfig] = ToolRuntimeConfig()
 DEFAULT_SCHRODINGER_BIN: Final[str] = _DEFAULT_TOOLS.schrodinger_bin
@@ -121,22 +126,8 @@ class PrimeMmgbsaTaskConfig(BaseModel):
     membrane: bool = False
 
 
-def _require_input(staged_inputs: dict[str, Path], key: str, engine: str) -> Path:
-    if key not in staged_inputs:
-        raise OrchestrationError(
-            f"Engine {engine!r} missing required staged input {key!r}; "
-            f"available: {sorted(staged_inputs)}"
-        )
-    return staged_inputs[key]
 
 
-def _require_output_file(work_dir: Path, rel_name: str, engine: str) -> Path:
-    candidate = (work_dir / rel_name).resolve()
-    if not candidate.is_file() or candidate.stat().st_size == 0:
-        raise OrchestrationError(
-            f"Engine {engine!r} failed to produce required non-empty output {rel_name!r} in {work_dir}."
-        )
-    return candidate
 
 
 def _collect_prefixed_sdfs(
@@ -223,7 +214,7 @@ class PrepWizardAdapter(EngineAdapter):
         if cfg.subcommand == "extract_complex":
             args = [
                 "--input",
-                str(_require_input(staged_inputs, "input_structure", self.engine_name)),
+                str(require_input_path(staged_inputs, "input_structure", self.engine_name)),
                 "--frame_index",
                 str(cfg.frame_index),
                 "--out_complex_mae",
@@ -235,32 +226,32 @@ class PrepWizardAdapter(EngineAdapter):
         if cfg.subcommand == "orient_complex":
             return [
                 "--raw_protein",
-                str(_require_input(staged_inputs, "raw_protein", self.engine_name)),
+                str(require_input_path(staged_inputs, "raw_protein", self.engine_name)),
                 "--oriented_protein",
-                str(_require_input(staged_inputs, "oriented_protein", self.engine_name)),
+                str(require_input_path(staged_inputs, "oriented_protein", self.engine_name)),
                 "--complex_mae",
-                str(_require_input(staged_inputs, "complex_mae", self.engine_name)),
+                str(require_input_path(staged_inputs, "complex_mae", self.engine_name)),
                 "--out_complex_mae",
                 cfg.out_complex_mae,
             ]
         if cfg.subcommand == "extract_heterogens":
             return [
                 "--complex_mae",
-                str(_require_input(staged_inputs, "complex_mae", self.engine_name)),
+                str(require_input_path(staged_inputs, "complex_mae", self.engine_name)),
                 "--poses_spec_json",
-                str(_require_input(staged_inputs, "poses_spec_json", self.engine_name)),
+                str(require_input_path(staged_inputs, "poses_spec_json", self.engine_name)),
                 "--out_dir",
                 cfg.out_dir,
             ]
         if cfg.subcommand == "prepwizard":
-            spec_path = _require_input(staged_inputs, "poses_spec_json", self.engine_name)
+            spec_path = require_input_path(staged_inputs, "poses_spec_json", self.engine_name)
             has_mapped_inputs = any(k.startswith("mapped_het_") for k in staged_inputs)
             resolved_mapped_dir = (
                 str(spec_path.parent) if has_mapped_inputs else cfg.mapped_dir
             )
             args = [
                 "--complex_mae",
-                str(_require_input(staged_inputs, "complex_mae", self.engine_name)),
+                str(require_input_path(staged_inputs, "complex_mae", self.engine_name)),
                 "--poses_spec_json",
                 str(spec_path),
                 "--mapped_dir",
@@ -279,17 +270,17 @@ class PrepWizardAdapter(EngineAdapter):
         if cfg.subcommand == "apply_membrane":
             return [
                 "--input",
-                str(_require_input(staged_inputs, "complex_mae", self.engine_name)),
+                str(require_input_path(staged_inputs, "complex_mae", self.engine_name)),
                 "--info",
-                str(_require_input(staged_inputs, "membrane_info", self.engine_name)),
+                str(require_input_path(staged_inputs, "membrane_info", self.engine_name)),
                 "--output",
                 cfg.output,
             ]
         split_args = [
             "--complex_mae",
-            str(_require_input(staged_inputs, "complex_mae", self.engine_name)),
+            str(require_input_path(staged_inputs, "complex_mae", self.engine_name)),
             "--poses_spec_json",
-            str(_require_input(staged_inputs, "poses_spec_json", self.engine_name)),
+            str(require_input_path(staged_inputs, "poses_spec_json", self.engine_name)),
             "--out_receptor_mae",
             cfg.out_receptor_mae,
             "--out_receptor_pdb",
@@ -330,12 +321,12 @@ class PrepWizardAdapter(EngineAdapter):
         self, work_dir: Path, manifest_path: Path
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         outputs: dict[str, Path] = {
-            "receptor_mae": _require_output_file(work_dir, "receptor.mae", self.engine_name),
-            "receptor_pdb": _require_output_file(work_dir, "receptor.pdb", self.engine_name),
-            "extracted_poses_manifest": _require_output_file(
+            "receptor_mae": require_output_file(work_dir, "receptor.mae", self.engine_name),
+            "receptor_pdb": require_output_file(work_dir, "receptor.pdb", self.engine_name),
+            "extracted_poses_manifest": require_output_file(
                 work_dir, "extracted_poses.json", self.engine_name
             ),
-            "prep_poses_receipt": _require_output_file(
+            "prep_poses_receipt": require_output_file(
                 work_dir, "prep_poses_receipt.tsv", self.engine_name
             ),
         }
@@ -352,7 +343,7 @@ class PrepWizardAdapter(EngineAdapter):
                     for field_key in ("sdf", "mae"):
                         rel = entry.get(field_key)
                         if isinstance(rel, str) and rel.strip():
-                            pose_file = _require_output_file(
+                            pose_file = require_output_file(
                                 work_dir, rel.strip(), self.engine_name
                             )
                             pose_count += 1
@@ -427,7 +418,7 @@ class LigPrepAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = LigPrepTaskConfig.model_validate(config.model_dump())
-        spec_json = _require_input(staged_inputs, "spec_json", self.engine_name)
+        spec_json = require_input_path(staged_inputs, "spec_json", self.engine_name)
         sdf_inputs = [
             str(path)
             for key, path in sorted(staged_inputs.items())
@@ -472,7 +463,7 @@ class LigPrepAdapter(EngineAdapter):
         output_prefix: str,
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         del output_prefix
-        receipt = _require_output_file(work_dir, "batch_prep_receipt.tsv", self.engine_name)
+        receipt = require_output_file(work_dir, "batch_prep_receipt.tsv", self.engine_name)
         outputs, count = _collect_tsv_referenced_files(work_dir, receipt, self.engine_name)
         return outputs, {"prepared_states": count}
 
@@ -508,7 +499,7 @@ class EpikStatesAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = EpikStatesTaskConfig.model_validate(config.model_dump())
-        spec_json = _require_input(staged_inputs, "spec_json", self.engine_name)
+        spec_json = require_input_path(staged_inputs, "spec_json", self.engine_name)
         argv = (
             self._schrodinger_bin,
             "run",
@@ -540,7 +531,7 @@ class EpikStatesAdapter(EngineAdapter):
         output_prefix: str,
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         del output_prefix
-        receipt = _require_output_file(work_dir, "epik_states_receipt.tsv", self.engine_name)
+        receipt = require_output_file(work_dir, "epik_states_receipt.tsv", self.engine_name)
         outputs, count = _collect_tsv_referenced_files(work_dir, receipt, self.engine_name)
         return outputs, {"enumerated_states": count}
 
@@ -575,7 +566,7 @@ class TransferHeterogensAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = TransferHeterogensTaskConfig.model_validate(config.model_dump())
-        spec_json = _require_input(staged_inputs, "poses_spec_json", self.engine_name)
+        spec_json = require_input_path(staged_inputs, "poses_spec_json", self.engine_name)
         state_sdfs = [
             str(path)
             for key, path in sorted(staged_inputs.items())
@@ -652,7 +643,7 @@ class PpmImmersAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = PpmImmersTaskConfig.model_validate(config.model_dump())
-        pdb_path = _require_input(staged_inputs, "pure_protein_pdb", self.engine_name)
+        pdb_path = require_input_path(staged_inputs, "pure_protein_pdb", self.engine_name)
         argv = (
             self._python_bin,
             "-m",
@@ -683,9 +674,9 @@ class PpmImmersAdapter(EngineAdapter):
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         del output_prefix
         outputs = {
-            "oriented_pdb": _require_output_file(work_dir, "ppm_oriented.pdb", self.engine_name),
-            "membrane_json": _require_output_file(work_dir, "ppm_membrane.json", self.engine_name),
-            "membrane_txt": _require_output_file(work_dir, "ppm_membrane.txt", self.engine_name),
+            "oriented_pdb": require_output_file(work_dir, "ppm_oriented.pdb", self.engine_name),
+            "membrane_json": require_output_file(work_dir, "ppm_membrane.json", self.engine_name),
+            "membrane_txt": require_output_file(work_dir, "ppm_membrane.txt", self.engine_name),
         }
         return outputs, {"output_files": 3}
 
@@ -721,7 +712,7 @@ class PrimeMmgbsaAdapter(EngineAdapter):
     ) -> CommandSpec:
         del work_dir
         cfg = PrimeMmgbsaTaskConfig.model_validate(config.model_dump())
-        pv_path = _require_input(staged_inputs, "holo_pv", self.engine_name)
+        pv_path = require_input_path(staged_inputs, "holo_pv", self.engine_name)
         argv: list[str] = [
             self._schrodinger_bin,
             "run",
@@ -751,8 +742,8 @@ class PrimeMmgbsaAdapter(EngineAdapter):
     ) -> tuple[dict[str, Path], dict[str, float | int | str | bool]]:
         del output_prefix
         outputs = {
-            "mmgbsa_csv": _require_output_file(work_dir, "prime_mmgbsa-out.csv", self.engine_name),
-            "mmgbsa_maegz": _require_output_file(
+            "mmgbsa_csv": require_output_file(work_dir, "prime_mmgbsa-out.csv", self.engine_name),
+            "mmgbsa_maegz": require_output_file(
                 work_dir, "prime_mmgbsa-out.maegz", self.engine_name
             ),
         }
