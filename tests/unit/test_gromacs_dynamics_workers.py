@@ -27,11 +27,13 @@ from sbdd.engines.gromacs.equilibrate import (
     run_equilibration,
 )
 from sbdd.engines.gromacs.grompp import run_grompp_audited
+from sbdd.engines.gromacs.mdp import generate_mdp_protocol
 from sbdd.engines.gromacs.prod_chunk import (
     ProdChunkRequest,
     parse_ns_per_day_from_log,
     run_prod_chunk,
 )
+from sbdd.engines.gromacs.runtime import DEFAULT_MDP_TEMPLATES_DIR
 from sbdd.orchestration.contracts import CommandSpec
 from sbdd.orchestration.registry import EngineRegistry
 from sbdd.orchestration.runner import ProcessResult, ProcessRunner
@@ -665,3 +667,53 @@ def test_prod_chunk_collect_outputs_grompp_audit_contract(tmp_path: Path) -> Non
     )
     with pytest.raises(OrchestrationError, match="grompp_audit.jsonl"):
         adapter.collect_outputs(work_c1, "ryr2_c1")
+
+
+def test_mdp_protocol_wires_custom_pressure_bar(tmp_path: Path) -> None:
+    """Verifies `pressure_bar` flows into `ref_p` for both soluble and membrane MDP suites."""
+    templates_dir = DEFAULT_MDP_TEMPLATES_DIR
+    out_sol = tmp_path / "sol"
+    generate_mdp_protocol(
+        templates_dir=templates_dir,
+        outdir=out_sol,
+        is_membrane=False,
+        temperature=310.15,
+        chunk_ns=10.0,
+        dt_ps="0.004",
+        nstlist=100,
+        verlet_buffer_tol="0.005",
+        tau_t="1.0",
+        compressibility_val="4.5e-5",
+        tau_p="5.0",
+        disp_corr_val="EnerPres",
+        lincs_order=6,
+        lincs_iter=2,
+        restraint_forces=[1000, 100],
+        prod_restraints_fc="0",
+        pressure_bar=2.5,
+    )
+    assert "ref-p                    = 2.5" in (out_sol / "prod.mdp").read_text(encoding="utf-8")
+    assert "ref-p                    = 2.5" in (out_sol / "npt_equil.mdp").read_text(encoding="utf-8")
+
+    out_mem = tmp_path / "mem"
+    generate_mdp_protocol(
+        templates_dir=templates_dir,
+        outdir=out_mem,
+        is_membrane=True,
+        temperature=310.15,
+        chunk_ns=10.0,
+        dt_ps="0.004",
+        nstlist=100,
+        verlet_buffer_tol="0.005",
+        tau_t="1.0",
+        compressibility_val="4.5e-5",
+        tau_p="5.0",
+        disp_corr_val="no",
+        lincs_order=6,
+        lincs_iter=2,
+        restraint_forces=[1000, 100],
+        prod_restraints_fc="0",
+        pressure_bar=1.0,
+    )
+    assert "ref-p                    = 1.0 1.0" in (out_mem / "prod.mdp").read_text(encoding="utf-8")
+    assert "ref-p                    = 1.0 1.0" in (out_mem / "npt_equil.mdp").read_text(encoding="utf-8")

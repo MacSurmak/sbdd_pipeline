@@ -53,6 +53,7 @@ class GromacsMdpParams(BaseModel):
     lincs_iter: int = Field(ge=1, le=8)
     restraint_forces: tuple[int, ...] = Field(min_length=1)
     prod_restraints_fc: str = "0"
+    pressure_bar: float = Field(default=1.0, gt=0.0, le=1000.0)
 
 
 class GromacsEquilTaskConfig(BaseModel):

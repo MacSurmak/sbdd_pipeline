@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from sbdd.domain.errors import OrchestrationError
 from sbdd.orchestration.contracts import TaskResult, TaskSpec
 from sbdd.orchestration.registry import EngineRegistry
-from sbdd.orchestration.runner import NodeRunner
+from sbdd.orchestration.runner import SLURM_TMPDIR_ENV, NodeRunner
 from sbdd.storage.protocol import ArtifactStore
 
 
@@ -16,6 +16,7 @@ def execute_registered_task(
     registry: EngineRegistry,
     store: ArtifactStore,
     scratch_root: Path | None = None,
+    tmpdir_env_var: str = SLURM_TMPDIR_ENV,
     publish_receipt: bool = True,
 ) -> TaskResult:
     """
@@ -23,7 +24,7 @@ def execute_registered_task(
     and delegating 3-phase `$SLURM_TMPDIR` execution + atomic stage-out to `NodeRunner`.
     """
     adapter = registry.get(spec.stage, spec.engine)
-    runner = NodeRunner(store, scratch_root=scratch_root)
+    runner = NodeRunner(store, scratch_root=scratch_root, tmpdir_env_var=tmpdir_env_var)
 
     def _collect(
         work_dir: Path,
@@ -49,6 +50,7 @@ def run_worker_spec_file(
     registry: EngineRegistry,
     store: ArtifactStore,
     scratch_root: Path | None = None,
+    tmpdir_env_var: str = SLURM_TMPDIR_ENV,
     publish_receipt: bool = True,
 ) -> TaskResult:
     """Loads a serialized `TaskSpec` JSON file on a Slurm compute node and executes it."""
@@ -65,6 +67,7 @@ def run_worker_spec_file(
         registry=registry,
         store=store,
         scratch_root=scratch_root,
+        tmpdir_env_var=tmpdir_env_var,
         publish_receipt=publish_receipt,
     )
 
@@ -75,6 +78,7 @@ def run_worker_spec_key(
     registry: EngineRegistry,
     store: ArtifactStore,
     scratch_root: Path | None = None,
+    tmpdir_env_var: str = SLURM_TMPDIR_ENV,
     publish_receipt: bool = True,
 ) -> TaskResult:
     """Loads a serialized `TaskSpec` JSON directly from `ArtifactStore` and executes it."""
@@ -93,5 +97,6 @@ def run_worker_spec_key(
         registry=registry,
         store=store,
         scratch_root=scratch_root,
+        tmpdir_env_var=tmpdir_env_var,
         publish_receipt=publish_receipt,
     )

@@ -208,6 +208,8 @@ def generate_mdp_protocol(
     lincs_iter: int,
     restraint_forces: list[int],
     prod_restraints_fc: str,
+    *,
+    pressure_bar: float = 1.0,
 ) -> None:
     """
     Generates the multi-stage GROMACS MDP protocol suite (`em_steep -> em_lincs ->
@@ -240,7 +242,15 @@ def generate_mdp_protocol(
         tau_t=str(tau_t).strip(),
         tau_p=str(tau_p).strip(),
         pcoupl_type="semiisotropic" if is_membrane else "isotropic",
-        ref_p="1.0 1.0" if is_membrane else "1.0",
+        ref_p=(
+            f"{pressure_bar:.1f} {pressure_bar:.1f}"
+            if is_membrane and float(pressure_bar).is_integer()
+            else f"{pressure_bar:g} {pressure_bar:g}"
+            if is_membrane
+            else f"{pressure_bar:.1f}"
+            if float(pressure_bar).is_integer()
+            else f"{pressure_bar:g}"
+        ),
         compressibility=(
             f"{compressibility_val} {compressibility_val}"
             if is_membrane

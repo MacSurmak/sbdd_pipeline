@@ -120,12 +120,14 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
                 spec_key=args.spec_ref.removeprefix("store://"),
                 store=store,
                 registry=registry,
+                tmpdir_env_var=pipeline_cfg.slurm.tmpdir_env_var,
             )
         else:
             result = run_worker_spec_file(
                 spec_path=Path(args.spec_ref),
                 store=store,
                 registry=registry,
+                tmpdir_env_var=pipeline_cfg.slurm.tmpdir_env_var,
             )
         return 0 if result.status == "succeeded" else 1
     raise RuntimeError(f"Unhandled subcommand: {args.subcommand!r}")

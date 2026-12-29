@@ -96,6 +96,16 @@ def _validate_slurm_hostlist(value: str, flag_name: str) -> str:
     return cleaned
 
 
+def _format_gpu_gres(gres_gpu: str, gpus: int) -> str:
+    """Formats Slurm GPU `--gres` specification from cluster `gres_gpu` and requested GPU count."""
+    cleaned = gres_gpu.strip()
+    parts = cleaned.split(":")
+    if parts and parts[-1].isdigit():
+        prefix = ":".join(parts[:-1])
+        return f"{prefix}:{gpus}" if prefix else f"gpu:{gpus}"
+    return f"{cleaned}:{gpus}"
+
+
 def build_sbatch_argv(
     spec: TaskSpec,
     *,
@@ -131,7 +141,12 @@ def build_sbatch_argv(
     if res.requeue:
         args.append("--requeue")
     if res.gpus > 0:
-        args.append(f"--gres=gpu:{res.gpus}")
+        gres_spec = (
+            _format_gpu_gres(cluster_config.gres_gpu, res.gpus)
+            if cluster_config is not None
+            else f"gpu:{res.gpus}"
+        )
+        args.append(f"--gres={gres_spec}")
     elif res.gpu_shards > 0:
         args.append(f"--gres=shard:{res.gpu_shards}")
 

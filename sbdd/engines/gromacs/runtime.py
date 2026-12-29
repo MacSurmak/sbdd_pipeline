@@ -59,6 +59,7 @@ def materialize_mdp_protocol_if_requested(
         lincs_iter=int(raw["lincs_iter"]),
         restraint_forces=forces,
         prod_restraints_fc=str(raw.get("prod_restraints_fc", "0")),
+        pressure_bar=float(raw["pressure_bar"]) if "pressure_bar" in raw else 1.0,
     )
 
 

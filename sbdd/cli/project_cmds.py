@@ -34,6 +34,7 @@ from sbdd.cli.views import (
     render_slurm_queue_status,
 )
 from sbdd.config import (
+    DEFAULT_PIPELINE_CONFIG_PATH,
     ConfigRepository,
     ScopeType,
     list_project_membrane_presets,
@@ -1268,7 +1269,7 @@ def _handle_clean_command(args: argparse.Namespace, *, console: Console) -> int:
         store = open_store_from_pipeline(pipeline_cfg)
     else:
         env_cfg = os.environ["SBDD_PIPELINE_CONFIG"] if "SBDD_PIPELINE_CONFIG" in os.environ else ""
-        default_cfg = Path(env_cfg).expanduser() if env_cfg else Path("/etc/sbdd/pipeline.yaml")
+        default_cfg = Path(env_cfg).expanduser() if env_cfg else DEFAULT_PIPELINE_CONFIG_PATH
         if default_cfg.is_file():
             pipeline_cfg = ConfigRepository.load_pipeline_config(path=default_cfg)
             store = open_store_from_pipeline(pipeline_cfg)

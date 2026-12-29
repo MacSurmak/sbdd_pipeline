@@ -28,6 +28,7 @@ from sbdd.db import (
     session_scope,
 )
 from sbdd.domain.errors import OrchestrationError, SubprocessExecutionError
+from sbdd.orchestration.runner import resolve_node_scratch_dir
 from sbdd.orchestration import (
     CommandSpec,
     EngineAdapter,
@@ -623,3 +624,33 @@ def test_node_runner_publishes_stdout_stderr_to_store_and_cli_reads_without_loca
     assert "STDERR_FATAL_LINE" in rendered
     assert "STDOUT_DIAG_LINE" in rendered
     assert "store://" in rendered
+
+
+def test_slurm_gres_gpu_and_custom_tmpdir_env_var(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies SlurmClusterConfig.gres_gpu and tmpdir_env_var are honored instead of hardcoded."""
+    spec = TaskSpec(
+        task_id="gpu_job_1",
+        stage="docking",
+        engine="unidock",
+        param_hash="b" * 64,
+        command=CommandSpec(
+            argv=("echo", "ok"),
+            resources=ResourceSpec(cpus=4, mem_gb=8, gpus=2, walltime_minutes=30),
+        ),
+        inputs=(),
+        output_prefix="docking/test",
+    )
+    cluster = SlurmClusterConfig(
+        partition="gpu",
+        gres_gpu="gpu:rtx5070:1",
+        tmpdir_env_var="CUSTOM_SCRATCH_DIR",
+    )
+    argv = build_sbatch_argv(spec, log_dir=tmp_path, cluster_config=cluster)
+    assert "--gres=gpu:rtx5070:2" in argv
+
+    custom_dir = tmp_path / "custom_scratch"
+    custom_dir.mkdir()
+    monkeypatch.setenv("CUSTOM_SCRATCH_DIR", str(custom_dir))
+    assert resolve_node_scratch_dir(tmpdir_env_var="CUSTOM_SCRATCH_DIR") == custom_dir.resolve()

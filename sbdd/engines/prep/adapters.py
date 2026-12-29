@@ -53,6 +53,7 @@ class PrepWizardTaskConfig(BaseModel):
     target_ph: float = Field(default=7.4, ge=0.0, le=14.0)
     min_rmsd: float = Field(default=0.3, ge=0.0, le=5.0)
     cap_termini: bool = False
+    keep_waters_within_angstrom: float = Field(default=5.0, ge=0.0, le=20.0)
     out_complex_mae: str = "complex.mae"
     out_pure_protein: str = ""
     out_mae: str = "prepared.mae"
@@ -271,6 +272,7 @@ class PrepWizardAdapter(EngineAdapter):
                 "--min_rmsd",
                 str(cfg.min_rmsd),
             ]
+            args.extend(["--keep_waters_within_angstrom", str(cfg.keep_waters_within_angstrom)])
             if cfg.cap_termini:
                 args.append("--cap_termini")
             return args

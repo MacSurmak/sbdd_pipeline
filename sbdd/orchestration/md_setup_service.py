@@ -473,6 +473,8 @@ def _build_md_setup_task_for_system(
         declash_jitter=dec_cfg.jitter,
         declash_tol=dec_cfg.tolerance,
         restraints_fc=md_cfg.restraint_forces,
+        prod_restraints_fc=float(md_cfg.prod_restraints_fc),
+        prod_restraints_group=md_cfg.prod_restraints_group,
     )
 
     cfg_hash = compute_param_hash(task_cfg)

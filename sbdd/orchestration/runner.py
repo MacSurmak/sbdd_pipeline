@@ -43,15 +43,19 @@ OutputCollector: TypeAlias = Callable[
 ]
 
 
-def resolve_node_scratch_dir(*, explicit_scratch: Path | None = None) -> Path:
+def resolve_node_scratch_dir(
+    *,
+    explicit_scratch: Path | None = None,
+    tmpdir_env_var: str = SLURM_TMPDIR_ENV,
+) -> Path:
     """
     Resolves node-local scratch root with strict precedence:
-    explicit argument > $SLURM_TMPDIR > system temporary directory.
+    explicit argument > $<tmpdir_env_var> > system temporary directory.
     """
     if explicit_scratch is not None:
         scratch_dir = explicit_scratch.expanduser().resolve()
-    elif SLURM_TMPDIR_ENV in os.environ and os.environ[SLURM_TMPDIR_ENV].strip():
-        scratch_dir = Path(os.environ[SLURM_TMPDIR_ENV].strip()).expanduser().resolve()
+    elif tmpdir_env_var in os.environ and os.environ[tmpdir_env_var].strip():
+        scratch_dir = Path(os.environ[tmpdir_env_var].strip()).expanduser().resolve()
     else:
         scratch_dir = Path(tempfile.gettempdir()).resolve()
     scratch_dir.mkdir(parents=True, exist_ok=True)
@@ -215,11 +219,13 @@ class NodeRunner:
         *,
         process_runner: ProcessRunner | None = None,
         scratch_root: Path | None = None,
+        tmpdir_env_var: str = SLURM_TMPDIR_ENV,
         telemetry_sink: TelemetrySink | None = None,
     ) -> None:
         self._store = store
         self._runner = process_runner if process_runner is not None else ProcessRunner()
         self._scratch_root = scratch_root
+        self._tmpdir_env_var = tmpdir_env_var
         self._telemetry_sink = (
             telemetry_sink
             if telemetry_sink is not None
@@ -297,7 +303,7 @@ class NodeRunner:
         publish_receipt: bool = True,
     ) -> TaskResult:
         """Runs a single TaskSpec in isolated scratch, publishing TaskResult and re-raising on failure."""
-        scratch_base = resolve_node_scratch_dir(explicit_scratch=self._scratch_root)
+        scratch_base = resolve_node_scratch_dir(explicit_scratch=self._scratch_root, tmpdir_env_var=self._tmpdir_env_var)
         task_dir = scratch_base / f"sbdd_task_{spec.task_id}_{uuid.uuid4().hex[:12]}"
         in_dir = task_dir / "in"
         work_dir = task_dir / "work"

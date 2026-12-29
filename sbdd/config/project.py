@@ -202,6 +202,7 @@ class MdConfig(BaseModel):
         default=EQUIL_RESTRAINT_LADDER_KJ, min_length=1
     )
     prod_restraints_fc: str = Field(default="0", min_length=1)
+    prod_restraints_group: Literal["C-alpha", "Backbone", "Protein-H"] = "C-alpha"
     ligand_charges: Literal["resp", "ashgc", "bcc"] = "resp"
 
     protein_forcefield: str = Field(default="leaprc.protein.ff19SB", min_length=1)

@@ -762,6 +762,7 @@ def build_branch_dag_specs(
             target_ph=target_ph,
             min_rmsd=prep_cfg.minimize_rmsd,
             cap_termini=prep_cfg.cap_termini,
+            keep_waters_within_angstrom=prep_cfg.keep_waters_within_angstrom,
         ),
         inputs=[
             _make_input("complex_mae", current_complex_key, "complex.mae"),

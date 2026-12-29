@@ -266,6 +266,7 @@ def _build_mdp_params(
         lincs_iter=md_cfg.lincs_iter,
         restraint_forces=restraint_forces,
         prod_restraints_fc=md_cfg.prod_restraints_fc,
+        pressure_bar=md_cfg.pressure_bar,
     )
 
 

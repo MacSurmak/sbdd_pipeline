@@ -234,6 +234,8 @@ def cmd_prepwizard(args: argparse.Namespace) -> None:
         str(float(args.target_ph)),
         "-rmsd",
         str(float(args.min_rmsd)),
+        "-watdist",
+        str(float(args.keep_waters_within_angstrom)),
         "-preserve_st_titles",
         "-NOJOBID",
     ]
@@ -419,6 +421,7 @@ def main() -> None:
     p_pw.add_argument("--out_mae", required=True)
     p_pw.add_argument("--target_ph", required=True)
     p_pw.add_argument("--min_rmsd", required=True)
+    p_pw.add_argument("--keep_waters_within_angstrom", type=float, default=5.0)
     p_pw.add_argument("--cap_termini", action="store_true")
 
     p_mem = subparsers.add_parser("apply_membrane")
