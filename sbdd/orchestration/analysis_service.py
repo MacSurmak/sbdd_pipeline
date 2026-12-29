@@ -460,7 +460,7 @@ def _plan_clean_traj_tasks(
                 )
 
             staged_dummy = {
-                art.logical_name: Path("in") / art.local_filename
+                art.logical_name: Path("../in") / art.local_filename
                 for art in input_artifacts
             }
             cmd = adapter.build_command(staged_dummy, Path("."), task_cfg)
@@ -849,7 +849,7 @@ def _plan_md_metrics_tasks(
             ),
         )
         staged_dummy = {
-            art.logical_name: Path("in") / art.local_filename
+            art.logical_name: Path("../in") / art.local_filename
             for art in input_artifacts
         }
         cmd = adapter.build_command(staged_dummy, Path("."), task_cfg)

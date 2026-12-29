@@ -10,7 +10,11 @@ TrajectoryReplicateStatus: TypeAlias = Literal["raw", "cleaned", "drifted", "dis
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import joinedload
 
+from dataclasses import dataclass
+
 from sbdd.db.models import (
+    ClusteringRun,
+    TrajectoryCluster,
     Artifact,
     DockingPose,
     MdSystem,
@@ -466,6 +470,150 @@ def update_trajectory_replicate_metrics(
     row.lig_heavy_rmsd_last_a = lig_heavy_rmsd_last_a
     session.flush()
     return row
+
+
+@dataclass(frozen=True)
+class ClusterBasinInput:
+    """Validated input row for persisting a `TrajectoryCluster` basin in 3NF."""
+
+    cluster_index: int
+    cluster_rank: int
+    population_fraction: float
+    frame_count: int
+    medoid_replicate: int
+    medoid_frame: int
+    medoid_time_ns: float
+    compactness_spread: float
+
+
+def save_clustering_run(
+    session: DbSession,
+    *,
+    md_system_id: int,
+    name: str,
+    feature_group: str,
+    align_group: str,
+    algorithm: str,
+    dim_reduction: str,
+    labels_artifact_key: str,
+    time_map_artifact_key: str,
+    basins: Sequence[ClusterBasinInput],
+    overwrite: bool = False,
+) -> ClusteringRun:
+    """Atomically inserts (or replaces with `overwrite=True`) a ClusteringRun and its basins."""
+    existing = session.scalar(
+        select(ClusteringRun).where(
+            ClusteringRun.md_system_id == md_system_id,
+            ClusteringRun.name == name,
+        )
+    )
+    if existing is not None:
+        if not overwrite:
+            raise ValueError(
+                f"ClusteringRun '{name}' already exists for md_system_id={md_system_id}; "
+                "pass overwrite=True to replace it."
+            )
+        session.delete(existing)
+        session.flush()
+
+    run = ClusteringRun(
+        md_system_id=md_system_id,
+        name=name,
+        feature_group=feature_group,
+        align_group=align_group,
+        algorithm=algorithm,
+        dim_reduction=dim_reduction,
+        labels_artifact_key=labels_artifact_key,
+        time_map_artifact_key=time_map_artifact_key,
+    )
+    session.add(run)
+    session.flush()
+
+    for b in basins:
+        session.add(
+            TrajectoryCluster(
+                clustering_run_id=run.id,
+                cluster_index=b.cluster_index,
+                cluster_rank=b.cluster_rank,
+                population_fraction=b.population_fraction,
+                frame_count=b.frame_count,
+                medoid_replicate=b.medoid_replicate,
+                medoid_frame=b.medoid_frame,
+                medoid_time_ns=b.medoid_time_ns,
+                compactness_spread=b.compactness_spread,
+            )
+        )
+    session.flush()
+    return run
+
+
+def list_clustering_runs(
+    session: DbSession,
+    *,
+    name: str | None = None,
+    md_system_id: int | None = None,
+) -> list[ClusteringRun]:
+    """Queries ClusteringRun rows filtered by optional run name and/or MdSystem ID."""
+    stmt = select(ClusteringRun)
+    if name is not None:
+        stmt = stmt.where(ClusteringRun.name == name)
+    if md_system_id is not None:
+        stmt = stmt.where(ClusteringRun.md_system_id == md_system_id)
+    stmt = stmt.order_by(ClusteringRun.id.asc())
+    return list(session.scalars(stmt).all())
+
+
+def list_clusters_for_run(
+    session: DbSession,
+    *,
+    clustering_run_id: int,
+) -> list[TrajectoryCluster]:
+    """Returns all TrajectoryCluster basins for a ClusteringRun ordered by rank."""
+    stmt = (
+        select(TrajectoryCluster)
+        .where(TrajectoryCluster.clustering_run_id == clustering_run_id)
+        .order_by(TrajectoryCluster.cluster_rank.asc())
+    )
+    return list(session.scalars(stmt).all())
+
+
+def upsert_medoid_receptor_frame(
+    session: DbSession,
+    *,
+    target_id: int,
+    name: str,
+    parent_frame_id: int | None,
+    source_cluster_id: int | None,
+    artifact_key: str,
+    mae_artifact_key: str | None,
+) -> tuple[ReceptorFrame, bool]:
+    """Creates or updates an MD medoid ReceptorFrame linked to its parent frame and cluster."""
+    existing = session.scalar(select(ReceptorFrame).where(ReceptorFrame.name == name))
+    if existing is not None:
+        existing.target_id = target_id
+        existing.source_type = "md_centroid"
+        existing.state = "ready"
+        existing.parent_frame_id = parent_frame_id
+        existing.source_cluster_id = source_cluster_id
+        existing.artifact_key = artifact_key
+        existing.mae_artifact_key = mae_artifact_key
+        session.flush()
+        return existing, False
+
+    frame = ReceptorFrame(
+        target_id=target_id,
+        name=name,
+        source_type="md_centroid",
+        state="ready",
+        parent_frame_id=parent_frame_id,
+        source_cluster_id=source_cluster_id,
+        artifact_key=artifact_key,
+        mae_artifact_key=mae_artifact_key,
+    )
+    session.add(frame)
+    session.flush()
+    return frame, True
+
 
 __all__ = [
     "find_frame_ligand_docking_pose",

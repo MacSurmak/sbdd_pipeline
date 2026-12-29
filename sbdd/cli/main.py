@@ -116,7 +116,11 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
         register_param_adapters(registry, orca_bin=pipeline_cfg.tools.orca_bin)
         register_md_setup_adapters(registry, gromacs_bin=pipeline_cfg.tools.gromacs_bin)
         register_gromacs_adapters(registry, gromacs_bin=pipeline_cfg.tools.gromacs_bin)
-        register_analysis_adapters(registry, gromacs_bin=pipeline_cfg.tools.gromacs_bin)
+        register_analysis_adapters(
+            registry,
+            gromacs_bin=pipeline_cfg.tools.gromacs_bin,
+            schrodinger_bin=pipeline_cfg.tools.schrodinger_bin,
+        )
         if args.spec_ref.startswith("store://"):
             result = run_worker_spec_key(
                 spec_key=args.spec_ref.removeprefix("store://"),

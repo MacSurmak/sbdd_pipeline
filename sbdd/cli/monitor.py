@@ -83,6 +83,8 @@ _TOOL_SHORT_TAGS: Final[tuple[tuple[str, str], ...]] = (
     ("admet_ai", "ADMET"),
     ("gromacs_trjconv", "TC"),
     ("md_metrics", "MT"),
+    ("md_cluster", "CL"),
+    ("md_medoids", "ME"),
 )
 
 

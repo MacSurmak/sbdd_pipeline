@@ -1,13 +1,42 @@
-"""Post-MD trajectory analysis engines and adapters (trjconv, RMSD/RMSF/contacts)."""
+"""Post-MD trajectory analysis engines and adapters (trjconv, metrics, clustering, medoids)."""
 
 from sbdd.engines.analysis.adapters import (
     GROMACS_TRJCONV_ENGINE_NAME,
+    MD_CLUSTER_ENGINE_NAME,
+    MD_MEDOIDS_ENGINE_NAME,
     MD_METRICS_ENGINE_NAME,
     GromacsTrjconvAdapter,
+    MdClusterAdapter,
+    MdClusterTaskConfig,
     MdMetricsAdapter,
     MdMetricsTaskConfig,
+    MedoidExtractAdapter,
+    MedoidExtractTaskConfig,
     TrjconvTaskConfig,
     register_analysis_adapters,
+)
+from sbdd.engines.analysis.basins import (
+    BasinStatPayload,
+    ClusteringAlgorithm,
+    compute_basin_statistics,
+    reassign_noise_to_nearest_medoid,
+)
+from sbdd.engines.analysis.manifold import (
+    FeatureMetaPayload,
+    FrameTimeEntry,
+    compute_pca,
+    compute_tica,
+    parse_ndx_zero_based,
+)
+from sbdd.engines.analysis.medoids_extractor import (
+    ExtractedFrameRecord,
+    ExtractedPoseRecord,
+    ExtractedSystemRecord,
+    MedoidClusterSpec,
+    MedoidExtractionReceipt,
+    MedoidExtractionSpec,
+    MedoidMoleculeSpec,
+    find_exact_frame_by_time,
 )
 from sbdd.engines.analysis.metrics import (
     ContactSummaryRow,
@@ -15,17 +44,48 @@ from sbdd.engines.analysis.metrics import (
     MoleculeRmsdStats,
     build_metrics_summary,
 )
+from sbdd.engines.analysis.reports import (
+    ClustersManifestPayload,
+    compute_fes_2d,
+    render_cluster_reports,
+)
 
 __all__ = [
     "GROMACS_TRJCONV_ENGINE_NAME",
+    "MD_CLUSTER_ENGINE_NAME",
+    "MD_MEDOIDS_ENGINE_NAME",
     "MD_METRICS_ENGINE_NAME",
+    "BasinStatPayload",
+    "ClusteringAlgorithm",
+    "ClustersManifestPayload",
     "ContactSummaryRow",
+    "ExtractedFrameRecord",
+    "ExtractedPoseRecord",
+    "ExtractedSystemRecord",
+    "FeatureMetaPayload",
+    "FrameTimeEntry",
     "GromacsTrjconvAdapter",
+    "MdClusterAdapter",
+    "MdClusterTaskConfig",
     "MdMetricsAdapter",
     "MdMetricsSummaryPayload",
     "MdMetricsTaskConfig",
+    "MedoidClusterSpec",
+    "MedoidExtractAdapter",
+    "MedoidExtractTaskConfig",
+    "MedoidExtractionReceipt",
+    "MedoidExtractionSpec",
+    "MedoidMoleculeSpec",
     "MoleculeRmsdStats",
     "TrjconvTaskConfig",
     "build_metrics_summary",
+    "compute_basin_statistics",
+    "compute_fes_2d",
+    "compute_pca",
+    "compute_tica",
+    "find_exact_frame_by_time",
+    "parse_ndx_zero_based",
+    "reassign_noise_to_nearest_medoid",
     "register_analysis_adapters",
+    "render_cluster_reports",
 ]

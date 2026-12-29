@@ -62,7 +62,12 @@ from sbdd.db.manage_repo import (
     purge_all_libraries_and_unprotected,
 )
 from sbdd.db.md_repo import (
+    ClusterBasinInput,
     TrajectoryReplicateStatus,
+    list_clustering_runs,
+    list_clusters_for_run,
+    save_clustering_run,
+    upsert_medoid_receptor_frame,
     get_or_create_trajectory_replicate,
     get_trajectory_replicate_by_name,
     list_completed_replicates_for_system,
@@ -226,6 +231,7 @@ __all__ = [
     "Artifact",
     "Base",
     "BulkLibraryUpsertStats",
+    "ClusterBasinInput",
     "ClusterBasinSummary",
     "ClusteringRun",
     "ClusteringRunSummary",
@@ -403,5 +409,9 @@ __all__ = [
     "upsert_substance",
     "upsert_substance_state",
     "upsert_substance_with_library",
+    "list_clustering_runs",
+    "list_clusters_for_run",
+    "save_clustering_run",
+    "upsert_medoid_receptor_frame",
     "upsert_trajectory_chunk",
 ]

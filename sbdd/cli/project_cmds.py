@@ -87,6 +87,11 @@ from sbdd.orchestration.analysis_service import (
     run_clean_traj,
     run_md_metrics,
 )
+from sbdd.orchestration.cluster_service import (
+    ClusterSystemPreview,
+    run_cluster,
+    run_extract_medoids,
+)
 from sbdd.orchestration.dynamics_service import (
     reconcile_dynamics_manifest,
     run_dynamics,
@@ -118,6 +123,8 @@ PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
         "clean-traj",
         "flag-traj",
         "metrics",
+        "cluster",
+        "extract-medoids",
         "rm",
         "clean",
     }
@@ -496,6 +503,44 @@ def _register_analysis_subcommands(
     p_metrics.add_argument("--local", action="store_true")
     p_metrics.add_argument("--dry-run", action="store_true")
     p_metrics.add_argument("--config", type=Path, default=None)
+
+    p_cluster = subparsers.add_parser(
+        "cluster",
+        help="Run conformational macro-basin clustering (TICA/PCA + UMAP + FES).",
+    )
+    p_cluster.add_argument("--systems", nargs="+", default=None)
+    p_cluster.add_argument("--target", default=None)
+    p_cluster.add_argument("--traj", nargs="+", default=None)
+    p_cluster.add_argument("--align", default=None)
+    p_cluster.add_argument("--cluster-group", default=None)
+    p_cluster.add_argument("--dim-reduction", choices=["tica", "pca"], default=None)
+    p_cluster.add_argument(
+        "--algorithm",
+        choices=["hdbscan", "hierarchical", "auto_kmeans", "kmeans"],
+        default=None,
+    )
+    p_cluster.add_argument("--n-clusters", type=int, default=None)
+    p_cluster.add_argument("--rmsd-cutoff", type=float, default=None)
+    p_cluster.add_argument("--min-population", type=float, default=None)
+    p_cluster.add_argument("--name", default=None)
+    p_cluster.add_argument("--no-save", action="store_true")
+    p_cluster.add_argument("--overwrite", action="store_true")
+    p_cluster.add_argument("--urgent", action="store_true")
+    p_cluster.add_argument("--local", action="store_true")
+    p_cluster.add_argument("--dry-run", action="store_true")
+    p_cluster.add_argument("--config", type=Path, default=None)
+
+    p_med = subparsers.add_parser(
+        "extract-medoids",
+        help="Extract 3D medoid complexes (PDB/SDF + MAE) from a saved ClusteringRun.",
+    )
+    p_med.add_argument("--clustering", required=True)
+    p_med.add_argument("--system", default=None)
+    p_med.add_argument("--ranks", nargs="+", default=None)
+    p_med.add_argument("--urgent", action="store_true")
+    p_med.add_argument("--local", action="store_true")
+    p_med.add_argument("--dry-run", action="store_true")
+    p_med.add_argument("--config", type=Path, default=None)
 
 
 def register_project_subcommands(
@@ -1845,6 +1890,122 @@ def _handle_metrics_command(args: argparse.Namespace, *, console: Console) -> in
     return 0
 
 
+
+def _render_cluster_preview(preview: ClusterSystemPreview, *, console: Console) -> None:
+    tbl = Table(
+        title=(
+            f"Macro-Basins: {preview.system_name} "
+            f"({preview.cluster_group} / {preview.algorithm} / {preview.dim_reduction})"
+        )
+    )
+    tbl.add_column("Rank", justify="right", style="cyan")
+    tbl.add_column("Pop (%)", justify="right")
+    tbl.add_column("Frames", justify="right")
+    tbl.add_column("Medoid Rep")
+    tbl.add_column("Time (ns)", justify="right")
+    tbl.add_column("Spread (A)", justify="right")
+    for b in preview.basins:
+        tbl.add_row(
+            f"#{b.rank}",
+            f"{b.population_pct:.1f}",
+            str(b.population_count),
+            b.medoid_replicate,
+            f"{b.medoid_time_ns:.2f}",
+            f"{b.compactness_spread:.2f}",
+        )
+    console.print(tbl)
+
+
+def _handle_cluster_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    res = run_cluster(
+        proj_dir,
+        store,
+        pipeline_cfg,
+        systems=args.systems,
+        target=args.target,
+        traj_names=args.traj,
+        align_group=args.align,
+        cluster_group=args.cluster_group,
+        dim_reduction=args.dim_reduction,
+        algorithm=args.algorithm,
+        n_clusters=args.n_clusters,
+        rmsd_cutoff=args.rmsd_cutoff,
+        min_population=args.min_population,
+        run_name=args.name,
+        save=(not args.no_save),
+        overwrite=args.overwrite,
+        urgent=args.urgent,
+        local=args.local,
+        dry_run=args.dry_run,
+    )
+    if res.execution_mode == "empty":
+        console.print(
+            "[yellow]No cleaned trajectories found to cluster. Run 'sbdd clean-traj' first.[/yellow]"
+        )
+        return 0
+    if res.execution_mode == "dry_run":
+        console.print(
+            f"[yellow]Dry-run:[/yellow] {res.dispatched_tasks}/{res.total_systems} "
+            "system(s) would run clustering."
+        )
+        return 0
+    if res.execution_mode == "local":
+        for preview in res.previews:
+            _render_cluster_preview(preview, console=console)
+        console.print(
+            f"[green]Completed clustering for {len(res.previews)} system(s) "
+            f"(saved_runs={res.saved_runs}).[/green]"
+        )
+        return 0
+    job_ids = [s.slurm_job_id for s in res.submitted_jobs]
+    console.print(
+        f"[cyan]Submitted {len(job_ids)} clustering Slurm job(s)[/cyan] "
+        f"(jobs={job_ids[0]}..{job_ids[-1]}, logs={res.slurm_log_dir})."
+    )
+    return 0
+
+
+def _handle_extract_medoids_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    res = run_extract_medoids(
+        proj_dir,
+        store,
+        pipeline_cfg,
+        clustering=args.clustering,
+        system=args.system,
+        ranks=args.ranks,
+        urgent=args.urgent,
+        local=args.local,
+        dry_run=args.dry_run,
+    )
+    if res.execution_mode == "empty":
+        console.print("[yellow]No matching clusters found to extract.[/yellow]")
+        return 0
+    if res.execution_mode == "dry_run":
+        console.print(
+            f"[yellow]Dry-run:[/yellow] {res.dispatched_tasks}/{res.total_systems} "
+            "medoid extraction task(s) would be dispatched."
+        )
+        return 0
+    if res.execution_mode == "local":
+        console.print(
+            f"[green]Extracted medoids locally:[/green] "
+            f"frames={res.frames_upserted}, poses={res.poses_upserted}, systems={res.systems_upserted}."
+        )
+        return 0
+    job_ids = [s.slurm_job_id for s in res.submitted_jobs]
+    console.print(
+        f"[cyan]Submitted {len(job_ids)} medoid extraction Slurm job(s)[/cyan] "
+        f"(jobs={job_ids[0]}..{job_ids[-1]}, logs={res.slurm_log_dir})."
+    )
+    return 0
+
+
 def handle_project_command(
     args: argparse.Namespace, *, console: Console
 ) -> int:
@@ -1867,6 +2028,8 @@ def handle_project_command(
         "clean-traj": _handle_clean_traj_command,
         "flag-traj": _handle_flag_traj_command,
         "metrics": _handle_metrics_command,
+        "cluster": _handle_cluster_command,
+        "extract-medoids": _handle_extract_medoids_command,
         "tree": _handle_tree_command,
         "rm": _handle_rm_command,
         "clean": _handle_clean_command,
