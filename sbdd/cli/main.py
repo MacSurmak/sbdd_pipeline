@@ -21,6 +21,7 @@ from sbdd.cli.project_cmds import (
 from sbdd.config import ConfigRepository
 from sbdd.engines.admet import register_admet_adapters
 from sbdd.engines.docking import register_docking_adapters
+from sbdd.engines.analysis import register_analysis_adapters
 from sbdd.engines.gromacs import register_gromacs_adapters
 from sbdd.engines.md_setup import register_md_setup_adapters
 from sbdd.engines.param import register_param_adapters
@@ -115,6 +116,7 @@ def dispatch(argv: Sequence[str] | None = None) -> int:
         register_param_adapters(registry, orca_bin=pipeline_cfg.tools.orca_bin)
         register_md_setup_adapters(registry, gromacs_bin=pipeline_cfg.tools.gromacs_bin)
         register_gromacs_adapters(registry, gromacs_bin=pipeline_cfg.tools.gromacs_bin)
+        register_analysis_adapters(registry, gromacs_bin=pipeline_cfg.tools.gromacs_bin)
         if args.spec_ref.startswith("store://"):
             result = run_worker_spec_key(
                 spec_key=args.spec_ref.removeprefix("store://"),

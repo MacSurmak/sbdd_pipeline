@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =========================================================================================
-MODULE: workers.analysis.metrics
+MODULE: sbdd.engines.analysis.metrics
 =========================================================================================
 ARCHITECTURAL ROLE:
   Calculates MD trajectory structural stability metrics:
@@ -12,24 +12,81 @@ ARCHITECTURAL ROLE:
 =========================================================================================
 """
 
+from __future__ import annotations
+
+from abc import abstractmethod
 import argparse
-import json
+from collections.abc import Sequence
+import importlib
 from pathlib import Path
+from typing import Final, Protocol
+
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import MDAnalysis as mda
-from MDAnalysis.analysis import align, rms
-from MDAnalysis.lib.distances import capped_distance
 import numpy as np
 import pandas as pd
+from pydantic import BaseModel, ConfigDict
+
+_MIN_CONTACT_OCC_PCT: Final[float] = 1.0
+_TOP_CONTACTS_LIMIT: Final[int] = 10
+
+
+class _PositionedAtomGroup(Protocol):
+    @property
+    @abstractmethod
+    def positions(self) -> np.ndarray:
+        """Cartesian atom coordinates array."""
+
+
+class MoleculeRmsdStats(BaseModel):
+    """Per-molecule RMSD summary statistics (Angstroms)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    Mean_A: float
+    Std_A: float
+    Last_A: float
+
+
+class ContactSummaryRow(BaseModel):
+    """Top protein-ligand contact occupancy record."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ResID: int
+    ResName: str
+    Total_Occ_Pct: float
+    Hydrophobic_Occ_Pct: float
+    Polar_Occ_Pct: float
+
+
+class MdMetricsSummaryPayload(BaseModel):
+    """Strict canonical schema for `md_metrics_summary.json`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    Prot_BB_RMSD_Mean_A: float
+    Prot_BB_RMSD_Std_A: float
+    Prot_BB_RMSD_Last_A: float
+    Molecules: dict[str, MoleculeRmsdStats]
+    Lig_Heavy_RMSD_Mean_A: float | None = None
+    Lig_Heavy_RMSD_Last_A: float | None = None
+    Top_Contacts: tuple[ContactSummaryRow, ...] = ()
 
 
 def compute_rmsd_rmsf(
-    struct_path: str, xtc_path: str, ligand_resname: str, cofactor_resnames: list[str]
+    struct_path: str,
+    xtc_path: str,
+    ligand_resname: str,
+    cofactor_resnames: Sequence[str],
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Computes backbone, heavy-atom, ligand, and cofactor RMSD time series plus CA RMSF."""
+    mda = importlib.import_module("MDAnalysis")
+    align = importlib.import_module("MDAnalysis.analysis.align")
+    rms = importlib.import_module("MDAnalysis.analysis.rms")
+
     u = mda.Universe(struct_path, xtc_path)
     ref = mda.Universe(struct_path)
 
@@ -38,7 +95,7 @@ def compute_rmsd_rmsf(
     prot_heavy = u.select_atoms("protein and not name H*")
     ref_prot_heavy = ref.select_atoms("protein and not name H*")
 
-    targets: list[tuple[str, mda.AtomGroup, mda.AtomGroup]] = []
+    targets: list[tuple[str, _PositionedAtomGroup, _PositionedAtomGroup]] = []
     if ligand_resname:
         lig_sel = u.select_atoms(f"resname {ligand_resname} and not name H*")
         ref_lig = ref.select_atoms(f"resname {ligand_resname} and not name H*")
@@ -108,15 +165,40 @@ def compute_rmsd_rmsf(
     return df_rmsd, df_rmsf
 
 
+def _record_contact_hits(
+    counts: dict[int, dict[str, int]],
+    *,
+    category: str,
+    lig_pos: np.ndarray,
+    prot_pos: np.ndarray,
+    prot_resids: np.ndarray,
+    cutoff: float,
+) -> None:
+    if len(lig_pos) == 0 or len(prot_pos) == 0:
+        return
+    distances_mod = importlib.import_module("MDAnalysis.lib.distances")
+    pairs = distances_mod.capped_distance(
+        lig_pos,
+        prot_pos,
+        max_cutoff=cutoff,
+        return_distances=False,
+    )
+    if len(pairs) > 0:
+        for r in np.unique(prot_resids[pairs[:, 1]]):
+            counts[int(r)][category] += 1
+
+
 def compute_contacts(
     struct_path: str,
     xtc_path: str,
     ligand_resname: str,
+    *,
     c_heavy: float,
     c_hyd: float,
     c_pol: float,
 ) -> pd.DataFrame:
     """Computes total, hydrophobic, and polar protein-ligand contact occupancy percentages."""
+    mda = importlib.import_module("MDAnalysis")
     u = mda.Universe(struct_path, xtc_path)
     prot = u.select_atoms("protein")
 
@@ -141,39 +223,35 @@ def compute_contacts(
     n_frames = len(u.trajectory)
 
     for _ in u.trajectory:
-        pairs_tot = capped_distance(
-            l_heavy.positions,
-            p_heavy.positions,
-            max_cutoff=c_heavy,
-            return_distances=False,
+        _record_contact_hits(
+            counts,
+            category="Total",
+            lig_pos=l_heavy.positions,
+            prot_pos=p_heavy.positions,
+            prot_resids=p_heavy.resids,
+            cutoff=c_heavy,
         )
-        if len(pairs_tot) > 0:
-            for r in np.unique(p_heavy.resids[pairs_tot[:, 1]]):
-                counts[int(r)]["Total"] += 1
-
-        if l_c.n_atoms > 0 and p_c.n_atoms > 0:
-            pairs_hyd = capped_distance(
-                l_c.positions, p_c.positions, max_cutoff=c_hyd, return_distances=False
-            )
-            if len(pairs_hyd) > 0:
-                for r in np.unique(p_c.resids[pairs_hyd[:, 1]]):
-                    counts[int(r)]["Hydrophobic"] += 1
-
-        if l_pol.n_atoms > 0 and p_pol.n_atoms > 0:
-            pairs_pol = capped_distance(
-                l_pol.positions,
-                p_pol.positions,
-                max_cutoff=c_pol,
-                return_distances=False,
-            )
-            if len(pairs_pol) > 0:
-                for r in np.unique(p_pol.resids[pairs_pol[:, 1]]):
-                    counts[int(r)]["Polar"] += 1
+        _record_contact_hits(
+            counts,
+            category="Hydrophobic",
+            lig_pos=l_c.positions,
+            prot_pos=p_c.positions,
+            prot_resids=p_c.resids,
+            cutoff=c_hyd,
+        )
+        _record_contact_hits(
+            counts,
+            category="Polar",
+            lig_pos=l_pol.positions,
+            prot_pos=p_pol.positions,
+            prot_resids=p_pol.resids,
+            cutoff=c_pol,
+        )
 
     results: list[dict[str, int | str | float]] = []
     for r, c in counts.items():
         occ_tot = (c["Total"] / n_frames) * 100.0
-        if occ_tot >= 1.0:
+        if occ_tot >= _MIN_CONTACT_OCC_PCT:
             res_atoms = prot.select_atoms(f"resid {r}")
             res_name = str(res_atoms.resnames[0]) if len(res_atoms) > 0 else "UNK"
             results.append(
@@ -259,7 +337,53 @@ def generate_rmsd_plot(df_rmsd: pd.DataFrame, out_png: Path) -> None:
     plt.close()
 
 
+def build_metrics_summary(
+    df_rmsd: pd.DataFrame,
+    df_contacts: pd.DataFrame,
+) -> MdMetricsSummaryPayload:
+    """Aggregates RMSD and top-contact summary statistics into a validated payload."""
+    if df_rmsd.empty or "Prot_BB_RMSD_A" not in df_rmsd.columns:
+        raise ValueError("FATAL: RMSD DataFrame is empty or missing 'Prot_BB_RMSD_A'.")
+
+    mol_stats: dict[str, MoleculeRmsdStats] = {}
+    first_lig: str | None = None
+    for col in df_rmsd.columns:
+        if col.startswith("Lig_") or col.startswith("Cofactor_"):
+            if col.startswith("Lig_") and first_lig is None:
+                first_lig = col
+            series = df_rmsd[col].dropna()
+            if not series.empty:
+                std_val = float(series.std()) if len(series) > 1 else 0.0
+                mol_stats[col] = MoleculeRmsdStats(
+                    Mean_A=round(float(series.mean()), 3),
+                    Std_A=round(std_val, 3),
+                    Last_A=round(float(series.iloc[-1]), 3),
+                )
+
+    top_contacts: list[ContactSummaryRow] = []
+    if not df_contacts.empty:
+        for row in df_contacts.head(_TOP_CONTACTS_LIMIT).to_dict(orient="records"):
+            top_contacts.append(ContactSummaryRow.model_validate(row))
+
+    bb_series = df_rmsd["Prot_BB_RMSD_A"]
+    bb_std = float(bb_series.std()) if len(bb_series) > 1 else 0.0
+    return MdMetricsSummaryPayload(
+        Prot_BB_RMSD_Mean_A=round(float(bb_series.mean()), 3),
+        Prot_BB_RMSD_Std_A=round(bb_std, 3),
+        Prot_BB_RMSD_Last_A=round(float(bb_series.iloc[-1]), 3),
+        Molecules=mol_stats,
+        Lig_Heavy_RMSD_Mean_A=(
+            mol_stats[first_lig].Mean_A if first_lig is not None else None
+        ),
+        Lig_Heavy_RMSD_Last_A=(
+            mol_stats[first_lig].Last_A if first_lig is not None else None
+        ),
+        Top_Contacts=tuple(top_contacts),
+    )
+
+
 def main() -> None:
+    """CLI entrypoint invoked by NodeRunner via `python -m sbdd.engines.analysis.metrics`."""
     parser = argparse.ArgumentParser(
         description="Calculate MD metrics (RMSD, RMSF, Contacts)"
     )
@@ -293,40 +417,11 @@ def main() -> None:
     )
     df_contacts.to_csv(out_dir / "contacts.csv", index=False)
 
-    mol_stats: dict[str, dict[str, float]] = {}
-    first_lig: str | None = None
-    for col in df_rmsd.columns:
-        if col.startswith("Lig_") or col.startswith("Cofactor_"):
-            if col.startswith("Lig_") and first_lig is None:
-                first_lig = col
-            s = df_rmsd[col].dropna()
-            if not s.empty:
-                mol_stats[col] = {
-                    "Mean_A": round(float(s.mean()), 3),
-                    "Std_A": round(float(s.std()), 3),
-                    "Last_A": round(float(s.iloc[-1]), 3),
-                }
-
-    summary = {
-        "Prot_BB_RMSD_Mean_A": round(float(df_rmsd["Prot_BB_RMSD_A"].mean()), 3),
-        "Prot_BB_RMSD_Std_A": round(float(df_rmsd["Prot_BB_RMSD_A"].std()), 3),
-        "Prot_BB_RMSD_Last_A": round(float(df_rmsd["Prot_BB_RMSD_A"].iloc[-1]), 3),
-        "Molecules": mol_stats,
-        "Lig_Heavy_RMSD_Mean_A": (
-            mol_stats[first_lig]["Mean_A"] if first_lig else None
-        ),
-        "Lig_Heavy_RMSD_Last_A": (
-            mol_stats[first_lig]["Last_A"] if first_lig else None
-        ),
-        "Top_Contacts": (
-            df_contacts.head(10).to_dict(orient="records")
-            if not df_contacts.empty
-            else []
-        ),
-    }
-
-    with open(out_dir / "md_metrics_summary.json", "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
+    summary = build_metrics_summary(df_rmsd, df_contacts)
+    (out_dir / "md_metrics_summary.json").write_text(
+        summary.model_dump_json(indent=2),
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":

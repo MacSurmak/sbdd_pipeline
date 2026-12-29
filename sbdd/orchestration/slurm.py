@@ -31,6 +31,8 @@ _ENGINE_SHORT_TAGS: Final[tuple[tuple[str, str], ...]] = (
     ("admet_ai", "admet"),
     ("gromacs_equil", "eq"),
     ("gromacs_prod", "md"),
+    ("gromacs_trjconv", "tc"),
+    ("md_metrics", "mt"),
 )
 
 

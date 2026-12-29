@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal, TypeAlias
+
+TrajectoryReplicateStatus: TypeAlias = Literal["raw", "cleaned", "drifted", "disabled"]
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import joinedload
@@ -17,6 +20,7 @@ from sbdd.db.models import (
     SystemRestraint,
     Target,
     TrajectoryChunk,
+    TrajectoryReplicate,
     TrajectoryChunkStatus,
     md_system_cofactors,
 )
@@ -318,6 +322,150 @@ def list_md_system_cofactor_poses(
         ).all()
     )
 
+
+
+def get_or_create_trajectory_replicate(
+    session: DbSession,
+    *,
+    md_system_id: int,
+    replicate: int,
+    name: str,
+) -> TrajectoryReplicate:
+    """Returns an existing `TrajectoryReplicate` or creates a new `raw` row."""
+    existing = session.scalar(
+        select(TrajectoryReplicate).where(
+            TrajectoryReplicate.md_system_id == md_system_id,
+            TrajectoryReplicate.replicate == replicate,
+        )
+    )
+    if existing is not None:
+        return existing
+    row = TrajectoryReplicate(
+        md_system_id=md_system_id,
+        replicate=replicate,
+        name=name,
+        status="raw",
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def get_trajectory_replicate_by_name(
+    session: DbSession,
+    name: str,
+) -> TrajectoryReplicate | None:
+    """Returns a `TrajectoryReplicate` by unique trajectory name, or None."""
+    return session.scalar(
+        select(TrajectoryReplicate).where(TrajectoryReplicate.name == name)
+    )
+
+
+def query_trajectory_replicates(
+    session: DbSession,
+    *,
+    systems: Sequence[str] | None = None,
+    target: str | None = None,
+    traj_names: Sequence[str] | None = None,
+    statuses: Sequence[TrajectoryReplicateStatus] | None = None,
+) -> list[TrajectoryReplicate]:
+    """Queries `TrajectoryReplicate` rows filtered by system, target, trajectory name, and status."""
+    stmt = (
+        select(TrajectoryReplicate)
+        .join(MdSystem, MdSystem.id == TrajectoryReplicate.md_system_id)
+        .order_by(TrajectoryReplicate.name.asc())
+    )
+    if systems:
+        stmt = stmt.where(MdSystem.name.in_(list(systems)))
+    if target is not None and target.strip():
+        stmt = (
+            stmt.join(ReceptorFrame, ReceptorFrame.id == MdSystem.receptor_frame_id)
+            .join(Target, Target.id == ReceptorFrame.target_id)
+            .where(Target.name == target.strip())
+        )
+    if traj_names:
+        stmt = stmt.where(TrajectoryReplicate.name.in_(list(traj_names)))
+    if statuses:
+        stmt = stmt.where(TrajectoryReplicate.status.in_(list(statuses)))
+    return list(session.scalars(stmt).all())
+
+
+def list_completed_replicates_for_system(
+    session: DbSession,
+    *,
+    md_system_id: int,
+) -> list[int]:
+    """Returns sorted distinct replicate indices with at least one completed `TrajectoryChunk`."""
+    stmt = (
+        select(TrajectoryChunk.replicate)
+        .where(
+            TrajectoryChunk.md_system_id == md_system_id,
+            TrajectoryChunk.status == "completed",
+        )
+        .distinct()
+        .order_by(TrajectoryChunk.replicate.asc())
+    )
+    return [int(r) for r in session.scalars(stmt).all()]
+
+
+def update_trajectory_replicate_cleaned(
+    session: DbSession,
+    *,
+    md_system_id: int,
+    replicate: int,
+    name: str,
+    cleaned_end_ns: float,
+    clean_xtc_key: str,
+    ref_pdb_key: str,
+    clean_ndx_key: str,
+) -> TrajectoryReplicate:
+    """Marks a trajectory replicate as `cleaned` and binds its cleaned artifact keys."""
+    row = get_or_create_trajectory_replicate(
+        session,
+        md_system_id=md_system_id,
+        replicate=replicate,
+        name=name,
+    )
+    row.cleaned_end_ns = cleaned_end_ns
+    row.clean_xtc_artifact_key = clean_xtc_key
+    row.ref_pdb_artifact_key = ref_pdb_key
+    row.clean_ndx_artifact_key = clean_ndx_key
+    row.status = "cleaned"
+    session.flush()
+    return row
+
+
+def update_trajectory_replicate_metrics(
+    session: DbSession,
+    *,
+    replicate_id: int,
+    metrics_summary_key: str,
+    rmsd_csv_key: str,
+    rmsf_csv_key: str,
+    contacts_csv_key: str,
+    rmsd_plot_key: str,
+    prot_bb_rmsd_mean_a: float,
+    prot_bb_rmsd_std_a: float,
+    prot_bb_rmsd_last_a: float,
+    lig_heavy_rmsd_mean_a: float | None = None,
+    lig_heavy_rmsd_last_a: float | None = None,
+) -> TrajectoryReplicate:
+    """Persists post-MD metrics artifact keys and scalar RMSD statistics on a replicate."""
+    row = session.get(TrajectoryReplicate, replicate_id)
+    if row is None:
+        raise ValueError(f"TrajectoryReplicate id={replicate_id} not found.")
+    row.metrics_summary_artifact_key = metrics_summary_key
+    row.rmsd_csv_artifact_key = rmsd_csv_key
+    row.rmsf_csv_artifact_key = rmsf_csv_key
+    row.contacts_csv_artifact_key = contacts_csv_key
+    row.rmsd_plot_artifact_key = rmsd_plot_key
+    row.prot_bb_rmsd_mean_a = prot_bb_rmsd_mean_a
+    row.prot_bb_rmsd_std_a = prot_bb_rmsd_std_a
+    row.prot_bb_rmsd_last_a = prot_bb_rmsd_last_a
+    row.lig_heavy_rmsd_mean_a = lig_heavy_rmsd_mean_a
+    row.lig_heavy_rmsd_last_a = lig_heavy_rmsd_last_a
+    session.flush()
+    return row
 
 __all__ = [
     "find_frame_ligand_docking_pose",

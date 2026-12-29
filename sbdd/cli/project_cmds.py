@@ -81,6 +81,12 @@ from sbdd.orchestration.md_setup_service import (
     reconcile_md_setup_manifest,
     run_md_setup,
 )
+from sbdd.orchestration.analysis_service import (
+    TrajectoryMetricsSummaryRow,
+    flag_trajectory,
+    run_clean_traj,
+    run_md_metrics,
+)
 from sbdd.orchestration.dynamics_service import (
     reconcile_dynamics_manifest,
     run_dynamics,
@@ -109,6 +115,9 @@ PROJECT_SUBCOMMANDS: Final[frozenset[str]] = frozenset(
         "md-setup",
         "promote",
         "dynamics",
+        "clean-traj",
+        "flag-traj",
+        "metrics",
         "rm",
         "clean",
     }
@@ -446,6 +455,49 @@ def _register_config_subcommands(
     cfg_sub.add_parser("presets", help="List available membrane presets in ./presets/membranes/")
 
 
+def _register_analysis_subcommands(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    p_clean = subparsers.add_parser(
+        "clean-traj",
+        help="Concatenate chunks, repair PBC, rot+trans fit, and strip solvent/membrane in scratch.",
+    )
+    p_clean.add_argument("--systems", nargs="+", default=None)
+    p_clean.add_argument("--target", default=None)
+    p_clean.add_argument("--traj", nargs="+", default=None)
+    p_clean.add_argument("--force", action="store_true")
+    p_clean.add_argument("--urgent", action="store_true")
+    p_clean.add_argument("--local", action="store_true")
+    p_clean.add_argument("--dry-run", action="store_true")
+    p_clean.add_argument("--config", type=Path, default=None)
+
+    p_flag = subparsers.add_parser(
+        "flag-traj",
+        help="Flag a trajectory replicate as drifted, disabled, or re-enabled.",
+    )
+    p_flag.add_argument("trajectory", help="Trajectory replicate name (e.g. sys_rep1).")
+    p_flag.add_argument(
+        "--status",
+        choices=("raw", "cleaned", "drifted", "disabled"),
+        default="drifted",
+    )
+    p_flag.add_argument("--disable", action="store_true")
+    p_flag.add_argument("--enable", action="store_true")
+
+    p_metrics = subparsers.add_parser(
+        "metrics",
+        help="Compute protein/ligand/cofactor RMSD, C-alpha RMSF, and contacts on cleaned trajectories.",
+    )
+    p_metrics.add_argument("--systems", nargs="+", default=None)
+    p_metrics.add_argument("--target", default=None)
+    p_metrics.add_argument("--traj", nargs="+", default=None)
+    p_metrics.add_argument("--force", action="store_true")
+    p_metrics.add_argument("--urgent", action="store_true")
+    p_metrics.add_argument("--local", action="store_true")
+    p_metrics.add_argument("--dry-run", action="store_true")
+    p_metrics.add_argument("--config", type=Path, default=None)
+
+
 def register_project_subcommands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
@@ -524,6 +576,7 @@ def register_project_subcommands(
     _register_md_setup_subcommand(subparsers)
     _register_promote_subcommand(subparsers)
     _register_dynamics_subcommand(subparsers)
+    _register_analysis_subcommands(subparsers)
 
     _register_config_subcommands(subparsers)
 
@@ -1665,6 +1718,133 @@ def _handle_status_command(args: argparse.Namespace, *, console: Console) -> int
     return 0
 
 
+def _render_metrics_table(
+    rows: tuple[TrajectoryMetricsSummaryRow, ...],
+    *,
+    console: Console,
+) -> None:
+    tbl = Table(title="MD Stability Metrics Summary")
+    tbl.add_column("Trajectory", style="cyan")
+    tbl.add_column("Len (ns)", justify="right")
+    tbl.add_column("Prot BB Mean/Last (A)", justify="right")
+    tbl.add_column("Lig Heavy Mean/Last (A)", justify="right")
+    for row in rows:
+        len_s = f"{row.cleaned_end_ns:.1f}" if row.cleaned_end_ns is not None else "-"
+        bb_s = (
+            f"{row.prot_bb_rmsd_mean_a:.2f} / {row.prot_bb_rmsd_last_a:.2f}"
+            if row.prot_bb_rmsd_mean_a is not None and row.prot_bb_rmsd_last_a is not None
+            else "-"
+        )
+        lig_s = (
+            f"{row.lig_heavy_rmsd_mean_a:.2f} / {row.lig_heavy_rmsd_last_a:.2f}"
+            if row.lig_heavy_rmsd_mean_a is not None and row.lig_heavy_rmsd_last_a is not None
+            else "-"
+        )
+        tbl.add_row(row.trajectory_name, len_s, bb_s, lig_s)
+    console.print(tbl)
+
+
+def _handle_clean_traj_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    res = run_clean_traj(
+        proj_dir,
+        store,
+        pipeline_cfg,
+        systems=args.systems,
+        target=args.target,
+        traj_names=args.traj,
+        force=args.force,
+        urgent=args.urgent,
+        local=args.local,
+        dry_run=args.dry_run,
+    )
+    if res.execution_mode == "cache_hit":
+        console.print(
+            f"[green]All {res.total_replicates} trajectory replicate(s) are already cleaned.[/green]"
+        )
+        return 0
+    if res.execution_mode == "dry_run":
+        console.print(
+            f"[yellow]Dry-run:[/yellow] {res.dispatched_tasks}/{res.total_replicates} "
+            "trajectory replicate(s) would be cleaned."
+        )
+        return 0
+    if res.execution_mode == "local":
+        console.print(
+            f"[green]Cleaned {res.cleaned_trajectories} trajectory replicate(s) locally.[/green]"
+        )
+        return 0
+    job_ids = [s.slurm_job_id for s in res.submitted_jobs]
+    console.print(
+        f"[cyan]Submitted {len(job_ids)} trajectory cleaning Slurm job(s)[/cyan] "
+        f"(jobs={job_ids[0]}..{job_ids[-1]}, logs={res.slurm_log_dir})."
+    )
+    return 0
+
+
+def _handle_flag_traj_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    res = flag_trajectory(
+        proj_dir,
+        trajectory_name=args.trajectory,
+        status=args.status,
+        disable=args.disable,
+        enable=args.enable,
+    )
+    console.print(
+        f"[green]Updated trajectory '{res.trajectory_name}':[/green] "
+        f"'{res.old_status}' -> '{res.new_status}'"
+    )
+    return 0
+
+
+def _handle_metrics_command(args: argparse.Namespace, *, console: Console) -> int:
+    proj_dir = Path.cwd().resolve()
+    pipeline_cfg = ConfigRepository.load_pipeline_config(path=args.config)
+    store = open_store_from_pipeline(pipeline_cfg)
+    res = run_md_metrics(
+        proj_dir,
+        store,
+        pipeline_cfg,
+        systems=args.systems,
+        target=args.target,
+        traj_names=args.traj,
+        force=args.force,
+        urgent=args.urgent,
+        local=args.local,
+        dry_run=args.dry_run,
+    )
+    if res.execution_mode == "cache_hit":
+        if res.rows:
+            _render_metrics_table(res.rows, console=console)
+        else:
+            console.print(
+                "[yellow]No cleaned trajectories found. Run 'sbdd clean-traj' first.[/yellow]"
+            )
+        return 0
+    if res.execution_mode == "dry_run":
+        console.print(
+            f"[yellow]Dry-run:[/yellow] {res.dispatched_tasks}/{res.total_replicates} "
+            "cleaned trajectory replicate(s) would compute metrics."
+        )
+        return 0
+    if res.execution_mode == "local":
+        console.print(
+            f"[green]Computed metrics for {res.computed_trajectories} trajectory replicate(s).[/green]"
+        )
+        if res.rows:
+            _render_metrics_table(res.rows, console=console)
+        return 0
+    job_ids = [s.slurm_job_id for s in res.submitted_jobs]
+    console.print(
+        f"[cyan]Submitted {len(job_ids)} MD metrics Slurm job(s)[/cyan] "
+        f"(jobs={job_ids[0]}..{job_ids[-1]}, logs={res.slurm_log_dir})."
+    )
+    return 0
+
+
 def handle_project_command(
     args: argparse.Namespace, *, console: Console
 ) -> int:
@@ -1684,6 +1864,9 @@ def handle_project_command(
         "md-setup": _handle_md_setup_command,
         "promote": _handle_promote_command,
         "dynamics": _handle_dynamics_command,
+        "clean-traj": _handle_clean_traj_command,
+        "flag-traj": _handle_flag_traj_command,
+        "metrics": _handle_metrics_command,
         "tree": _handle_tree_command,
         "rm": _handle_rm_command,
         "clean": _handle_clean_command,

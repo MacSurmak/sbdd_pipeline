@@ -16,7 +16,7 @@ from sbdd.db.session import init_db_url, redact_db_url
 
 DEFAULT_MIGRATE_BATCH_SIZE: Final[int] = 1000
 
-# Canonical DAG copy order across all 24 3NF tables.
+# Canonical DAG copy order across all 25 3NF tables.
 # Back-edges (`receptor_frames.parent_frame_id`, `receptor_frames.source_cluster_id`)
 # are nulled on initial insert and patched after `trajectory_clusters` is populated,
 # keeping active FK constraints enforced on both SQLite and PostgreSQL without superuser hacks.
@@ -42,6 +42,7 @@ _MIGRATION_TABLE_ORDER: Final[tuple[str, ...]] = (
     "md_system_cofactors",
     "system_restraints",
     "trajectory_chunks",
+    "trajectory_replicates",
     "clustering_runs",
     "trajectory_clusters",
     "mmpbsa_replicates",

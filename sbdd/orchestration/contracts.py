@@ -16,6 +16,7 @@ StageName: TypeAlias = Literal[
     "param",
     "md_setup",
     "md_run",
+    "analysis",
     "clustering",
     "mmpbsa",
 ]

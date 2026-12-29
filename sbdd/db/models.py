@@ -685,6 +685,11 @@ class MdSystem(Base):
         passive_deletes=True,
         lazy="raise",
     )
+    replicates: Mapped[list[TrajectoryReplicate]] = relationship(
+        back_populates="md_system", cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="raise",
+    )
     clustering_runs: Mapped[list[ClusteringRun]] = relationship(
         back_populates="md_system", cascade="all, delete-orphan",
         passive_deletes=True,
@@ -762,6 +767,69 @@ class TrajectoryChunk(Base):
     )
 
     md_system: Mapped[MdSystem] = relationship(back_populates="chunks", lazy="raise")
+
+
+class TrajectoryReplicate(Base):
+    """Cleaned trajectory, QC flag, and scalar stability metrics per `(MdSystem, replicate)`."""
+
+    __tablename__ = "trajectory_replicates"
+    __table_args__ = (
+        UniqueConstraint("md_system_id", "replicate", name="uq_traj_rep_sys_rep"),
+        CheckConstraint(
+            "status IN ('raw', 'cleaned', 'drifted', 'disabled')",
+            name="ck_traj_rep_status",
+        ),
+        Index("ix_traj_rep_sys_status", "md_system_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    md_system_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("md_systems.id", ondelete="CASCADE"), nullable=False
+    )
+    replicate: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="raw", nullable=False)
+    cleaned_end_ns: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    clean_xtc_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    ref_pdb_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    clean_ndx_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    metrics_summary_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    rmsd_csv_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    rmsf_csv_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    contacts_csv_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+    rmsd_plot_artifact_key: Mapped[str | None] = mapped_column(
+        String(512), ForeignKey("artifacts.key", ondelete="SET NULL"), nullable=True
+    )
+
+    prot_bb_rmsd_mean_a: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prot_bb_rmsd_std_a: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prot_bb_rmsd_last_a: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lig_heavy_rmsd_mean_a: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lig_heavy_rmsd_last_a: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utc_now, onupdate=_utc_now, nullable=False
+    )
+
+    md_system: Mapped[MdSystem] = relationship(back_populates="replicates", lazy="raise")
 
 
 class ClusteringRun(Base):
